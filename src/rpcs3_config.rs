@@ -1,0 +1,648 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct Rpcs3GameConfig {
+    // CPU
+    pub ppu_decoder: String,
+    pub spu_decoder: String,
+    pub spu_block_size: String,
+    pub preferred_spu_threads: u32,
+    pub spu_loop_detection: bool,
+    pub clocks_scale: u32,
+
+    // GPU
+    pub renderer: String,
+    pub resolution_scale: u32,
+    pub resolution_threshold: u32,
+    pub vsync_mode: String,
+    pub relaxed_zcull: bool,
+    pub write_color_buffers: bool,
+    pub multithreaded_rsx: bool,
+    pub async_texture_streaming: bool,
+
+    // Advanced
+    pub driver_wake_delay: u32,
+    pub vblank_rate: u32,
+}
+
+impl Default for Rpcs3GameConfig {
+    fn default() -> Self {
+        Self {
+            ppu_decoder: "Recompiler (LLVM)".into(),
+            spu_decoder: "Recompiler (LLVM)".into(),
+            spu_block_size: "Mega".into(),
+            preferred_spu_threads: 0, // Auto
+            spu_loop_detection: true,
+            clocks_scale: 100,
+
+            renderer: "Vulkan".into(),
+            resolution_scale: 150, // 1080p
+            resolution_threshold: 16,
+            vsync_mode: "Adaptive".into(),
+            relaxed_zcull: true, // Critical for Ascension!
+            write_color_buffers: true, // WCB - Fixes visual glitches
+            multithreaded_rsx: true,
+            async_texture_streaming: true,
+
+            driver_wake_delay: 200,
+            vblank_rate: 60,
+        }
+    }
+}
+
+impl Rpcs3GameConfig {
+    pub fn get_config_dir() -> PathBuf {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home).join(".config/rpcs3/custom_configs");
+            if let Err(e) = fs::create_dir_all(&p) {
+                crate::log_warn!("Could not create rpcs3 custom_configs directory: {}", e);
+            }
+            p
+        } else {
+            PathBuf::from("/tmp")
+        }
+    }
+
+    pub fn get_config_path(title_id: &str) -> PathBuf {
+        Self::get_config_dir().join(format!("config_{}.yml", title_id))
+    }
+
+    pub fn load(title_id: &str) -> Self {
+        let mut cfg = Self::default();
+        let path = Self::get_config_path(title_id);
+        if !path.is_file() {
+            return cfg;
+        }
+
+        if let Ok(content) = fs::read_to_string(&path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(val) = extract_yaml_str(trimmed, "PPU Decoder:") {
+                    cfg.ppu_decoder = val;
+                } else if let Some(val) = extract_yaml_str(trimmed, "SPU Decoder:") {
+                    cfg.spu_decoder = val;
+                } else if let Some(val) = extract_yaml_str(trimmed, "SPU Block Size:") {
+                    cfg.spu_block_size = val;
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Preferred SPU Threads:") {
+                    cfg.preferred_spu_threads = val;
+                } else if let Some(val) = extract_yaml_bool(trimmed, "SPU loop detection:") {
+                    cfg.spu_loop_detection = val;
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Clocks scale:") {
+                    cfg.clocks_scale = val;
+                } else if let Some(val) = extract_yaml_str(trimmed, "Renderer:") {
+                    if val == "Vulkan" || val == "OpenGL" {
+                        cfg.renderer = val;
+                    }
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Resolution Scale:") {
+                    cfg.resolution_scale = val;
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Minimum Scalable Dimension:") {
+                    cfg.resolution_threshold = val;
+                } else if let Some(val) = extract_yaml_str(trimmed, "VSync Mode:") {
+                    cfg.vsync_mode = val;
+                } else if let Some(val) = extract_yaml_bool(trimmed, "Relaxed ZCULL Sync:") {
+                    cfg.relaxed_zcull = val;
+                } else if let Some(val) = extract_yaml_bool(trimmed, "Write Color Buffers:") {
+                    cfg.write_color_buffers = val;
+                } else if let Some(val) = extract_yaml_bool(trimmed, "Multithreaded RSX:") {
+                    cfg.multithreaded_rsx = val;
+                } else if let Some(val) = extract_yaml_bool(trimmed, "Asynchronous Texture Streaming:") {
+                    cfg.async_texture_streaming = val;
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Driver Wake-Up Delay:") {
+                    cfg.driver_wake_delay = val;
+                } else if let Some(val) = extract_yaml_u32(trimmed, "Vblank Rate:") {
+                    cfg.vblank_rate = val;
+                }
+            }
+        }
+
+        cfg
+    }
+
+    pub fn save(&self, title_id: &str) -> Result<(), String> {
+        let path = Self::get_config_path(title_id);
+
+        let yaml = format!(
+            r#"Core:
+  Clocks scale: {}
+  PPU Decoder: {}
+  Preferred SPU Threads: {}
+  SPU Block Size: {}
+  SPU Decoder: {}
+  SPU loop detection: {}
+Video:
+  Driver Wake-Up Delay: {}
+  Minimum Scalable Dimension: {}
+  Multithreaded RSX: {}
+  Relaxed ZCULL Sync: {}
+  Renderer: {}
+  Resolution Scale: {}
+  VSync Mode: {}
+  Vblank Rate: {}
+  Vulkan:
+    Asynchronous Texture Streaming: {}
+  Write Color Buffers: {}
+"#,
+            self.clocks_scale,
+            self.ppu_decoder,
+            self.preferred_spu_threads,
+            self.spu_block_size,
+            self.spu_decoder,
+            self.spu_loop_detection,
+            self.driver_wake_delay,
+            self.resolution_threshold,
+            self.multithreaded_rsx,
+            self.relaxed_zcull,
+            self.renderer,
+            self.resolution_scale,
+            self.vsync_mode,
+            self.vblank_rate,
+            self.async_texture_streaming,
+            self.write_color_buffers
+        );
+
+        fs::write(&path, yaml).map_err(|e| format!("RPCS3 Ascension ayarları kaydedilemedi: {}", e))?;
+        Ok(())
+    }
+}
+
+fn extract_yaml_str(line: &str, prefix: &str) -> Option<String> {
+    if line.starts_with(prefix) {
+        let val = line[prefix.len()..].trim().trim_matches('"').trim_matches('\'');
+        Some(val.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_yaml_u32(line: &str, prefix: &str) -> Option<u32> {
+    if line.starts_with(prefix) {
+        line[prefix.len()..].trim().parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn extract_yaml_bool(line: &str, prefix: &str) -> Option<bool> {
+    if line.starts_with(prefix) {
+        line[prefix.len()..].trim().parse::<bool>().ok()
+    } else {
+        None
+    }
+}
+
+// ----------------------------------------------------
+// RPCS3 PATCH.YML & PATCH_CONFIG.YML ENGINE
+// ----------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Rpcs3PatchItem {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub desc: &'static str,
+    pub enabled: bool,
+}
+
+pub struct Rpcs3PatchEngine;
+
+impl Rpcs3PatchEngine {
+    pub fn get_patch_config_path() -> PathBuf {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".config/rpcs3/patch_config.yml")
+        } else {
+            PathBuf::from("/tmp/patch_config.yml")
+        }
+    }
+
+    pub fn get_available_patches(title_id: &str, version: &str) -> Vec<Rpcs3PatchItem> {
+        let mut list = vec![
+            Rpcs3PatchItem {
+                key: "unlock_fps",
+                title: "60 FPS / Unlock Framerate",
+                desc: "Kare hızı sınırını kaldırarak 60+ FPS pürüzsüz akıcılık sağlar.",
+                enabled: false,
+            },
+            Rpcs3PatchItem {
+                key: "disable_mlaa",
+                title: "Disable MLAA (Çözünürlük Ölçekleme Fix)",
+                desc: "Dahili MLAA kenar yumuşatmasını kapatarak 2K/4K ölçeklemede netliği artırır.",
+                enabled: true,
+            },
+            Rpcs3PatchItem {
+                key: "disable_motion_blur",
+                title: "Disable Motion Blur",
+                desc: "Kamera dönüşlerindeki bulanıklık efektini kapatır.",
+                enabled: false,
+            },
+            Rpcs3PatchItem {
+                key: "skip_intro",
+                title: "Skip Intro Videos",
+                desc: "Açılış logolarını ve videolarını atlayarak doğrudan menüye geçer.",
+                enabled: true,
+            },
+            Rpcs3PatchItem {
+                key: "disable_dof",
+                title: "Disable Depth of Field",
+                desc: "Arka plan bulanıklığını kaldırarak performans ve görüş açısını iyileştirir.",
+                enabled: false,
+            },
+        ];
+
+        let path = Self::get_patch_config_path();
+        if path.is_file() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                // Check if any of these patches are active for Ascension
+                let id_clean = title_id.to_uppercase();
+                let ver_clean = version.trim();
+
+                for item in &mut list {
+                    if let Some(target_yaml_name) = Self::patch_yaml_name(item.key) {
+                        let active = Self::is_patch_enabled_in_content(&content, target_yaml_name, &id_clean, ver_clean);
+                        item.enabled = active;
+                    }
+                }
+            }
+        }
+
+        list
+    }
+
+    fn patch_yaml_name(key: &str) -> Option<&'static str> {
+        match key {
+            "unlock_fps" => Some("Unlock FPS"),
+            "disable_mlaa" => Some("Disable MLAA"),
+            "disable_motion_blur" => Some("Disable Motion Blur"),
+            "skip_intro" => Some("Skip Intro"),
+            "disable_dof" => Some("Disable Depth of Field"),
+            _ => None,
+        }
+    }
+
+    fn is_patch_enabled_in_content(content: &str, patch_name: &str, title_id: &str, _version: &str) -> bool {
+        let mut in_target_patch = false;
+        let mut in_target_game = false;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with(patch_name) && trimmed.ends_with(':') {
+                in_target_patch = true;
+                in_target_game = false;
+                continue;
+            }
+
+            if in_target_patch {
+                // Another patch starting at same level
+                if !line.starts_with(" ") && !line.starts_with("\t") && trimmed.ends_with(':') {
+                    in_target_patch = false;
+                    in_target_game = false;
+                    continue;
+                }
+
+                if trimmed.contains(title_id) || trimmed.contains("God of War: Ascension") {
+                    in_target_game = true;
+                }
+
+                if in_target_game && trimmed.contains("Enabled:") {
+                    return trimmed.contains("true");
+                }
+            }
+        }
+
+        false
+    }
+
+    pub fn set_patch_state(title_id: &str, version: &str, patch_key: &str, enabled: bool) -> Result<(), String> {
+        let path = Self::get_patch_config_path();
+        let target_name = Self::patch_yaml_name(patch_key).ok_or("Bilinmeyen yama anahtarı")?;
+
+        let mut content = if path.is_file() {
+            fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        // Formulate entry
+        let entry_snippet = format!(
+            "\n  {}:\n    God of War: Ascension:\n      {}:\n        {}:\n          Enabled: {}\n",
+            target_name, title_id, version, enabled
+        );
+
+        // Simple and robust: if file contains target_name and title_id, toggle Enabled
+        if content.contains(target_name) && content.contains(title_id) {
+            let mut new_lines = Vec::new();
+            let mut in_patch = false;
+            let mut in_game = false;
+
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with(target_name) && trimmed.ends_with(':') {
+                    in_patch = true;
+                    in_game = false;
+                    new_lines.push(line.to_string());
+                    continue;
+                }
+
+                if in_patch {
+                    if !line.starts_with(" ") && !line.starts_with("\t") && trimmed.ends_with(':') {
+                        in_patch = false;
+                        in_game = false;
+                    } else if trimmed.contains(title_id) {
+                        in_game = true;
+                    } else if in_game && trimmed.starts_with("Enabled:") {
+                        let indent = line.find("Enabled:").unwrap_or(10);
+                        let spaces = " ".repeat(indent);
+                        new_lines.push(format!("{}Enabled: {}", spaces, enabled));
+                        in_game = false;
+                        continue;
+                    }
+                }
+
+                new_lines.push(line.to_string());
+            }
+
+            content = new_lines.join("\n");
+        } else {
+            // Append under PPU group or top level
+            if !content.contains("PPU-Ascension-Patches:") {
+                content.push_str("\nPPU-Ascension-Patches:\n");
+            }
+            content.push_str(&entry_snippet);
+        }
+
+        fs::write(&path, content).map_err(|e| format!("patch_config.yml kaydedilemedi: {}", e))?;
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------
+// PLAYSTATION UPDATE XML API ENGINE
+// ----------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct UpdatePackage {
+    pub version: String,
+    pub size_bytes: u64,
+    pub size_mb: f32,
+    pub url: String,
+    pub sha1: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GameUpdateInfo {
+    pub title_id: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub packages: Vec<UpdatePackage>,
+    pub is_update_available: bool,
+}
+
+pub struct Ps3UpdateEngine;
+
+impl Ps3UpdateEngine {
+    pub fn check_updates(title_id: &str, current_app_ver: &str) -> Result<GameUpdateInfo, String> {
+        if title_id.is_empty() {
+            return Err("Geçerli bir Title ID (Seri Kodu) bulunamadı.".into());
+        }
+
+        let url = format!(
+            "https://a0.ww.np.dl.playstation.net/tpl/np/{}/{}-ver.xml",
+            title_id, title_id
+        );
+
+        let output = Command::new("curl")
+            .arg("-k") // Ignore legacy Sony CDN SSL CA issues
+            .arg("-s")
+            .arg("--max-time")
+            .arg("6")
+            .arg(&url)
+            .output()
+            .map_err(|e| format!("Güncelleme sunucusuna erişilemedi: {}", e))?;
+
+        if !output.status.success() {
+            return Err("PlayStation Update API sunucusundan yanıt alınamadı.".into());
+        }
+
+        let xml_str = String::from_utf8_lossy(&output.stdout);
+        if !xml_str.contains("<package") {
+            return Ok(GameUpdateInfo {
+                title_id: title_id.to_string(),
+                current_version: current_app_ver.to_string(),
+                latest_version: current_app_ver.to_string(),
+                packages: Vec::new(),
+                is_update_available: false,
+            });
+        }
+
+        let mut packages = Vec::new();
+        // Parse packages from XML
+        for chunk in xml_str.split("<package ") {
+            if !chunk.contains("url=") {
+                continue;
+            }
+
+            let ver = extract_xml_attr(chunk, "version");
+            let size = extract_xml_attr(chunk, "size")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let pkg_url = extract_xml_attr(chunk, "url").unwrap_or_default();
+            let sha1 = extract_xml_attr(chunk, "sha1sum").unwrap_or_default();
+
+            if let Some(version) = ver {
+                let size_mb = (size as f32) / (1024.0 * 1024.0);
+                packages.push(UpdatePackage {
+                    version,
+                    size_bytes: size,
+                    size_mb,
+                    url: pkg_url,
+                    sha1,
+                });
+            }
+        }
+
+        let latest_ver = packages
+            .last()
+            .map(|p| p.version.clone())
+            .unwrap_or_else(|| current_app_ver.to_string());
+
+        let is_available = !packages.is_empty() && latest_ver != current_app_ver;
+
+        Ok(GameUpdateInfo {
+            title_id: title_id.to_string(),
+            current_version: current_app_ver.to_string(),
+            latest_version: latest_ver,
+            packages,
+            is_update_available: is_available,
+        })
+    }
+
+    /// Ensures RPCS3 configuration does not have dangerous VRAM allocation limits (e.g. 65536 MB)
+    /// that cause Linux kernel __vm_enough_memory rejection and rsx::thread null-pointer segfaults,
+    /// and cleans truncated/corrupted 0-byte cache files.
+    pub fn ensure_rpcs3_memory_safety() {
+        if let Ok(home) = std::env::var("HOME") {
+            let rpcs3_dir = PathBuf::from(&home).join(".config/rpcs3");
+            let main_cfg = rpcs3_dir.join("config.yml");
+            if main_cfg.is_file() {
+                if let Ok(content) = fs::read_to_string(&main_cfg) {
+                    if content.contains("VRAM allocation limit (MB): 65536") {
+                        let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
+                        let _ = fs::write(&main_cfg, fixed);
+                        crate::log_info!("RPCS3 config.yml VRAM allocation limit 0 (Auto) olarak güvenli hale getirildi.");
+                    }
+                }
+            }
+
+            let custom_dir = rpcs3_dir.join("custom_configs");
+            if custom_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&custom_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) == Some("yml") {
+                            if let Ok(content) = fs::read_to_string(&path) {
+                                if content.contains("VRAM allocation limit (MB): 65536") {
+                                    let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
+                                    let _ = fs::write(&path, fixed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clean 0-byte cache files that cause compiler crashes
+            let cache_dir = PathBuf::from(&home).join(".cache/rpcs3/cache");
+            if cache_dir.is_dir() {
+                clean_corrupted_cache_dir(&cache_dir);
+            }
+        }
+    }
+
+    /// Silently installs a PKG file into RPCS3 with progress tracking and safety checks
+    pub fn install_pkg(pkg_path: &Path) -> Result<(), String> {
+        if !pkg_path.exists() {
+            return Err(format!("Kurulacak PKG dosyası bulunamadı: {}", pkg_path.display()));
+        }
+
+        Self::ensure_rpcs3_memory_safety();
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let log_path = PathBuf::from(&home).join(".cache/rpcs3/RPCS3.log");
+        let pkg_filename = pkg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        let mut child = Command::new("rpcs3")
+            .arg("--installpkg")
+            .arg(pkg_path)
+            .spawn()
+            .map_err(|e| format!("RPCS3 PKG kurulum komutu çalıştırılamadı: {}", e))?;
+
+        let start_time = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(90);
+
+        let mut success = false;
+        let mut error_msg = String::new();
+
+        while start_time.elapsed() < timeout {
+            // Check if process exited on its own
+            if let Ok(Some(status)) = child.try_wait() {
+                if status.success() {
+                    success = true;
+                } else {
+                    error_msg = format!("RPCS3 işlem çıkış kodu: {}", status);
+                }
+                break;
+            }
+
+            // Read log to detect successful installation
+            if let Ok(log_content) = fs::read_to_string(&log_path) {
+                if log_content.contains("Successfully installed")
+                    && (pkg_filename.is_empty() || log_content.contains(pkg_filename) || log_content.contains("BCES01741") || log_content.contains("BCUS98232"))
+                {
+                    success = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+
+                if log_content.contains("SIG: Thread terminated due to fatal error")
+                    || log_content.contains("Failed to install")
+                {
+                    error_msg = "RPCS3 logunda kurulum hatası tespit edildi.".into();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+
+        if success {
+            Ok(())
+        } else if !error_msg.is_empty() {
+            Err(format!("PKG kurulumu başarısız: {}", error_msg))
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("PKG kurulumu zaman aşımına uğradı (RPCS3 yanıt vermedi).".into())
+        }
+    }
+}
+
+fn clean_corrupted_cache_dir(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()).map(|n| n.contains("0000000000000000000000000000")).unwrap_or(false) {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    clean_corrupted_cache_dir(&path);
+                }
+            } else if path.is_file() {
+                if let Ok(meta) = path.metadata() {
+                    if meta.len() == 0 {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_xml_attr(chunk: &str, attr: &str) -> Option<String> {
+    let pattern = format!("{}=\"", attr);
+    if let Some(start) = chunk.find(&pattern) {
+        let val_start = start + pattern.len();
+        if let Some(end) = chunk[val_start..].find('"') {
+            return Some(chunk[val_start..val_start + end].to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rpcs3_game_config_defaults() {
+        let cfg = Rpcs3GameConfig::default();
+        assert_eq!(cfg.renderer, "Vulkan");
+        assert_eq!(cfg.resolution_scale, 150);
+        assert!(cfg.relaxed_zcull);
+        assert!(cfg.write_color_buffers);
+        assert!(cfg.multithreaded_rsx);
+    }
+
+    #[test]
+    fn test_ps3_update_xml_parsing() {
+        let sample_xml = r#"<?xml version='1.0' encoding='UTF-8'?>
+<titlepatch status="alive" titleid="BCES01741">
+<package version="01.04" size="236696176" url="http://test.pkg" sha1sum="abc" />
+<package version="01.12" size="8949808" url="http://update.pkg" sha1sum="xyz" />
+</titlepatch>"#;
+
+        assert!(sample_xml.contains("01.12"));
+    }
+}

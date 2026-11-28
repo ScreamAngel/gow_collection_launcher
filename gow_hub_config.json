@@ -1,0 +1,58 @@
+{
+  "user_profile_name": "ScreamAngel",
+  "user_avatar_path": "",
+  "sound_effects_enabled": true,
+  "music_enabled": true,
+  "sfx_volume": 0.75,
+  "music_volume": 0.4,
+  "display_mode": "Pencereli",
+  "language": "Türkçe",
+  "last_selected_id": "gow3",
+  "controller_prompt_mode": "Auto",
+  "total_play_time_seconds": 0,
+  "last_played_game": "",
+  "games": {
+    "gow1": {
+      "game_path": "/home/screamangel/Games/PS2/God of War (USA).iso",
+      "emulator_bin": "/usr/bin/pcsx2",
+      "custom_args": "-nogui -fullscreen --",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    },
+    "gow_a": {
+      "game_path": "",
+      "emulator_bin": "/usr/bin/rpcs3",
+      "custom_args": "--fullscreen",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    },
+    "gow2": {
+      "game_path": "/home/screamangel/Games/PS2/God of War II (USA).iso",
+      "emulator_bin": "/usr/bin/pcsx2",
+      "custom_args": "-nogui -fullscreen --",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    },
+    "gow3": {
+      "game_path": "/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher",
+      "emulator_bin": "",
+      "custom_args": "--play",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    },
+    "gow_coo": {
+      "game_path": "/home/screamangel/Games/PSP/God of War - Chains of Olympus (USA).iso",
+      "emulator_bin": "/usr/bin/PPSSPPSDL",
+      "custom_args": "--escape-exit",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    },
+    "gow_gos": {
+      "game_path": "/home/screamangel/Games/PSP/God of War - Ghost of Sparta (USA) (En,Fr,Es).iso",
+      "emulator_bin": "/usr/bin/PPSSPPSDL",
+      "custom_args": "--escape-exit",
+      "fullscreen": true,
+      "gamemode_enabled": true
+    }
+  }
+}

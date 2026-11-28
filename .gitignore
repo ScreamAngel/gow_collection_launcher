@@ -1,0 +1,16 @@
+# Rust build target directory (Intermediate compiler artifacts)
+/target/
+**/*.rs.bk
+*.bk
+
+# Log files generated at runtime
+*.log
+gow_hub.log
+gow_crash.log
+
+# Temporary caches
+.DS_Store
+Thumbs.db
+.directory
+.vscode/
+.idea/

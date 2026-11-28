@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=God of War Collection
+Comment=PlayStation 4 Dashboard — All God of War Games Launcher
+Exec='/home/screamangel/İndirilenler/GOW3 Emu Linux/GOW-Genel-launcher/gow-hub'
+Icon=/home/screamangel/İndirilenler/GOW3 Emu Linux/GOW-Genel-launcher/assets/covers/gow3_cover.png
+Terminal=false
+Type=Application
+Categories=Game;Emulator;
+StartupNotify=true
+Path=/home/screamangel/İndirilenler/GOW3 Emu Linux/GOW-Genel-launcher

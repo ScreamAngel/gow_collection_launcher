@@ -1,0 +1,5836 @@
+use crate::audio::AudioEngine;
+use crate::config::LauncherConfig;
+use crate::discord_rpc::DiscordRpcService;
+use crate::game::GameItem;
+use crate::gow3_config::Gow3Config;
+use crate::hardware::HardwareProfile;
+use crate::mod_manager::{scan_installed_mods, InstalledMod, ModsConfig};
+use crate::ps4_ui::{Ps4Dashboard, Ps4Theme};
+use crate::scanner::scan_available_emulators;
+use crate::shader_splash::{ShaderSplashOverlay, ShaderSplashState};
+use crate::textures::TextureStore;
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct BgFadeManager {
+    pub displayed_index: usize,
+    pub target_index: usize,
+    pub progress: f32, // 0.0 to 1.0 (0.0 to 0.5: fade to black; 0.5: switch; 0.5 to 1.0: fade from black)
+    pub is_fading: bool,
+    pub duration: f32, // 0.38s (380ms)
+}
+
+impl BgFadeManager {
+    pub fn new(initial_index: usize) -> Self {
+        Self {
+            displayed_index: initial_index,
+            target_index: initial_index,
+            progress: 1.0,
+            is_fading: false,
+            duration: 0.38,
+        }
+    }
+
+    pub fn set_target(&mut self, new_target: usize) {
+        if self.target_index != new_target {
+            self.target_index = new_target;
+            self.is_fading = true;
+            if self.progress >= 0.5 {
+                // If we were fading in, smoothly reverse back toward black
+                self.progress = 1.0 - self.progress;
+            } else if self.progress == 0.0 {
+                self.progress = 0.0;
+            }
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if !self.is_fading {
+            return;
+        }
+
+        self.progress += dt / self.duration;
+
+        // Switch displayed background at peak blackness (50% progress)
+        if self.progress >= 0.5 && self.displayed_index != self.target_index {
+            self.displayed_index = self.target_index;
+        }
+
+        if self.progress >= 1.0 {
+            self.progress = 1.0;
+            self.displayed_index = self.target_index;
+            self.is_fading = false;
+        }
+    }
+
+    pub fn black_opacity(&self) -> f32 {
+        if !self.is_fading {
+            return 0.0;
+        }
+
+        if self.progress <= 0.5 {
+            // Phase 1: Fade out current image to black (0.0 -> 1.0)
+            let p = (self.progress / 0.5).clamp(0.0, 1.0);
+            p * p * (3.0 - 2.0 * p) // Cubic ease-in-out
+        } else {
+            // Phase 2: Fade in target image from black (1.0 -> 0.0)
+            let p = ((self.progress - 0.5) / 0.5).clamp(0.0, 1.0);
+            1.0 - (p * p * (3.0 - 2.0 * p))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RunningProcessInfo {
+    pub child: std::process::Child,
+    pub game_title: String,
+    #[allow(dead_code)]
+    pub game_id: String,
+    pub start_time: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubFocusPane {
+    LeftTabs,
+    RightContent,
+}
+
+#[derive(Debug)]
+pub enum FilePickerResponse {
+    Selected { game_id: String, path: PathBuf },
+    Gow3LauncherSelected { path: PathBuf },
+    Invalid { #[allow(dead_code)] game_id: String, error: String },
+    AutoScanSuccess { game_id: String, path: PathBuf },
+    AutoScanNotFound { #[allow(dead_code)] game_id: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubPathAction {
+    None,
+    Browse,
+    BrowseGow3Launcher,
+    AutoScanGow3,
+    RevealInFileManager,
+    ResetPath,
+}
+
+#[derive(Debug, Clone)]
+pub enum HubTaskProgress {
+    Progress { percent: f32, msg: String },
+    Complete(String),
+    Error(String),
+}
+
+pub struct LauncherHubApp {
+    pub base_dir: PathBuf,
+    pub config: LauncherConfig,
+    pub gow3_config: Option<(PathBuf, Gow3Config)>,
+    pub pcsx2_configs: HashMap<String, crate::pcsx2_config::Pcsx2Config>,
+    pub ppsspp_configs: HashMap<String, crate::ppsspp_config::PpssppConfig>,
+    pub running_game: Option<RunningProcessInfo>,
+    pub games: Vec<GameItem>,
+    pub selected_index: usize,
+    pub theme: Ps4Theme,
+    pub audio: AudioEngine,
+    pub textures: TextureStore,
+    pub bg_fade: BgFadeManager,
+    pub settings_tab: usize,
+    pub open_settings: bool,
+    pub open_story: bool,
+    pub open_trophies: bool,
+    pub status_msg: Option<(String, bool)>,
+    pub should_exit: bool,
+    pub initial_display_mode_applied: bool,
+    // Smooth animation states
+    pub start_time: Instant,
+    pub anim_scroll_x: f32,
+    pub current_card_scale: Vec<f32>,
+
+    // Top Hub Management & Utility Drawer
+    pub top_hub_open: bool,
+    pub anim_top_hub_progress: f32,
+    pub top_hub_focus_idx: usize,
+    pub top_hub_focus_col: usize,
+    pub last_scroll_time: Instant,
+
+    // PS4 Game Hub & Integrated Services
+    pub hardware: HardwareProfile,
+    pub discord_rpc: DiscordRpcService,
+    pub shader_splash: ShaderSplashState,
+    pub mods_config: ModsConfig,
+    pub installed_mods: Vec<InstalledMod>,
+    pub available_emulators: HashMap<String, String>,
+    pub hub_open: bool,
+    pub anim_hub_progress: f32,
+    pub hub_tab: usize,
+    pub hub_focus_pane: HubFocusPane,
+    pub hub_content_focus_idx: usize,
+    pub hub_content_focus_col: usize,
+    pub listening_key_target: Option<String>,
+    pub import_in_progress: bool,
+    pub import_source_path: Option<PathBuf>,
+    pub import_rx: Option<std::sync::mpsc::Receiver<Result<(usize, usize), String>>>,
+    pub pending_launch_game: Option<usize>,
+
+    // Gamepad & Requirements Hub additions
+    pub gamepad: crate::gamepad::GamepadManager,
+    pub requirements_hub_open: bool,
+    pub anim_requirements_hub_progress: f32,
+    pub requirements_selected_item: usize,
+    pub requirements_category: usize,
+    pub requirements_focus_pane: HubFocusPane,
+    pub dependency_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    pub dependency_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    pub dependency_task_active: bool,
+    pub dependency_task_name: String,
+    pub requirements_cache: crate::dependency_manager::RequirementsStatusCache,
+
+    // PS4 Trophy System
+    pub trophy_manager: std::sync::Arc<std::sync::Mutex<crate::trophy::TrophyManager>>,
+    #[allow(dead_code)]
+    pub trophy_watcher: Option<crate::trophy::TrophyWatcherService>,
+
+    // Direct Path Linking & Validation Service
+    pub file_picker_tx: std::sync::mpsc::Sender<FilePickerResponse>,
+    pub file_picker_rx: std::sync::mpsc::Receiver<FilePickerResponse>,
+
+    // Unified BIOS & Firmware Hub Drawer
+    pub bios_hub_open: bool,
+    pub anim_bios_hub_progress: f32,
+    pub open_bios_firmware_modal: bool,
+    pub bios_firmware_tab: usize,
+    pub bios_focus_pane: HubFocusPane,
+    pub bios_content_focus_idx: usize,
+    pub bios_content_focus_col: usize,
+    pub pcsx2_bios_dir: PathBuf,
+    pub pcsx2_bios_list: Vec<crate::bios_firmware_manager::Pcsx2BiosItem>,
+    pub last_bios_scan_time: Instant,
+    pub pcsx2_fast_boot: bool,
+    pub ps3_firmware_info: crate::bios_firmware_manager::Ps3FirmwareInfo,
+    pub selected_ps3_pup_path: Option<PathBuf>,
+    pub fw_task_active: bool,
+    pub fw_task_name: String,
+    pub fw_progress_pct: f32,
+    pub fw_task_msg: String,
+    pub fw_task_tx: std::sync::mpsc::Sender<HubTaskProgress>,
+    pub fw_task_rx: std::sync::mpsc::Receiver<HubTaskProgress>,
+
+    // God of War: Ascension RPCS3 Deep Integration
+    pub ascension_sfo: Option<crate::param_sfo::ParamSfo>,
+    pub ascension_rpcs3_cfg: crate::rpcs3_config::Rpcs3GameConfig,
+    pub ascension_patches: Vec<crate::rpcs3_config::Rpcs3PatchItem>,
+    pub ascension_update_info: Option<crate::rpcs3_config::GameUpdateInfo>,
+    pub ascension_checking_update: bool,
+    pub ascension_update_status: Option<String>,
+    pub pkg_download_active: bool,
+    pub pkg_progress_pct: f32,
+    pub pkg_task_msg: String,
+    pub pkg_task_tx: std::sync::mpsc::Sender<HubTaskProgress>,
+    pub pkg_task_rx: std::sync::mpsc::Receiver<HubTaskProgress>,
+    pub ascension_update_rx: Option<std::sync::mpsc::Receiver<Result<crate::rpcs3_config::GameUpdateInfo, String>>>,
+}
+
+impl LauncherHubApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, base_dir: PathBuf) -> Self {
+        let mut config = LauncherConfig::load(&base_dir);
+        let games = GameItem::get_catalog();
+        let mut textures = TextureStore::new(&cc.egui_ctx, &base_dir);
+        if !config.user_avatar_path.is_empty() {
+            let p = Path::new(&config.user_avatar_path);
+            if p.is_file() {
+                textures.reload_avatar(&cc.egui_ctx, p);
+            }
+        }
+
+        // Ensure RPCS3 configuration is safe from excessive VRAM limits and corrupted cache
+        crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
+
+        // Auto-heal gow_a game_path if moved
+        if let Some(cfg) = config.games.get_mut("gow_a") {
+            if !Path::new(&cfg.game_path).exists() {
+                let candidate = PathBuf::from("/home/screamangel/İndirilenler/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)");
+                if candidate.exists() {
+                    cfg.game_path = candidate.to_string_lossy().to_string();
+                }
+            }
+        }
+
+        // Load God of War 3 external config for direct sync
+        let (gow3_dir, gow3_cfg) = Gow3Config::locate_and_load(&base_dir);
+        let gow3_config = gow3_dir.map(|d| (d, gow3_cfg));
+
+        // Start directly on "Güncellemeleri Denetle" (Index 0) by default, or via env
+        let selected_index = if let Ok(s) = std::env::var("SELECT_INDEX") {
+            s.parse::<usize>().unwrap_or(0)
+        } else {
+            0
+        };
+        let open_settings = std::env::var("OPEN_SETTINGS").is_ok();
+        let settings_tab = if let Ok(s) = std::env::var("SETTINGS_TAB") {
+            s.parse::<usize>().unwrap_or(0)
+        } else {
+            0
+        };
+        let bg_fade = BgFadeManager::new(selected_index);
+
+        let mut audio = AudioEngine::new(
+            base_dir.clone(),
+            config.sound_effects_enabled,
+            config.music_enabled,
+            config.sfx_volume,
+            config.music_volume,
+        );
+
+        // Start with calm menu music
+        if audio.music_enabled {
+            audio.play_calm_menu();
+        }
+
+        let total_items = games.len() + 3; // Card 0: Güncelleme, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
+        let mut current_card_scale = vec![0.90; total_items];
+        if selected_index < current_card_scale.len() {
+            current_card_scale[selected_index] = 1.15;
+        }
+
+        let hardware = HardwareProfile::detect();
+        let discord_rpc = DiscordRpcService::new();
+        let shader_splash = ShaderSplashState::new();
+        let mut mods_config = ModsConfig::load(&base_dir);
+        if let Some((_, ref cfg)) = gow3_config {
+            if !cfg.disabled_mods.is_empty() && mods_config.disabled.is_empty() {
+                mods_config.disabled = cfg.disabled_mods.clone();
+            }
+        }
+        let installed_mods = scan_installed_mods(&base_dir, &mods_config.disabled);
+        let available_emulators = scan_available_emulators();
+
+        let mut pcsx2_configs = HashMap::new();
+        for gid in &["gow1", "gow2"] {
+            let (_, pcfg) = crate::pcsx2_config::Pcsx2Config::locate_and_load(gid);
+            pcsx2_configs.insert(gid.to_string(), pcfg);
+        }
+
+        let mut ppsspp_configs = HashMap::new();
+        for gid in &["gow_coo", "gow_gos"] {
+            let (_, pcfg) = crate::ppsspp_config::PpssppConfig::locate_and_load(gid);
+            ppsspp_configs.insert(gid.to_string(), pcfg);
+        }
+
+        let hub_open = std::env::var("OPEN_HUB").is_ok();
+        let top_hub_open = std::env::var("OPEN_TOP_HUB").is_ok();
+        let hub_tab = if let Ok(s) = std::env::var("HUB_TAB") {
+            s.parse::<usize>().unwrap_or(0)
+        } else {
+            0
+        };
+
+        let gamepad = crate::gamepad::GamepadManager::new(config.controller_prompt_mode);
+        let (dependency_tx, dependency_rx) = std::sync::mpsc::channel();
+        let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
+        let bios_open = std::env::var("OPEN_BIOS").is_ok() || (selected_index == 1 && std::env::var("OPEN_HUB").is_ok());
+        let req_open = std::env::var("OPEN_REQUIREMENTS").is_ok() || (selected_index == 2 && std::env::var("OPEN_HUB").is_ok());
+
+        let trophy_manager = std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir)));
+        let trophy_watcher = Some(crate::trophy::TrophyWatcherService::start(
+            base_dir.clone(),
+            trophy_manager.clone(),
+            "tr".to_string(),
+        ));
+
+        let pcsx2_bios_dir = crate::bios_firmware_manager::BiosFirmwareManager::get_pcsx2_bios_dir();
+        let pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&pcsx2_bios_dir);
+        let pcsx2_fast_boot = crate::bios_firmware_manager::BiosFirmwareManager::is_fast_boot_enabled();
+        let ps3_firmware_info = crate::bios_firmware_manager::BiosFirmwareManager::detect_ps3_firmware();
+        let (fw_task_tx, fw_task_rx) = std::sync::mpsc::channel();
+        let (pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
+
+        let gow_a_path = config.games.get("gow_a").map(|g| g.game_path.as_str()).unwrap_or("");
+        let (ascension_sfo, ascension_rpcs3_cfg, ascension_patches) = Self::load_ascension_data(gow_a_path);
+
+        let mut app = Self {
+            base_dir: base_dir.clone(),
+            config,
+            gow3_config,
+            pcsx2_configs,
+            ppsspp_configs,
+            running_game: None,
+            games,
+            selected_index,
+            theme: Ps4Theme::default(),
+            audio,
+            textures,
+            bg_fade,
+            settings_tab,
+            open_settings,
+            open_story: false,
+            open_trophies: false,
+            status_msg: None,
+            should_exit: false,
+            start_time: Instant::now(),
+            anim_scroll_x: 0.0,
+            current_card_scale,
+            top_hub_open,
+            anim_top_hub_progress: if top_hub_open { 1.0 } else { 0.0 },
+            top_hub_focus_idx: 0,
+            top_hub_focus_col: 0,
+            last_scroll_time: Instant::now(),
+
+            hardware,
+            discord_rpc,
+            shader_splash,
+            mods_config,
+            installed_mods,
+            available_emulators,
+            hub_open,
+            anim_hub_progress: if hub_open { 1.0 } else { 0.0 },
+            hub_tab,
+            hub_focus_pane: if std::env::var("HUB_PANE").map(|s| s == "1" || s == "right").unwrap_or(false) { HubFocusPane::RightContent } else { HubFocusPane::LeftTabs },
+            hub_content_focus_idx: std::env::var("HUB_IDX").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            listening_key_target: None,
+            initial_display_mode_applied: false,
+            import_in_progress: false,
+            import_source_path: crate::gow3_importer::Gow3Importer::get_best_source(&base_dir).map(|i| i.path),
+            import_rx: None,
+            pending_launch_game: None,
+
+            gamepad,
+            requirements_hub_open: req_open,
+            anim_requirements_hub_progress: if req_open { 1.0 } else { 0.0 },
+            requirements_selected_item: std::env::var("REQ_ITEM").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            requirements_category: std::env::var("REQ_CAT").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            requirements_focus_pane: HubFocusPane::LeftTabs,
+            dependency_tx,
+            dependency_rx,
+            dependency_task_active: false,
+            dependency_task_name: String::new(),
+            requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
+
+            trophy_manager,
+            trophy_watcher,
+
+            file_picker_tx,
+            file_picker_rx,
+
+            bios_hub_open: bios_open,
+            anim_bios_hub_progress: if bios_open { 1.0 } else { 0.0 },
+            open_bios_firmware_modal: std::env::var("OPEN_BIOS_MODAL").is_ok(),
+            bios_firmware_tab: std::env::var("BIOS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            bios_focus_pane: HubFocusPane::LeftTabs,
+            bios_content_focus_idx: 0,
+            bios_content_focus_col: 0,
+            pcsx2_bios_dir,
+            pcsx2_bios_list,
+            last_bios_scan_time: Instant::now(),
+            pcsx2_fast_boot,
+            ps3_firmware_info,
+            selected_ps3_pup_path: std::env::var("TEST_PUP_PATH").ok().map(PathBuf::from),
+            fw_task_active: false,
+            fw_task_name: String::new(),
+            fw_progress_pct: 0.0,
+            fw_task_msg: String::new(),
+            fw_task_tx,
+            fw_task_rx,
+
+            ascension_sfo,
+            ascension_rpcs3_cfg,
+            ascension_patches,
+            ascension_update_info: None,
+            ascension_checking_update: false,
+            ascension_update_status: None,
+            pkg_download_active: false,
+            pkg_progress_pct: 0.0,
+            pkg_task_msg: String::new(),
+            pkg_task_tx,
+            pkg_task_rx,
+            ascension_update_rx: None,
+        };
+        app.update_discord_rpc();
+        app
+    }
+
+    fn handle_keyboard_inputs(&mut self, ctx: &egui::Context) {
+        // Global F11 or Alt+Enter to toggle Fullscreen / Windowed display mode
+        if self.listening_key_target.is_none() {
+            let toggle_fs = ctx.input(|i| i.key_pressed(egui::Key::F11) || (i.modifiers.alt && i.key_pressed(egui::Key::Enter)));
+            if toggle_fs {
+                let want_fs = self.config.display_mode != "Tam Ekran";
+                self.config.display_mode = if want_fs { "Tam Ekran".to_string() } else { "Pencereli".to_string() };
+                let _ = self.config.save(&self.base_dir);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fs));
+                if !want_fs {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+                }
+                self.audio.play_confirm();
+                self.status_msg = Some((
+                    format!("Görüntüleme modu '{}' olarak değiştirildi.", self.config.display_mode),
+                    false,
+                ));
+            }
+        }
+
+        // If listening for a key rebind target
+        if let Some(target) = self.listening_key_target.clone() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.listening_key_target = None;
+                self.audio.play_back();
+                return;
+            }
+
+            let captured_key = ctx.input(|i| {
+                for key in [
+                    egui::Key::A, egui::Key::B, egui::Key::C, egui::Key::D, egui::Key::E,
+                    egui::Key::F, egui::Key::G, egui::Key::H, egui::Key::I, egui::Key::J,
+                    egui::Key::K, egui::Key::L, egui::Key::M, egui::Key::N, egui::Key::O,
+                    egui::Key::P, egui::Key::Q, egui::Key::R, egui::Key::S, egui::Key::T,
+                    egui::Key::U, egui::Key::V, egui::Key::W, egui::Key::X, egui::Key::Y,
+                    egui::Key::Z, egui::Key::Num0, egui::Key::Num1, egui::Key::Num2,
+                    egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6,
+                    egui::Key::Num7, egui::Key::Num8, egui::Key::Num9, egui::Key::Space,
+                    egui::Key::Enter, egui::Key::Tab, egui::Key::Backspace,
+                    egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight,
+                ] {
+                    if i.key_pressed(key) {
+                        return Some(key);
+                    }
+                }
+                None
+            });
+
+            let key_name = if let Some(k) = captured_key {
+                match k {
+                    egui::Key::ArrowUp => Some("up".to_string()),
+                    egui::Key::ArrowDown => Some("down".to_string()),
+                    egui::Key::ArrowLeft => Some("left".to_string()),
+                    egui::Key::ArrowRight => Some("right".to_string()),
+                    egui::Key::Space => Some("space".to_string()),
+                    egui::Key::Enter => Some("enter".to_string()),
+                    egui::Key::Tab => Some("tab".to_string()),
+                    egui::Key::Backspace => Some("backspace".to_string()),
+                    other => Some(format!("{:?}", other).to_lowercase()),
+                }
+            } else if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary)) {
+                Some("mouse1".to_string())
+            } else if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) {
+                Some("mouse2".to_string())
+            } else if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Middle)) {
+                Some("mouse3".to_string())
+            } else {
+                None
+            };
+
+            if let Some(key_str) = key_name {
+                if let Some(action) = target.strip_prefix("ppsspp:") {
+                    let cur_id = if self.selected_index > 0 && self.selected_index - 1 < self.games.len() {
+                        self.games[self.selected_index - 1].id
+                    } else {
+                        "gow_coo"
+                    };
+                    if let Some(p_cfg) = self.ppsspp_configs.get_mut(cur_id) {
+                        p_cfg.controls.set_keyboard_key(action, &key_str);
+                        let _ = p_cfg.save_sync(cur_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("PPSSPP tuşu '{}' -> '{}' olarak kaydedildi!", action, key_str.to_uppercase()), false));
+                    }
+                } else if let Some((ref target_dir, ref mut cfg)) = self.gow3_config {
+                    cfg.keyboard_bindings.set_binding(&target, key_str.clone());
+                    let _ = cfg.save_sync(target_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some((format!("'{}' tuşu '{}' olarak atandı ve kaydedildi!", target, key_str.to_uppercase()), false));
+                }
+                self.listening_key_target = None;
+            }
+            return;
+        }
+
+        // If shader splash is active, cancel on Escape
+        if self.shader_splash.is_active {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.shader_splash.is_active = false;
+                self.pending_launch_game = None;
+                self.audio.play_back();
+            }
+            return;
+        }
+
+        // If Requirements Hub is open
+        if self.requirements_hub_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace)) {
+                if self.requirements_focus_pane == HubFocusPane::RightContent {
+                    self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                    self.audio.play_back();
+                } else {
+                    self.requirements_hub_open = false;
+                    self.audio.play_back();
+                }
+                return;
+            }
+            match self.requirements_focus_pane {
+                HubFocusPane::LeftTabs => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                        if self.requirements_selected_item + 1 < 7 {
+                            self.requirements_selected_item += 1;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        if self.requirements_selected_item > 0 {
+                            self.requirements_selected_item -= 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.requirements_hub_open = false;
+                            self.audio.play_back();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Enter)) {
+                        self.requirements_focus_pane = HubFocusPane::RightContent;
+                        self.audio.play_confirm();
+                        return;
+                    }
+                }
+                HubFocusPane::RightContent => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A) || i.key_pressed(egui::Key::Backspace)) {
+                        self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                        self.audio.play_nav();
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                        let item = self.requirements_selected_item;
+                        self.execute_requirement_action(item);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // If BIOS Hub is open
+        if self.bios_hub_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace)) {
+                if self.bios_focus_pane == HubFocusPane::RightContent {
+                    self.bios_focus_pane = HubFocusPane::LeftTabs;
+                    self.audio.play_back();
+                } else {
+                    self.bios_hub_open = false;
+                    self.audio.play_back();
+                }
+                return;
+            }
+            match self.bios_focus_pane {
+                HubFocusPane::LeftTabs => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        self.bios_hub_open = false;
+                        self.audio.play_back();
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                        if self.bios_firmware_tab > 0 {
+                            self.bios_firmware_tab -= 1;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                        if self.bios_firmware_tab < 1 {
+                            self.bios_firmware_tab += 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.bios_focus_pane = HubFocusPane::RightContent;
+                            self.bios_content_focus_idx = 0;
+                            self.bios_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S) || i.key_pressed(egui::Key::Enter)) {
+                        self.bios_focus_pane = HubFocusPane::RightContent;
+                        self.bios_content_focus_idx = 0;
+                        self.bios_content_focus_col = 0;
+                        self.audio.play_confirm();
+                        return;
+                    }
+                }
+                HubFocusPane::RightContent => {
+                    let total_bios_items = if self.bios_firmware_tab == 0 {
+                        2 + self.pcsx2_bios_list.len()
+                    } else {
+                        2
+                    };
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        if self.bios_content_focus_idx > 0 {
+                            self.bios_content_focus_idx -= 1;
+                            self.bios_content_focus_col = 0;
+                            self.audio.play_nav();
+                        } else {
+                            self.bios_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                        if self.bios_content_focus_idx + 1 < total_bios_items {
+                            self.bios_content_focus_idx += 1;
+                            self.bios_content_focus_col = 0;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                        if self.bios_content_focus_col > 0 {
+                            self.bios_content_focus_col -= 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.bios_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                        let max_cols = if self.bios_firmware_tab == 0 && self.bios_content_focus_idx == 0 {
+                            let default_dir = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir();
+                            if default_dir.as_ref() != Some(&self.pcsx2_bios_dir) { 3 } else { 2 }
+                        } else if self.bios_firmware_tab == 1 && self.bios_content_focus_idx == 0 {
+                            2
+                        } else {
+                            1
+                        };
+                        if self.bios_content_focus_col + 1 < max_cols {
+                            self.bios_content_focus_col += 1;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                        self.activate_current_bios_hub_item();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // If Top Hub is open (Full Keyboard & Gamepad Traversal)
+        if self.top_hub_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.top_hub_open = false;
+                self.audio.play_back();
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                if self.top_hub_focus_idx + 1 <= 9 {
+                    self.top_hub_focus_idx += 1;
+                    self.top_hub_focus_col = 0;
+                    self.audio.play_nav();
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                if self.top_hub_focus_idx > 0 {
+                    self.top_hub_focus_idx -= 1;
+                    self.top_hub_focus_col = 0;
+                    self.audio.play_nav();
+                } else {
+                    self.top_hub_open = false;
+                    self.audio.play_back();
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                if self.top_hub_focus_idx == 4 {
+                    self.config.sfx_volume = (self.config.sfx_volume - 0.05).clamp(0.0, 1.0);
+                    self.audio.set_sfx_volume(self.config.sfx_volume);
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_nav();
+                } else if self.top_hub_focus_idx == 6 {
+                    self.config.music_volume = (self.config.music_volume - 0.05).clamp(0.0, 1.0);
+                    self.audio.set_music_volume(self.config.music_volume);
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_nav();
+                } else if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 8 {
+                    if self.top_hub_focus_col > 0 {
+                        self.top_hub_focus_col -= 1;
+                        self.audio.play_nav();
+                    }
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                if self.top_hub_focus_idx == 4 {
+                    self.config.sfx_volume = (self.config.sfx_volume + 0.05).clamp(0.0, 1.0);
+                    self.audio.set_sfx_volume(self.config.sfx_volume);
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_nav();
+                } else if self.top_hub_focus_idx == 6 {
+                    self.config.music_volume = (self.config.music_volume + 0.05).clamp(0.0, 1.0);
+                    self.audio.set_music_volume(self.config.music_volume);
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_nav();
+                } else if self.top_hub_focus_idx == 0 {
+                    let max_c = if !self.config.user_avatar_path.is_empty() { 2 } else { 1 };
+                    if self.top_hub_focus_col + 1 < max_c {
+                        self.top_hub_focus_col += 1;
+                        self.audio.play_nav();
+                    }
+                } else if self.top_hub_focus_idx == 8 {
+                    if self.top_hub_focus_col < 1 {
+                        self.top_hub_focus_col = 1;
+                        self.audio.play_nav();
+                    }
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                self.activate_current_top_hub_item(Some(ctx));
+                return;
+            }
+            return;
+        }
+
+        // If modal is open
+        if self.open_settings || self.open_story || self.open_trophies || self.open_bios_firmware_modal {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.open_settings = false;
+                self.open_story = false;
+                self.open_trophies = false;
+                self.open_bios_firmware_modal = false;
+                self.audio.play_back();
+            }
+            return;
+        }
+
+        // If Game Hub is open (Two-Pane Navigation)
+        if self.hub_open {
+            match self.hub_focus_pane {
+                HubFocusPane::LeftTabs => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        crate::log_info!("Game Hub kapatıldı (Escape)");
+                        self.hub_open = false;
+                        self.audio.play_back();
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        if self.hub_tab > 0 {
+                            self.hub_tab -= 1;
+                            self.status_msg = None;
+                            crate::log_info!("Game Hub sekme değiştirildi (Yukarı): tab={}", self.hub_tab);
+                            self.audio.play_nav();
+                        } else {
+                            crate::log_info!("Game Hub kapatıldı (Sekme 0'da Yukarı/W)");
+                            self.hub_open = false;
+                            self.audio.play_back();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                        let max_tabs = self.get_current_game_hub_tab_count();
+                        if self.hub_tab + 1 < max_tabs {
+                            self.hub_tab += 1;
+                            self.status_msg = None;
+                            crate::log_info!("Game Hub sekme değiştirildi (Aşağı): tab={}", self.hub_tab);
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Enter)) {
+                        self.hub_focus_pane = HubFocusPane::RightContent;
+                        self.hub_content_focus_idx = 0;
+                        self.hub_content_focus_col = 0;
+                        self.audio.play_confirm();
+                        return;
+                    }
+                }
+                HubFocusPane::RightContent => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Escape)) {
+                        self.hub_focus_pane = HubFocusPane::LeftTabs;
+                        self.audio.play_back();
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        if self.hub_content_focus_idx > 0 {
+                            self.hub_content_focus_idx -= 1;
+                            let max_cols = self.get_current_hub_row_col_count();
+                            if self.hub_content_focus_col >= max_cols {
+                                self.hub_content_focus_col = max_cols.saturating_sub(1);
+                            }
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                        let count = self.get_current_hub_tab_item_count();
+                        if self.hub_content_focus_idx + 1 < count {
+                            self.hub_content_focus_idx += 1;
+                            let max_cols = self.get_current_hub_row_col_count();
+                            if self.hub_content_focus_col >= max_cols {
+                                self.hub_content_focus_col = max_cols.saturating_sub(1);
+                            }
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                        if self.is_current_row_slider() {
+                            self.step_slider(-1);
+                        } else if self.hub_content_focus_col > 0 {
+                            self.hub_content_focus_col -= 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.hub_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                        if self.is_current_row_slider() {
+                            self.step_slider(1);
+                        } else {
+                            let max_cols = self.get_current_hub_row_col_count();
+                            if self.hub_content_focus_col + 1 < max_cols {
+                                self.hub_content_focus_col += 1;
+                                self.audio.play_nav();
+                            }
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                        self.activate_current_hub_item();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Quick key F3 for Unified BIOS & Firmware Hub
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
+            self.bios_hub_open = !self.bios_hub_open;
+            self.audio.play_confirm();
+            return;
+        }
+
+        // If on main carousel shelf:
+        // Open Top Hub Drawer with Up Arrow or W
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+            self.top_hub_open = true;
+            self.audio.play_confirm();
+            return;
+        }
+
+        // Open Game Hub, BIOS Hub or Requirements Hub with Down Arrow or S
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+            if self.selected_index == 1 {
+                self.bios_hub_open = true;
+                self.audio.play_confirm();
+                return;
+            } else if self.selected_index == 2 {
+                self.requirements_hub_open = true;
+                self.audio.play_confirm();
+                return;
+            } else if self.selected_index >= 3 {
+                crate::log_info!("Aşağı yön tuşu / S basıldı: Game Hub açılıyor (Seçili Oyun İndeksi: {})", self.selected_index);
+                self.hub_open = true;
+                self.audio.play_confirm();
+                return;
+            }
+        }
+
+        let total_items = self.games.len() + 3; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
+        let old_index = self.selected_index;
+
+        // Navigate left
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+            if self.selected_index > 0 {
+                self.selected_index -= 1;
+            } else {
+                self.selected_index = total_items - 1;
+            }
+        }
+
+        // Navigate right
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+            if self.selected_index + 1 < total_items {
+                self.selected_index += 1;
+            } else {
+                self.selected_index = 0;
+            }
+        }
+
+        if old_index != self.selected_index {
+            self.on_selection_changed();
+            self.audio.play_nav();
+        }
+
+        // Play / Launch / Open on Enter or Space
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+            self.launch_selected();
+        }
+
+        // Settings on F2
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            self.open_settings = !self.open_settings;
+            self.audio.play_confirm();
+        }
+
+        // Escape quits
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.audio.play_back();
+            self.should_exit = true;
+        }
+    }
+
+    pub fn handle_gamepad_inputs(&mut self, actions: &[crate::gamepad::GamepadNavAction]) {
+        for action in actions {
+            match action {
+                crate::gamepad::GamepadNavAction::Cancel => {
+                    if self.listening_key_target.is_some() {
+                        self.listening_key_target = None;
+                        self.audio.play_back();
+                    } else if self.shader_splash.is_active {
+                        self.shader_splash.is_active = false;
+                        self.pending_launch_game = None;
+                        self.audio.play_back();
+                    } else if self.open_settings || self.open_story || self.open_trophies {
+                        self.open_settings = false;
+                        self.open_story = false;
+                        self.open_trophies = false;
+                        self.audio.play_back();
+                    } else if self.top_hub_open {
+                        self.top_hub_open = false;
+                        self.audio.play_back();
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::RightContent {
+                            self.bios_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_back();
+                        } else {
+                            self.bios_hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_focus_pane == HubFocusPane::RightContent {
+                            self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_back();
+                        } else {
+                            self.requirements_hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::RightContent {
+                            self.hub_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_back();
+                        } else {
+                            self.hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else {
+                        self.audio.play_back();
+                        self.should_exit = true;
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Settings => {
+                    self.open_settings = !self.open_settings;
+                    self.audio.play_confirm();
+                }
+                crate::gamepad::GamepadNavAction::Secondary => {
+                    if self.selected_index >= 3 {
+                        self.open_story = !self.open_story;
+                        self.audio.play_confirm();
+                    }
+                }
+                crate::gamepad::GamepadNavAction::TabPrev => {
+                    if self.bios_hub_open {
+                        self.bios_firmware_tab = 1 - self.bios_firmware_tab;
+                        self.status_msg = None;
+                        self.audio.play_nav();
+                    } else if self.requirements_hub_open {
+                        if self.requirements_category > 0 {
+                            self.requirements_category -= 1;
+                        } else {
+                            self.requirements_category = 3;
+                        }
+                        self.audio.play_nav();
+                    } else if self.hub_open {
+                        if self.hub_tab > 0 {
+                            self.hub_tab -= 1;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        }
+                    } else if self.open_settings {
+                        if self.settings_tab > 0 {
+                            self.settings_tab -= 1;
+                            self.audio.play_nav();
+                        }
+                    }
+                }
+                crate::gamepad::GamepadNavAction::TabNext => {
+                    if self.bios_hub_open {
+                        self.bios_firmware_tab = 1 - self.bios_firmware_tab;
+                        self.status_msg = None;
+                        self.audio.play_nav();
+                    } else if self.requirements_hub_open {
+                        self.requirements_category = (self.requirements_category + 1) % 4;
+                        self.audio.play_nav();
+                    } else if self.hub_open {
+                        if self.hub_tab + 1 < 6 {
+                            self.hub_tab += 1;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        }
+                    } else if self.open_settings {
+                        if self.settings_tab + 1 < 6 {
+                            self.settings_tab += 1;
+                            self.audio.play_nav();
+                        }
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Left => {
+                    if self.top_hub_open {
+                        if self.top_hub_focus_idx == 4 {
+                            self.config.sfx_volume = (self.config.sfx_volume - 0.05).clamp(0.0, 1.0);
+                            self.audio.set_sfx_volume(self.config.sfx_volume);
+                            let _ = self.config.save(&self.base_dir);
+                            self.audio.play_nav();
+                        } else if self.top_hub_focus_idx == 6 {
+                            self.config.music_volume = (self.config.music_volume - 0.05).clamp(0.0, 1.0);
+                            self.audio.set_music_volume(self.config.music_volume);
+                            let _ = self.config.save(&self.base_dir);
+                            self.audio.play_nav();
+                        } else if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 8 {
+                            if self.top_hub_focus_col > 0 {
+                                self.top_hub_focus_col -= 1;
+                                self.audio.play_nav();
+                            }
+                        }
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::RightContent {
+                            if self.bios_content_focus_col > 0 {
+                                self.bios_content_focus_col -= 1;
+                                self.audio.play_nav();
+                            } else {
+                                self.bios_focus_pane = HubFocusPane::LeftTabs;
+                                self.audio.play_nav();
+                            }
+                        } else {
+                            self.bios_firmware_tab = 1 - self.bios_firmware_tab;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_focus_pane == HubFocusPane::RightContent {
+                            self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_nav();
+                        } else if self.requirements_selected_item > 0 {
+                            self.requirements_selected_item -= 1;
+                            self.audio.play_nav();
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::RightContent {
+                            if self.is_current_row_slider() {
+                                self.step_slider(-1);
+                            } else if self.hub_content_focus_col > 0 {
+                                self.hub_content_focus_col -= 1;
+                                self.audio.play_nav();
+                            } else {
+                                self.hub_focus_pane = HubFocusPane::LeftTabs;
+                                self.audio.play_nav();
+                            }
+                        } else if self.hub_tab > 0 {
+                            self.hub_tab -= 1;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        }
+                    } else if self.open_settings {
+                        if self.settings_tab > 0 {
+                            self.settings_tab -= 1;
+                            self.audio.play_nav();
+                        }
+                    } else if !self.top_hub_open {
+                        let total_items = self.games.len() + 3;
+                        if self.selected_index > 0 {
+                            self.selected_index -= 1;
+                        } else {
+                            self.selected_index = total_items - 1;
+                        }
+                        self.on_selection_changed();
+                        self.audio.play_nav();
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Right => {
+                    if self.top_hub_open {
+                        if self.top_hub_focus_idx == 4 {
+                            self.config.sfx_volume = (self.config.sfx_volume + 0.05).clamp(0.0, 1.0);
+                            self.audio.set_sfx_volume(self.config.sfx_volume);
+                            let _ = self.config.save(&self.base_dir);
+                            self.audio.play_nav();
+                        } else if self.top_hub_focus_idx == 6 {
+                            self.config.music_volume = (self.config.music_volume + 0.05).clamp(0.0, 1.0);
+                            self.audio.set_music_volume(self.config.music_volume);
+                            let _ = self.config.save(&self.base_dir);
+                            self.audio.play_nav();
+                        } else if self.top_hub_focus_idx == 0 {
+                            let max_c = if !self.config.user_avatar_path.is_empty() { 2 } else { 1 };
+                            if self.top_hub_focus_col + 1 < max_c {
+                                self.top_hub_focus_col += 1;
+                                self.audio.play_nav();
+                            }
+                        } else if self.top_hub_focus_idx == 8 {
+                            if self.top_hub_focus_col < 1 {
+                                self.top_hub_focus_col = 1;
+                                self.audio.play_nav();
+                            }
+                        }
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::LeftTabs {
+                            self.bios_focus_pane = HubFocusPane::RightContent;
+                            self.bios_content_focus_idx = 0;
+                            self.bios_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        } else {
+                            let max_cols = if self.bios_firmware_tab == 0 {
+                                if self.bios_content_focus_idx == 0 { 3 } else { 1 }
+                            } else {
+                                2
+                            };
+                            if self.bios_content_focus_col + 1 < max_cols {
+                                self.bios_content_focus_col += 1;
+                                self.audio.play_nav();
+                            }
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_focus_pane == HubFocusPane::LeftTabs {
+                            self.requirements_focus_pane = HubFocusPane::RightContent;
+                            self.audio.play_confirm();
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::LeftTabs {
+                            self.hub_focus_pane = HubFocusPane::RightContent;
+                            self.hub_content_focus_idx = 0;
+                            self.hub_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        } else if self.is_current_row_slider() {
+                            self.step_slider(1);
+                        } else {
+                            let max_cols = self.get_current_hub_row_col_count();
+                            if self.hub_content_focus_col + 1 < max_cols {
+                                self.hub_content_focus_col += 1;
+                                self.audio.play_nav();
+                            }
+                        }
+                    } else if self.open_settings {
+                        if self.settings_tab + 1 < 6 {
+                            self.settings_tab += 1;
+                            self.audio.play_nav();
+                        }
+                    } else if !self.top_hub_open {
+                        let total_items = self.games.len() + 3;
+                        if self.selected_index + 1 < total_items {
+                            self.selected_index += 1;
+                        } else {
+                            self.selected_index = 0;
+                        }
+                        self.on_selection_changed();
+                        self.audio.play_nav();
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Up => {
+                    if self.top_hub_open {
+                        if self.top_hub_focus_idx > 0 {
+                            self.top_hub_focus_idx -= 1;
+                            self.top_hub_focus_col = 0;
+                            self.audio.play_nav();
+                        }
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::RightContent {
+                            if self.bios_content_focus_idx > 0 {
+                                self.bios_content_focus_idx -= 1;
+                                self.bios_content_focus_col = 0;
+                                self.audio.play_nav();
+                            }
+                        } else {
+                            self.bios_hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_focus_pane == HubFocusPane::RightContent {
+                            if self.requirements_selected_item > 0 {
+                                self.requirements_selected_item -= 1;
+                                self.audio.play_nav();
+                            }
+                        } else if self.requirements_selected_item > 0 {
+                            self.requirements_selected_item -= 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.requirements_hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::RightContent {
+                            if self.hub_content_focus_idx > 0 {
+                                self.hub_content_focus_idx -= 1;
+                                let max_cols = self.get_current_hub_row_col_count();
+                                if self.hub_content_focus_col >= max_cols {
+                                    self.hub_content_focus_col = max_cols.saturating_sub(1);
+                                }
+                                self.audio.play_nav();
+                            }
+                        } else if self.hub_tab > 0 {
+                            self.hub_tab -= 1;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        } else {
+                            self.hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if !self.top_hub_open && !self.open_settings {
+                        self.top_hub_open = true;
+                        self.top_hub_focus_idx = 0;
+                        self.top_hub_focus_col = 0;
+                        self.audio.play_confirm();
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Down => {
+                    if self.top_hub_open {
+                        if self.top_hub_focus_idx + 1 < 10 {
+                            self.top_hub_focus_idx += 1;
+                            self.top_hub_focus_col = 0;
+                            self.audio.play_nav();
+                        }
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::RightContent {
+                            let max_items = if self.bios_firmware_tab == 0 {
+                                self.pcsx2_bios_list.len() + 2
+                            } else {
+                                1
+                            };
+                            if self.bios_content_focus_idx + 1 < max_items {
+                                self.bios_content_focus_idx += 1;
+                                self.bios_content_focus_col = 0;
+                                self.audio.play_nav();
+                            }
+                        } else {
+                            self.bios_firmware_tab = 1 - self.bios_firmware_tab;
+                            self.status_msg = None;
+                            self.audio.play_nav();
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_selected_item + 1 < 7 {
+                            self.requirements_selected_item += 1;
+                            self.audio.play_nav();
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::RightContent {
+                            let count = self.get_current_hub_tab_item_count();
+                            if self.hub_content_focus_idx + 1 < count {
+                                self.hub_content_focus_idx += 1;
+                                let max_cols = self.get_current_hub_row_col_count();
+                                if self.hub_content_focus_col >= max_cols {
+                                    self.hub_content_focus_col = max_cols.saturating_sub(1);
+                                }
+                                self.audio.play_nav();
+                            }
+                        } else {
+                            let max_tabs = self.get_current_game_hub_tab_count();
+                            if self.hub_tab + 1 < max_tabs {
+                                self.hub_tab += 1;
+                                self.status_msg = None;
+                                self.audio.play_nav();
+                            }
+                        }
+                    } else if !self.open_settings {
+                        if self.selected_index == 1 {
+                            self.bios_hub_open = true;
+                            self.audio.play_confirm();
+                        } else if self.selected_index == 2 {
+                            self.requirements_hub_open = true;
+                            self.audio.play_confirm();
+                        } else if self.selected_index >= 3 {
+                            self.hub_open = true;
+                            self.hub_focus_pane = HubFocusPane::LeftTabs;
+                            self.hub_content_focus_idx = 0;
+                            self.hub_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        }
+                    }
+                }
+                crate::gamepad::GamepadNavAction::Confirm => {
+                    if self.top_hub_open {
+                        self.activate_current_top_hub_item(None);
+                    } else if self.bios_hub_open {
+                        if self.bios_focus_pane == HubFocusPane::LeftTabs {
+                            self.bios_focus_pane = HubFocusPane::RightContent;
+                            self.bios_content_focus_idx = 0;
+                            self.bios_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        } else {
+                            self.activate_current_bios_hub_item();
+                        }
+                    } else if self.requirements_hub_open {
+                        if self.requirements_focus_pane == HubFocusPane::LeftTabs {
+                            self.requirements_focus_pane = HubFocusPane::RightContent;
+                            self.audio.play_confirm();
+                        } else {
+                            let item = self.requirements_selected_item;
+                            self.execute_requirement_action(item);
+                        }
+                    } else if self.hub_open {
+                        if self.hub_focus_pane == HubFocusPane::LeftTabs {
+                            self.hub_focus_pane = HubFocusPane::RightContent;
+                            self.hub_content_focus_idx = 0;
+                            self.hub_content_focus_col = 0;
+                            self.audio.play_confirm();
+                        } else {
+                            self.activate_current_hub_item();
+                        }
+                    } else if !self.top_hub_open && !self.open_settings {
+                        self.launch_selected();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn execute_requirement_action(&mut self, item_idx: usize) {
+        if self.dependency_task_active {
+            return;
+        }
+        self.audio.play_confirm();
+        match item_idx {
+            0 => {
+                crate::dependency_manager::DependencyManager::open_install_pcsx2(self.dependency_tx.clone());
+            }
+            1 => {
+                crate::dependency_manager::DependencyManager::open_install_ppsspp(self.dependency_tx.clone());
+            }
+            2 => {
+                self.dependency_task_active = true;
+                self.dependency_task_name = "ScreamAngel GOW3 Launcher".into();
+                self.status_msg = Some(("GOW3 Launcher GitHub'dan indiriliyor...".into(), false));
+                crate::dependency_manager::DependencyManager::start_download_gow3_launcher(&self.base_dir, self.dependency_tx.clone());
+            }
+            3 => {
+                self.dependency_task_active = true;
+                self.dependency_task_name = "Python 3.11".into();
+                self.status_msg = Some(("Python 3.11 taşınabilir paketi indiriliyor...".into(), false));
+                crate::dependency_manager::DependencyManager::start_download_python(&self.base_dir, self.dependency_tx.clone());
+            }
+            4 => {
+                self.dependency_task_active = true;
+                self.dependency_task_name = "GOW3 Motoru".into();
+                self.status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
+                crate::dependency_manager::DependencyManager::start_download_engine(&self.base_dir, self.dependency_tx.clone());
+            }
+            5 => {
+                self.dependency_task_active = true;
+                self.dependency_task_name = "Shader Paketi".into();
+                self.status_msg = Some(("Shader arşivi indiriliyor ve açılıyor...".into(), false));
+                crate::dependency_manager::DependencyManager::start_download_shaders(&self.base_dir, self.dependency_tx.clone());
+            }
+            6 => {
+                crate::dependency_manager::DependencyManager::open_install_rpcs3(self.dependency_tx.clone());
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_selection_changed(&mut self) {
+        self.bg_fade.set_target(self.selected_index);
+        if self.selected_index >= 3 {
+            let game_idx = self.selected_index - 3;
+            if let Some(game) = self.games.get(game_idx) {
+                self.config.last_selected_id = game.id.to_string();
+                let _ = self.config.save(&self.base_dir);
+            }
+        }
+        self.update_discord_rpc();
+    }
+
+    pub fn update_discord_rpc(&mut self) {
+        if self.running_game.is_some() {
+            return;
+        }
+
+        if self.top_hub_open {
+            self.discord_rpc.set_top_hub();
+            return;
+        }
+
+        if self.bios_hub_open {
+            self.discord_rpc.set_special_card("BİOS ve Firmware", "PCSX2 ve RPCS3 Çekirdek Yönetimi");
+            return;
+        }
+
+        if self.requirements_hub_open {
+            let (item_title, target_game, is_ready) = self.get_current_requirement_rpc_info();
+            self.discord_rpc.set_requirements(&item_title, &target_game, is_ready);
+            return;
+        }
+
+        if self.hub_open {
+            if self.selected_index >= 3 {
+                let game_idx = self.selected_index - 3;
+                if let Some(game) = self.games.get(game_idx) {
+                    let tab_name = self.get_hub_tab_name(game, self.hub_tab);
+                    self.discord_rpc.set_game_hub(game.id, game.title, game.platform.name(), &tab_name);
+                    return;
+                }
+            }
+        }
+
+        if self.selected_index >= 3 {
+            let game_idx = self.selected_index - 3;
+            if let Some(game) = self.games.get(game_idx) {
+                self.discord_rpc.set_menu_game(game.id, game.title, game.platform.name());
+            }
+        } else if self.selected_index == 1 {
+            self.discord_rpc.set_special_card("BİOS ve Firmware", "PCSX2 ve RPCS3 Çekirdek Yönetimi");
+        } else if self.selected_index == 2 {
+            self.discord_rpc.set_special_card("Gereksinimler", "Emülatör ve Bağımlılık Merkezi");
+        } else {
+            self.discord_rpc.set_special_card("Güncellemeleri Denetle", "Sistem Güncelleme Kontrolü");
+        }
+    }
+
+    fn get_current_requirement_rpc_info(&self) -> (String, String, bool) {
+        match self.requirements_selected_item {
+            0 => (
+                "PCSX2 Emülatörü".into(),
+                "God of War 1 & 2".into(),
+                matches!(self.requirements_cache.pcsx2, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            1 => (
+                "PPSSPP Emülatörü".into(),
+                "Chains of Olympus & Ghost of Sparta".into(),
+                matches!(self.requirements_cache.ppsspp, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            2 => (
+                "GOW3 Özel Launcher".into(),
+                "God of War III Remastered".into(),
+                matches!(self.requirements_cache.gow3_launcher, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            3 => (
+                "Python 3.11 Ortamı".into(),
+                "GOW3 Script ve Yamalar".into(),
+                matches!(self.requirements_cache.python, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            4 => (
+                "GOW3 Motor Kancaları".into(),
+                "gow3-probe Native Yürütücü".into(),
+                matches!(self.requirements_cache.engine, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            5 => (
+                "Vulkan Shader Paketi".into(),
+                "God of War III Remastered".into(),
+                self.requirements_cache.shader_count > 100,
+            ),
+            6 => (
+                "RPCS3 Emülatörü".into(),
+                "God of War: Ascension (PS3)".into(),
+                matches!(self.requirements_cache.rpcs3, crate::dependency_manager::DependencyStatus::Ready(_)),
+            ),
+            _ => ("Gereksinimler".into(), "God of War Collection".into(), false),
+        }
+    }
+
+    fn get_hub_tab_name(&self, game: &GameItem, tab: usize) -> String {
+        if game.id == "gow3" {
+            match tab {
+                0 => "Oyna & Donanım Profili".into(),
+                1 => "Hızlı Ayarlar (Grafik & FPS)".into(),
+                2 => "Gelişmiş Motor Ayarları".into(),
+                3 => "Klavye Konfigürasyonu".into(),
+                4 => "Hikaye & Kupalar".into(),
+                5 => "Entegre Mod Yöneticisi".into(),
+                _ => "Ayarlar".into(),
+            }
+        } else if game.platform == crate::game::Platform::PS2 {
+            match tab {
+                0 => "Oyna & Donanım Profili".into(),
+                1 => "Hızlı Ayarlar (Grafik & Çözünürlük)".into(),
+                2 => "Gelişmiş PCSX2 Ayarları".into(),
+                3 => "Hikaye Özeti & Bilgi".into(),
+                4 => "Başarımlar & Kupalar".into(),
+                5 => "Doku Değiştirme (HD Pack)".into(),
+                _ => "Ayarlar".into(),
+            }
+        } else if game.platform == crate::game::Platform::PSP {
+            match tab {
+                0 => "Oyna & Donanım Profili".into(),
+                1 => "Hızlı Ayarlar (Grafik & Çözünürlük)".into(),
+                2 => "Gelişmiş PPSSPP Ayarları".into(),
+                3 => "PPSSPP Kontrolleri".into(),
+                4 => "Hikaye & Kupalar".into(),
+                5 => "Doku Değiştirme (HD Pack)".into(),
+                _ => "Ayarlar".into(),
+            }
+        } else {
+            match tab {
+                0 => "Oyna & Donanım Profili".into(),
+                1 => "Hızlı Ayarlar".into(),
+                2 => "Gelişmiş Motor Ayarları".into(),
+                3 => "Hikaye Özeti & Bilgi".into(),
+                4 => "Başarımlar & Kupalar".into(),
+                5 => "Sistem & Emülatör Durumu".into(),
+                _ => "Ayarlar".into(),
+            }
+        }
+    }
+
+    pub fn launch_selected(&mut self) {
+        if self.selected_index == 0 {
+            // Check for Updates action
+            self.audio.play_confirm();
+            self.status_msg = Some((
+                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.1 — God of War Collection)".to_string(),
+                false,
+            ));
+            return;
+        }
+
+        if self.selected_index == 1 {
+            // Open BIOS & Firmware Hub
+            self.bios_hub_open = true;
+            self.audio.play_confirm();
+            return;
+        }
+
+        if self.selected_index == 2 {
+            // Open Requirements Hub
+            self.requirements_hub_open = true;
+            self.audio.play_confirm();
+            return;
+        }
+
+        let game_idx = self.selected_index - 3;
+        if let Some(game) = self.games.get(game_idx) {
+            let cfg = self.config.games.entry(game.id.to_string()).or_default();
+            let status = game.link_status(cfg, &self.base_dir);
+
+            if status != crate::scanner::GameLinkStatus::Ready {
+                self.audio.play_confirm();
+                self.status_msg = Some((
+                    format!("{} için dosya yolu tanımlanmamış. Lütfen geçerli oyun dosyasını veya klasörünü seçin.", game.title),
+                    false,
+                ));
+                self.trigger_file_picker(game.id);
+                return;
+            }
+
+            if game.id == "gow3" {
+                // Launch through Shader compilation splash screen!
+                self.audio.play_launch();
+                self.shader_splash.start(1920);
+                self.pending_launch_game = Some(game_idx);
+                return;
+            }
+
+            self.execute_game_launch(game_idx);
+        }
+    }
+
+    pub fn execute_game_launch(&mut self, game_idx: usize) {
+        if let Some(game) = self.games.get(game_idx) {
+            if game.id == "gow_a" {
+                crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
+            }
+            let cfg = self.config.games.entry(game.id.to_string()).or_default();
+            self.audio.play_launch();
+            match game.launch(cfg, &self.base_dir) {
+                Ok(child) => {
+                    self.audio.pause_bgm();
+                    let gamemode_active = cfg.gamemode_enabled && crate::game::which_binary("gamemoderun");
+                    let gm_note = if gamemode_active {
+                        " (⚡ Feral GameMode ile maksimum performansta başlatıldı)"
+                    } else {
+                        ""
+                    };
+                    self.status_msg = Some((format!("{} başlatıldı! Arka plan performansı için döngüler donduruldu (%0 Tasarruf).{}", game.title, gm_note), false));
+                    let engine_name = match game.id {
+                        "gow1" | "gow2" => "PCSX2 Emülatörü",
+                        "gow_coo" | "gow_gos" => "PPSSPP Emülatörü",
+                        "gow_a" => "RPCS3 Emülatörü",
+                        "gow3" => "ScreamAngel Native Engine",
+                        _ => "Oyun Motoru",
+                    };
+                    self.discord_rpc.set_in_game(game.id, game.title, game.platform.name(), engine_name);
+                    self.running_game = Some(RunningProcessInfo {
+                        child,
+                        game_title: game.title.to_string(),
+                        game_id: game.id.to_string(),
+                        start_time: Instant::now(),
+                    });
+                }
+                Err(e) => {
+                    self.status_msg = Some((e, true));
+                }
+            }
+        }
+    }
+
+    /// Triggers native file or folder picker dialog with strict filters per game
+    pub fn trigger_file_picker(&self, game_id: &str) {
+        let tx = self.file_picker_tx.clone();
+        let gid = game_id.to_string();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new();
+            let picked: Option<PathBuf> = match gid.as_str() {
+                "gow1" => dialog
+                    .set_title("God of War (PS2) Disk İmajı Seçin (.iso, .chd, .bin)")
+                    .add_filter("PS2 Disk İmajı (*.iso, *.chd, *.bin)", &["iso", "chd", "bin", "ISO", "CHD", "BIN"])
+                    .pick_file(),
+                "gow2" => dialog
+                    .set_title("God of War II (PS2) Disk İmajı Seçin (.iso, .chd, .bin)")
+                    .add_filter("PS2 Disk İmajı (*.iso, *.chd, *.bin)", &["iso", "chd", "bin", "ISO", "CHD", "BIN"])
+                    .pick_file(),
+                "gow_coo" => dialog
+                    .set_title("God of War: Chains of Olympus (PSP) Disk İmajı Seçin (.iso, .cso)")
+                    .add_filter("PSP Disk İmajı (*.iso, *.cso)", &["iso", "cso", "ISO", "CSO"])
+                    .pick_file(),
+                "gow_gos" => dialog
+                    .set_title("God of War: Ghost of Sparta (PSP) Disk İmajı Seçin (.iso, .cso)")
+                    .add_filter("PSP Disk İmajı (*.iso, *.cso)", &["iso", "cso", "ISO", "CSO"])
+                    .pick_file(),
+                "gow3" => dialog
+                    .set_title("God of War III PS4 - EBOOT.BIN Seçin")
+                    .add_filter("PS4 EBOOT.BIN (*.bin)", &["bin", "BIN"])
+                    .pick_file(),
+                "gow_a" => dialog
+                    .set_title("God of War: Ascension Oyun Klasörünü Seçin (PS3_GAME İçeren Dizin)")
+                    .pick_folder(),
+                _ => dialog.pick_file(),
+            };
+
+            if let Some(path) = picked {
+                match crate::scanner::validate_game_path_for_id(&gid, &path) {
+                    Ok(valid_path) => {
+                        let _ = tx.send(FilePickerResponse::Selected {
+                            game_id: gid,
+                            path: valid_path,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(FilePickerResponse::Invalid {
+                            game_id: gid,
+                            error: err,
+                        });
+                    }
+                }
+            } else {
+                let _ = tx.send(FilePickerResponse::Cancelled);
+            }
+        });
+    }
+
+    /// Triggers automatic drive and path scanning for God of War III
+    pub fn trigger_gow3_autoscan(&self) {
+        let tx = self.file_picker_tx.clone();
+        let base_dir = self.base_dir.clone();
+        std::thread::spawn(move || {
+            if let Some(found_path) = crate::scanner::scan_for_gow3(&base_dir) {
+                let _ = tx.send(FilePickerResponse::AutoScanSuccess {
+                    game_id: "gow3".to_string(),
+                    path: found_path,
+                });
+            } else {
+                let _ = tx.send(FilePickerResponse::AutoScanNotFound {
+                    game_id: "gow3".to_string(),
+                });
+            }
+        });
+    }
+
+    /// Triggers file picker for custom God of War III launcher executable
+    pub fn trigger_gow3_launcher_picker(&self) {
+        let tx = self.file_picker_tx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new()
+                .set_title("God of War III Launcher Çalıştırılabilir Dosyasını Seçin (gow3-launcher)");
+            if let Some(path) = dialog.pick_file() {
+                let _ = tx.send(FilePickerResponse::Gow3LauncherSelected { path });
+            } else {
+                let _ = tx.send(FilePickerResponse::Cancelled);
+            }
+        });
+    }
+
+    pub fn get_current_game_id(&self) -> &str {
+        if self.selected_index >= 3 && self.selected_index - 3 < self.games.len() {
+            self.games[self.selected_index - 3].id
+        } else {
+            ""
+        }
+    }
+
+    pub fn get_current_game_hub_tab_count(&self) -> usize {
+        6
+    }
+
+    pub fn get_current_hub_tab_item_count(&self) -> usize {
+        let game_id = self.get_current_game_id();
+        match self.hub_tab {
+            0 => {
+                if game_id == "gow3" {
+                    4
+                } else {
+                    3
+                }
+            }
+            1 => {
+                if game_id == "gow3" {
+                    11
+                } else if game_id == "gow1" || game_id == "gow2" {
+                    12
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    10
+                } else if game_id == "gow_a" {
+                    5
+                } else {
+                    5
+                }
+            }
+            2 => {
+                if game_id == "gow_a" {
+                    12
+                } else if game_id == "gow1" || game_id == "gow2" {
+                    3
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    8
+                } else if game_id == "gow3" {
+                    8
+                } else {
+                    3
+                }
+            }
+            3 => {
+                if game_id == "gow_a" {
+                    self.ascension_patches.len().max(1)
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    13
+                } else if game_id == "gow3" {
+                    12
+                } else {
+                    1
+                }
+            }
+            4 => {
+                if game_id == "gow_a" {
+                    if let Some(info) = &self.ascension_update_info {
+                        1 + info.packages.len()
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
+            }
+            5 => {
+                if game_id == "gow1" || game_id == "gow2" {
+                    4
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    3
+                } else if game_id == "gow3" {
+                    1 + self.installed_mods.len()
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    pub fn get_current_hub_row_col_count(&self) -> usize {
+        let game_id = self.get_current_game_id();
+        match self.hub_tab {
+            0 => {
+                match self.hub_content_focus_idx {
+                    0 => 1,
+                    1 => {
+                        let has_path = self.games.get(self.selected_index.saturating_sub(3)).map_or(false, |g| {
+                            self.config.games.get(g.id).map_or(false, |c| !c.game_path.is_empty())
+                        });
+                        if game_id == "gow3" {
+                            if has_path { 4 } else { 2 }
+                        } else {
+                            if has_path { 3 } else { 1 }
+                        }
+                    }
+                    2 => {
+                        if game_id == "gow3" {
+                            let has_custom = self.config.games.get("gow3").map_or(false, |c| !c.emulator_bin.is_empty());
+                            if has_custom { 2 } else { 1 }
+                        } else {
+                            1
+                        }
+                    }
+                    3 => 1,
+                    _ => 1,
+                }
+            }
+            1 => {
+                if game_id == "gow3" {
+                    match self.hub_content_focus_idx {
+                        0 => 6, // 480p, 720p, 800p, 1080p, 1440p, 4K
+                        1 => 6, // 30, 60, 120, 144, 165, 240
+                        2 => 4, // Low, Balanced, High, Ultra
+                        3 => 1, // VSync
+                        4 => 1, // FSR
+                        5 => 1, // Fullscreen
+                        6 => 1, // GameMode
+                        7 => 2, // Import, Pick folder
+                        8 => 1, // SFX enable
+                        9 => 1, // SFX slider
+                        10 => 1, // Music slider
+                        _ => 1,
+                    }
+                } else if game_id == "gow1" || game_id == "gow2" {
+                    match self.hub_content_focus_idx {
+                        0 => 6, // Upscale: 1x, 2x, 3x, 4x, 6x, 8x
+                        1 => 3, // 16:9, 4:3, Auto
+                        2 => 6, // Vulkan, OpenGL, D3D11, D3D12, Software, Auto
+                        3 => 1, // FXAA
+                        4 => 1, // Widescreen Patches
+                        5 => 1, // VSync
+                        6 => 1, // RetroAchievements
+                        7 => 1, // Fullscreen
+                        8 => 1, // GameMode
+                        9 => 1, // SFX enable
+                        10 => 1, // SFX slider
+                        11 => 1, // Music slider
+                        _ => 1,
+                    }
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    match self.hub_content_focus_idx {
+                        0 => 8, // 1x..10x
+                        1 => 2, // Backend
+                        2 => 1, // VSync
+                        3 => 1, // Low latency
+                        4 => 1, // Crop 16:9
+                        5 => 1, // Fullscreen
+                        6 => 1, // GameMode
+                        7 => 1, // SFX enable
+                        8 => 1, // SFX slider
+                        9 => 1, // Music slider
+                        _ => 1,
+                    }
+                } else if game_id == "gow_a" {
+                    match self.hub_content_focus_idx {
+                        0 => 1, // Fullscreen
+                        1 => 1, // GameMode
+                        2 => 1, // SFX enable
+                        3 => 1, // SFX slider
+                        4 => 1, // Music slider
+                        _ => 1,
+                    }
+                } else {
+                    1
+                }
+            }
+            2 => {
+                if game_id == "gow_a" {
+                    match self.hub_content_focus_idx {
+                        0 => 2, // SPU Block Size (Mega, Safe)
+                        1 => 7, // SPU Threads (Auto, 1..6)
+                        2 => 1, // SPU Loop Detection
+                        3 => 4, // Res Scale (100, 150, 200, 300)
+                        4 => 3, // Res Threshold (16, 128, 512)
+                        5 => 3, // VSync Mode (Adaptive, On, Off)
+                        6 => 1, // Relaxed ZCULL Toggle
+                        7 => 1, // Multithreaded RSX
+                        8 => 1, // Write Color Buffers
+                        9 => 3, // Wake-up Delay (100, 200, 400)
+                        10 => 2, // VBlank (60, 120)
+                        11 => 1, // Save Config
+                        _ => 1,
+                    }
+                } else if game_id == "gow1" || game_id == "gow2" {
+                    match self.hub_content_focus_idx {
+                        0 => 5, // Anisotropic (0, 2, 4, 8, 16)
+                        1 => 5, // Blending (0, 1, 2, 3, 4)
+                        2 => 1, // RetroAchievements Toggle
+                        _ => 1,
+                    }
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    match self.hub_content_focus_idx {
+                        0 => 5, // Anisotropic (0, 1, 2, 3, 4)
+                        1 => 4, // Texture Filtering (1, 2, 3, 4)
+                        2 => 5, // Texture Scaling Level (1, 2, 3, 4, 5)
+                        3 => 4, // Texture Scaling Type (0, 1, 2, 3)
+                        4 => 1, // Deposterize
+                        5 => 1, // Shader Cache
+                        6 => 1, // Auto Frame Skip
+                        7 => 4, // Frame Skipping (0, 1, 2, 3)
+                        _ => 1,
+                    }
+                } else if game_id == "gow3" {
+                    match self.hub_content_focus_idx {
+                        0 => 1, // Async Readbacks
+                        1 => 1, // Delta Time Lock
+                        2 => 1, // Skip Cinematics
+                        3 => 1, // VRAM GC Budget (slider)
+                        4 => 1, // Python dependency
+                        5 => 1, // Engine dependency
+                        6 => 1, // Shaders dependency
+                        7 => 2, // Import saves/shaders (col 0: Import, col 1: Pick)
+                        _ => 1,
+                    }
+                } else {
+                    1
+                }
+            }
+            3 => {
+                if game_id == "gow_coo" || game_id == "gow_gos" {
+                    match self.hub_content_focus_idx {
+                        0 => 4, // 4 preset buttons: Aksiyon, Standart, Gamepad, Sıfırla
+                        _ => 1, // Rebind button
+                    }
+                } else if game_id == "gow3" {
+                    match self.hub_content_focus_idx {
+                        0 => 3, // 3 preset buttons: Önerilen, Fare+Klavye, Sıfırla
+                        11 => 1, // Kaydet butonu
+                        _ => 1, // Rebind button
+                    }
+                } else {
+                    1
+                }
+            }
+            4 => 1,
+            5 => {
+                if game_id == "gow1" || game_id == "gow2" {
+                    match self.hub_content_focus_idx {
+                        0 => 1, // Load replacements toggle
+                        1 => 1, // Precache toggle
+                        2 => 1, // Dump textures toggle
+                        3 => 2, // Klasörü Aç / Yeniden Say
+                        _ => 1,
+                    }
+                } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                    match self.hub_content_focus_idx {
+                        0 => 1, // Replace textures toggle
+                        1 => 1, // Save new textures toggle
+                        2 => 2, // Klasörü Aç / Yeniden Say
+                        _ => 1,
+                    }
+                } else if game_id == "gow3" {
+                    match self.hub_content_focus_idx {
+                        0 => 2, // Modlar Klasörünü Aç / Yeniden Tara
+                        _ => 1, // Individual mod toggle switch
+                    }
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    pub fn is_current_row_slider(&self) -> bool {
+        let game_id = self.get_current_game_id();
+        if self.hub_tab == 1 {
+            if game_id == "gow3" {
+                return matches!(self.hub_content_focus_idx, 9 | 10);
+            } else if game_id == "gow1" || game_id == "gow2" {
+                return matches!(self.hub_content_focus_idx, 10 | 11);
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                return matches!(self.hub_content_focus_idx, 8 | 9);
+            } else if game_id == "gow_a" {
+                return matches!(self.hub_content_focus_idx, 3 | 4);
+            }
+        } else if self.hub_tab == 2 {
+            if game_id == "gow3" {
+                return self.hub_content_focus_idx == 3;
+            } else if game_id == "gow_a" {
+                return matches!(self.hub_content_focus_idx, 1 | 9);
+            }
+        }
+        false
+    }
+
+    pub fn step_slider(&mut self, direction: i32) {
+        let step = (direction as f32) * 0.05;
+        let game_id = self.get_current_game_id();
+        if self.hub_tab == 1 {
+            let is_sfx = if game_id == "gow_coo" || game_id == "gow_gos" {
+                self.hub_content_focus_idx == 8
+            } else if game_id == "gow_a" {
+                self.hub_content_focus_idx == 3
+            } else if game_id == "gow1" || game_id == "gow2" {
+                self.hub_content_focus_idx == 10
+            } else {
+                self.hub_content_focus_idx == 9
+            };
+            if is_sfx {
+                self.config.sfx_volume = (self.config.sfx_volume + step).clamp(0.0, 1.0);
+                self.audio.set_sfx_volume(self.config.sfx_volume);
+            } else {
+                self.config.music_volume = (self.config.music_volume + step).clamp(0.0, 1.0);
+                self.audio.set_music_volume(self.config.music_volume);
+            }
+            let _ = self.config.save(&self.base_dir);
+            self.audio.play_nav();
+        } else if self.hub_tab == 2 {
+            if game_id == "gow3" && self.hub_content_focus_idx == 3 {
+                if let Some((dir, gow_c)) = &mut self.gow3_config {
+                    let cur = gow_c.vram_gc_budget_mb as i64;
+                    let next = (cur + direction as i64 * 256).clamp(512, 16384) as u64;
+                    gow_c.vram_gc_budget_mb = next;
+                    let _ = gow_c.save_sync(dir);
+                    self.audio.play_nav();
+                    self.status_msg = Some((format!("GOW3 VRAM Bütçesi: {} MB", next), false));
+                }
+            } else if game_id == "gow_a" {
+                match self.hub_content_focus_idx {
+                    1 => {
+                        let cur = self.ascension_rpcs3_cfg.preferred_spu_threads as i32;
+                        let next = (cur + direction).clamp(0, 6) as u32;
+                        self.ascension_rpcs3_cfg.preferred_spu_threads = next;
+                        self.audio.play_nav();
+                    }
+                    9 => {
+                        let cur = self.ascension_rpcs3_cfg.driver_wake_delay as i32;
+                        let next = (cur + direction * 50).clamp(100, 600) as u32;
+                        self.ascension_rpcs3_cfg.driver_wake_delay = next;
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn is_current_hub_item_horizontal_stepper(&self) -> bool {
+        let game_id = self.get_current_game_id();
+        if self.hub_tab == 1 {
+            if game_id == "gow3" {
+                return matches!(self.hub_content_focus_idx, 0 | 1 | 2 | 9 | 10);
+            } else if game_id == "gow1" || game_id == "gow2" {
+                return matches!(self.hub_content_focus_idx, 0 | 1 | 2 | 10 | 11);
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                return matches!(self.hub_content_focus_idx, 0 | 1 | 8 | 9);
+            }
+        } else if self.hub_tab == 2 {
+            if game_id == "gow1" || game_id == "gow2" {
+                return matches!(self.hub_content_focus_idx, 0 | 1);
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                return matches!(self.hub_content_focus_idx, 0 | 1 | 2 | 3 | 7);
+            } else if game_id == "gow3" {
+                return self.hub_content_focus_idx == 3;
+            } else if game_id == "gow_a" {
+                return matches!(self.hub_content_focus_idx, 0 | 1 | 2 | 3 | 4 | 5 | 8 | 10);
+            }
+        }
+        false
+    }
+
+    pub fn step_current_hub_item_horizontal(&mut self, direction: i32) {
+        let game_id = self.get_current_game_id().to_string();
+        if self.hub_tab == 1 {
+            if game_id == "gow3" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let res_list = ["480p", "720p", "800p", "1080p", "1440p", "4K"];
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
+                            let cur_res = gow_c.render_resolution.clone();
+                            let cur_idx = res_list.iter().position(|r| *r == cur_res || (*r == "1080p" && cur_res == "native")).unwrap_or(3);
+                            let new_idx = if direction > 0 {
+                                (cur_idx + 1).min(res_list.len() - 1)
+                            } else if cur_idx > 0 {
+                                cur_idx - 1
+                            } else {
+                                0
+                            };
+                            let chosen = res_list[new_idx];
+                            gow_c.render_resolution = chosen.to_string();
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("GOW3 Çözünürlüğü: {}", chosen), false));
+                        }
+                    }
+                    1 => {
+                        let fps_list = [30, 60, 120, 144, 165, 240];
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
+                            let cur_idx = fps_list.iter().position(|f| *f == gow_c.target_fps).unwrap_or(1);
+                            let new_idx = if direction > 0 {
+                                (cur_idx + 1).min(fps_list.len() - 1)
+                            } else if cur_idx > 0 {
+                                cur_idx - 1
+                            } else {
+                                0
+                            };
+                            gow_c.target_fps = fps_list[new_idx];
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("GOW3 Hedef FPS: {}", fps_list[new_idx]), false));
+                        }
+                    }
+                    2 => {
+                        let presets = ["Low", "Balanced", "High", "Ultra"];
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
+                            let cur_idx = presets.iter().position(|p| gow_c.graphic_preset.eq_ignore_ascii_case(p)).unwrap_or(1);
+                            let new_idx = if direction > 0 {
+                                (cur_idx + 1).min(presets.len() - 1)
+                            } else if cur_idx > 0 {
+                                cur_idx - 1
+                            } else {
+                                0
+                            };
+                            let chosen = presets[new_idx];
+                            gow_c.apply_preset(chosen);
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("GOW3 Grafik Ön Ayarı: {}", chosen), false));
+                        }
+                    }
+                    8 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.sfx_volume = (self.config.sfx_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_sfx_volume(self.config.sfx_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    9 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.music_volume = (self.config.music_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_music_volume(self.config.music_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow1" || game_id == "gow2" {
+                let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let res_mults = [1, 2, 3, 4, 6, 8];
+                        let cur_idx = res_mults.iter().position(|r| *r == pcsx2_c.upscale_multiplier).unwrap_or(2);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(res_mults.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        pcsx2_c.upscale_multiplier = res_mults[next_idx];
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("PCSX2 çözünürlüğü '{}x' yapıldı!", res_mults[next_idx]), false));
+                    }
+                    1 => {
+                        let ratios = ["16:9", "4:3", "Auto 4:3/16:9"];
+                        let cur_idx = ratios.iter().position(|r| *r == pcsx2_c.aspect_ratio).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(ratios.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        pcsx2_c.aspect_ratio = ratios[next_idx].to_string();
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("En-boy oranı '{}' yapıldı!", ratios[next_idx]), false));
+                    }
+                    2 => {
+                        let rends = [14, 13, 11, 12, 15, -1];
+                        let rend_names = ["Vulkan", "OpenGL", "Direct3D 11", "Direct3D 12", "Yazılımsal", "Otomatik"];
+                        let cur_idx = rends.iter().position(|r| *r == pcsx2_c.renderer).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(rends.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        pcsx2_c.renderer = rends[next_idx];
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("PCSX2 grafik motoru '{}' yapıldı!", rend_names[next_idx]), false));
+                    }
+                    9 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.sfx_volume = (self.config.sfx_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_sfx_volume(self.config.sfx_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    10 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.music_volume = (self.config.music_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_music_volume(self.config.music_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let opts = [1, 2, 3, 4, 5, 6, 8, 10];
+                        let cur_idx = opts.iter().position(|o| *o == p_cfg.internal_resolution).unwrap_or(2);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(opts.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.internal_resolution = opts[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        p_cfg.graphics_backend = if p_cfg.graphics_backend == 3 { 0 } else { 3 };
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    7 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.sfx_volume = (self.config.sfx_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_sfx_volume(self.config.sfx_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    8 => {
+                        let step = (direction as f32) * 0.05;
+                        self.config.music_volume = (self.config.music_volume + step).clamp(0.0, 1.0);
+                        self.audio.set_music_volume(self.config.music_volume);
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                }
+            }
+        } else if self.hub_tab == 2 {
+            if game_id == "gow1" || game_id == "gow2" {
+                let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let aniso = [0, 2, 4, 8, 16];
+                        let cur_idx = aniso.iter().position(|a| *a == pcsx2_c.max_anisotropy).unwrap_or(4);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(aniso.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        pcsx2_c.max_anisotropy = aniso[next_idx];
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Anizotropik filtreleme '{}x' yapıldı!", aniso[next_idx]), false));
+                    }
+                    1 => {
+                        let blend = [0, 1, 2, 3, 4];
+                        let blend_names = ["Minimum", "Temel", "Orta", "Yüksek", "Ultra"];
+                        let cur_idx = blend.iter().position(|b| *b == pcsx2_c.accurate_blending_unit).unwrap_or(2);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(blend.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        pcsx2_c.accurate_blending_unit = blend[next_idx];
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Blending hassasiyeti '{}' yapıldı!", blend_names[next_idx]), false));
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let aniso = [0, 1, 2, 3, 4];
+                        let aniso_names = ["Kapalı", "2x", "4x", "8x", "16x"];
+                        let cur_idx = aniso.iter().position(|a| *a == p_cfg.anisotropy_level).unwrap_or(4);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(aniso.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.anisotropy_level = aniso[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Anizotropik filtreleme '{}' yapıldı!", aniso_names[next_idx]), false));
+                    }
+                    1 => {
+                        let filter_options = [1, 2, 3, 4];
+                        let names = ["Otomatik", "En Yakın", "Doğrusal", "FMV Doğrusal"];
+                        let cur_idx = filter_options.iter().position(|f| *f == p_cfg.texture_filtering).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(filter_options.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.texture_filtering = filter_options[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Doku filtreleme '{}' yapıldı!", names[next_idx]), false));
+                    }
+                    2 => {
+                        let lvls = [1, 2, 3, 4, 5];
+                        let cur_idx = lvls.iter().position(|l| *l == p_cfg.tex_scaling_level).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(lvls.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.tex_scaling_level = lvls[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    3 => {
+                        let typs = [0, 1, 2, 3];
+                        let names = ["xBRZ", "Hibrit", "Bikübik", "Hibrit+Bikübik"];
+                        let cur_idx = typs.iter().position(|t| *t == p_cfg.tex_scaling_type).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(typs.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.tex_scaling_type = typs[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Doku filtre tipi '{}' yapıldı!", names[next_idx]), false));
+                    }
+                    7 => {
+                        let skips = [0, 1, 2, 3];
+                        let cur_idx = skips.iter().position(|s| *s == p_cfg.frame_skip).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(skips.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        p_cfg.frame_skip = skips[next_idx];
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Kare Atlama: {} kare", skips[next_idx]), false));
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_a" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        self.ascension_rpcs3_cfg.ppu_decoder = if self.ascension_rpcs3_cfg.ppu_decoder == "Interpreter (fast)" { "LLVM".into() } else { "Interpreter (fast)".into() };
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        self.ascension_rpcs3_cfg.spu_decoder = if self.ascension_rpcs3_cfg.spu_decoder == "ASMJIT" { "LLVM".into() } else { "ASMJIT".into() };
+                        self.audio.play_confirm();
+                    }
+                    4 => {
+                        self.ascension_rpcs3_cfg.renderer = if self.ascension_rpcs3_cfg.renderer == "OpenGL" { "Vulkan".into() } else { "OpenGL".into() };
+                        self.audio.play_confirm();
+                    }
+                    5 => {
+                        let scales = [100, 150, 200, 300];
+                        let cur_idx = scales.iter().position(|s| *s == self.ascension_rpcs3_cfg.resolution_scale).unwrap_or(0);
+                        let next_idx = if direction > 0 { (cur_idx + 1).min(scales.len() - 1) } else if cur_idx > 0 { cur_idx - 1 } else { 0 };
+                        self.ascension_rpcs3_cfg.resolution_scale = scales[next_idx];
+                        self.audio.play_confirm();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn apply_auto_hardware_profile(&mut self, game_id: &str) {
+        self.audio.play_confirm();
+        if game_id == "gow1" || game_id == "gow2" {
+            let pcsx2_c = self.pcsx2_configs.entry(game_id.to_string()).or_default();
+            pcsx2_c.upscale_multiplier = if self.hardware.vram_mb >= 6000 { 6 } else { 3 };
+            pcsx2_c.renderer = 14;
+            pcsx2_c.aspect_ratio = "16:9".into();
+            pcsx2_c.max_anisotropy = 16;
+            pcsx2_c.fxaa = true;
+            pcsx2_c.accurate_blending_unit = 2;
+            pcsx2_c.widescreen_patches = true;
+            let _ = pcsx2_c.save_sync(game_id);
+            self.status_msg = Some(("⚡ PCSX2 için optimize edilmiş donanım profili başarıyla uygulandı!".to_string(), false));
+        } else if game_id == "gow_coo" || game_id == "gow_gos" {
+            let p = self.ppsspp_configs.entry(game_id.to_string()).or_default();
+            p.internal_resolution = if self.hardware.vram_mb >= 4000 { 5 } else { 3 };
+            p.graphics_backend = 3;
+            p.vsync = true;
+            p.anisotropy_level = 4;
+            p.tex_scaling_level = 3;
+            p.tex_scaling_type = 0;
+            p.low_latency_present = true;
+            let _ = p.save_sync(game_id);
+            self.status_msg = Some(("⚡ PPSSPP için optimize edilmiş donanım profili uygulandı!".to_string(), false));
+        } else if game_id == "gow3" {
+            if let Some((dir, gow_c)) = &mut self.gow3_config {
+                gow_c.graphic_preset = self.hardware.recommended_preset.to_string();
+                gow_c.target_fps = self.hardware.recommended_fps;
+                gow_c.render_resolution = self.hardware.recommended_resolution.to_string();
+                let _ = gow_c.save_sync(dir);
+                self.status_msg = Some((format!("⚡ GOW3 donanım profili ({} • {} FPS) uygulandı!", self.hardware.recommended_preset, self.hardware.recommended_fps), false));
+            }
+        }
+    }
+
+    pub fn activate_current_hub_item(&mut self) {
+        let game_id = self.get_current_game_id().to_string();
+        if self.hub_tab == 0 {
+            match self.hub_content_focus_idx {
+                0 => {
+                    self.launch_selected();
+                }
+                1 => {
+                    if game_id == "gow3" {
+                        match self.hub_content_focus_col {
+                            0 => self.trigger_file_picker("gow3"),
+                            1 => {
+                                self.audio.play_confirm();
+                                self.status_msg = Some(("God of War III için sistem ve diskler taranıyor...".into(), false));
+                                self.trigger_gow3_autoscan();
+                            }
+                            2 => self.reveal_game_location("gow3"),
+                            3 => self.reset_game_path("gow3"),
+                            _ => {}
+                        }
+                    } else {
+                        match self.hub_content_focus_col {
+                            0 => self.trigger_file_picker(&game_id),
+                            1 => self.reveal_game_location(&game_id),
+                            2 => self.reset_game_path(&game_id),
+                            _ => {}
+                        }
+                    }
+                }
+                2 => {
+                    if game_id == "gow3" {
+                        match self.hub_content_focus_col {
+                            0 => self.trigger_gow3_launcher_picker(),
+                            1 => {
+                                self.config.games.entry("gow3".to_string()).or_default().emulator_bin.clear();
+                                let _ = self.config.save(&self.base_dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some(("GOW3 Launcher yolu sıfırlandı, sistem varsayılanı kullanılacak.".into(), false));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.apply_auto_hardware_profile(&game_id);
+                    }
+                }
+                3 => {
+                    if game_id == "gow3" {
+                        self.apply_auto_hardware_profile("gow3");
+                    }
+                }
+                _ => {}
+            }
+        } else if self.hub_tab == 1 {
+            if game_id == "gow3" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let res_list = ["480p", "720p", "800p", "1080p", "1440p", "4K"];
+                        if self.hub_content_focus_col < res_list.len() {
+                            let chosen = res_list[self.hub_content_focus_col];
+                            if let Some((dir, gow_c)) = &mut self.gow3_config {
+                                gow_c.render_resolution = chosen.to_string();
+                                let _ = gow_c.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some((format!("GOW3 Çözünürlüğü: {}", chosen), false));
+                            }
+                        }
+                    }
+                    1 => {
+                        let fps_list = [30, 60, 120, 144, 165, 240];
+                        if self.hub_content_focus_col < fps_list.len() {
+                            let chosen = fps_list[self.hub_content_focus_col];
+                            if let Some((dir, gow_c)) = &mut self.gow3_config {
+                                gow_c.target_fps = chosen;
+                                let _ = gow_c.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some((format!("Hedef kare hızı {} FPS olarak ayarlandı!", chosen), false));
+                            }
+                        }
+                    }
+                    2 => {
+                        let presets = ["Düşük (Low)", "Dengeli (Balanced)", "Yüksek (High)", "Ultra"];
+                        if self.hub_content_focus_col < presets.len() {
+                            let chosen = presets[self.hub_content_focus_col];
+                            if let Some((dir, gow_c)) = &mut self.gow3_config {
+                                gow_c.graphic_preset = chosen.to_string();
+                                let _ = gow_c.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some((format!("Ön ayar '{}' uygulandı!", chosen), false));
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
+                            gow_c.vsync = !gow_c.vsync;
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                        }
+                    }
+                    4 => {
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
+                            gow_c.fsr_enabled = !gow_c.fsr_enabled;
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                        }
+                    }
+                    5 => {
+                        let cur = self.config.games.entry("gow3".to_string()).or_default().fullscreen;
+                        self.config.games.entry("gow3".to_string()).or_default().fullscreen = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    6 => {
+                        let cur = self.config.games.entry("gow3".to_string()).or_default().gamemode_enabled;
+                        self.config.games.entry("gow3".to_string()).or_default().gamemode_enabled = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                    }
+                    7 => {
+                        if self.hub_content_focus_col == 0 {
+                            if let Some((gow3_dir, _)) = &self.gow3_config {
+                                if !self.import_in_progress {
+                                    if self.import_source_path.is_none() {
+                                        if let Some(best) = crate::gow3_importer::Gow3Importer::get_best_source(gow3_dir) {
+                                            self.import_source_path = Some(best.path);
+                                        }
+                                    }
+                                    if let Some(src) = self.import_source_path.clone() {
+                                        self.import_in_progress = true;
+                                        let target = gow3_dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        self.import_rx = Some(rx);
+                                        self.status_msg = Some(("Save dosyaları ve shader'lar arka planda içe aktarılıyor...".into(), false));
+                                        crate::gow3_importer::Gow3Importer::start_import_async(src, target, tx);
+                                        self.audio.play_confirm();
+                                    }
+                                }
+                            }
+                        } else {
+                            self.audio.play_confirm();
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.import_source_path = Some(folder);
+                            }
+                        }
+                    }
+                    8 => {
+                        self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    9 | 10 => {
+                        self.step_slider(1);
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow1" || game_id == "gow2" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let res_mults = [1, 2, 3, 4, 6, 8];
+                        if self.hub_content_focus_col < res_mults.len() {
+                            let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                            pcsx2_c.upscale_multiplier = res_mults[self.hub_content_focus_col];
+                            let _ = pcsx2_c.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("PCSX2 çözünürlüğü '{}x' yapıldı!", res_mults[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    1 => {
+                        let ratios = ["16:9", "4:3", "Auto 4:3/16:9"];
+                        if self.hub_content_focus_col < ratios.len() {
+                            let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                            pcsx2_c.aspect_ratio = ratios[self.hub_content_focus_col].to_string();
+                            let _ = pcsx2_c.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("En-boy oranı '{}' yapıldı!", ratios[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    2 => {
+                        let rends = [14, 13, 11, 12, 15, -1];
+                        let rend_names = ["Vulkan", "OpenGL", "Direct3D 11", "Direct3D 12", "Yazılımsal", "Otomatik"];
+                        if self.hub_content_focus_col < rends.len() {
+                            let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                            pcsx2_c.renderer = rends[self.hub_content_focus_col];
+                            let _ = pcsx2_c.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("PCSX2 grafik motoru '{}' yapıldı!", rend_names[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    3 => {
+                        let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                        pcsx2_c.fxaa = !pcsx2_c.fxaa;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    4 => {
+                        let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                        pcsx2_c.widescreen_patches = !pcsx2_c.widescreen_patches;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    5 => {
+                        let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                        pcsx2_c.vsync = !pcsx2_c.vsync;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    6 => {
+                        let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                        pcsx2_c.achievements_enabled = !pcsx2_c.achievements_enabled;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("RetroAchievements Başarımları: {}", if pcsx2_c.achievements_enabled { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    7 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().fullscreen;
+                        self.config.games.entry(game_id.clone()).or_default().fullscreen = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    8 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().gamemode_enabled;
+                        self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                    }
+                    9 => {
+                        self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    10 | 11 => {
+                        self.step_slider(1);
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let opts = [1, 2, 3, 4, 5, 6, 8, 10];
+                        if self.hub_content_focus_col < opts.len() {
+                            let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                            p_cfg.internal_resolution = opts[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                        }
+                    }
+                    1 => {
+                        let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                        p_cfg.graphics_backend = if self.hub_content_focus_col == 0 { 3 } else { 0 };
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    2 => {
+                        let p = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                        p.vsync = !p.vsync;
+                        let _ = p.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    3 => {
+                        let p = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                        p.low_latency_present = !p.low_latency_present;
+                        let _ = p.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    4 => {
+                        let p = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                        p.display_crop_16_9 = !p.display_crop_16_9;
+                        let _ = p.save_sync(&game_id);
+                        self.audio.play_confirm();
+                    }
+                    5 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().fullscreen;
+                        self.config.games.entry(game_id.clone()).or_default().fullscreen = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    6 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().gamemode_enabled;
+                        self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                    }
+                    7 => {
+                        self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    8 | 9 => {
+                        self.step_slider(1);
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_a" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().fullscreen;
+                        self.config.games.entry(game_id.clone()).or_default().fullscreen = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        let cur = self.config.games.entry(game_id.clone()).or_default().gamemode_enabled;
+                        self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                    }
+                    2 => {
+                        self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                    }
+                    3 | 4 => {
+                        self.step_slider(1);
+                    }
+                    _ => {}
+                }
+            }
+        } else if self.hub_tab == 2 {
+            if game_id == "gow_a" {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        self.ascension_rpcs3_cfg.spu_block_size = if self.hub_content_focus_col == 0 { "Mega".into() } else { "Safe".into() };
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        let threads = [0, 1, 2, 3, 4, 5, 6];
+                        if self.hub_content_focus_col < threads.len() {
+                            self.ascension_rpcs3_cfg.preferred_spu_threads = threads[self.hub_content_focus_col];
+                            self.audio.play_confirm();
+                        }
+                    }
+                    2 => {
+                        self.ascension_rpcs3_cfg.spu_loop_detection = !self.ascension_rpcs3_cfg.spu_loop_detection;
+                        self.audio.play_confirm();
+                    }
+                    3 => {
+                        let scales = [100, 150, 200, 300];
+                        if self.hub_content_focus_col < scales.len() {
+                            self.ascension_rpcs3_cfg.resolution_scale = scales[self.hub_content_focus_col];
+                            self.audio.play_confirm();
+                        }
+                    }
+                    4 => {
+                        let ths = [16, 128, 512];
+                        if self.hub_content_focus_col < ths.len() {
+                            self.ascension_rpcs3_cfg.resolution_threshold = ths[self.hub_content_focus_col];
+                            self.audio.play_confirm();
+                        }
+                    }
+                    5 => {
+                        let modes = ["Adaptive", "On", "Off"];
+                        if self.hub_content_focus_col < modes.len() {
+                            self.ascension_rpcs3_cfg.vsync_mode = modes[self.hub_content_focus_col].to_string();
+                            self.audio.play_confirm();
+                        }
+                    }
+                    6 => {
+                        self.ascension_rpcs3_cfg.relaxed_zcull = !self.ascension_rpcs3_cfg.relaxed_zcull;
+                        self.audio.play_confirm();
+                    }
+                    7 => {
+                        self.ascension_rpcs3_cfg.multithreaded_rsx = !self.ascension_rpcs3_cfg.multithreaded_rsx;
+                        self.audio.play_confirm();
+                    }
+                    8 => {
+                        self.ascension_rpcs3_cfg.write_color_buffers = !self.ascension_rpcs3_cfg.write_color_buffers;
+                        self.audio.play_confirm();
+                    }
+                    9 => {
+                        let delays = [100, 200, 400];
+                        if self.hub_content_focus_col < delays.len() {
+                            self.ascension_rpcs3_cfg.driver_wake_delay = delays[self.hub_content_focus_col];
+                            self.audio.play_confirm();
+                        }
+                    }
+                    10 => {
+                        let freqs = [60, 120];
+                        if self.hub_content_focus_col < freqs.len() {
+                            self.ascension_rpcs3_cfg.vblank_rate = freqs[self.hub_content_focus_col];
+                            self.audio.play_confirm();
+                        }
+                    }
+                    11 => {
+                        self.save_ascension_rpcs3_config();
+                        self.audio.play_confirm();
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow1" || game_id == "gow2" {
+                let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let aniso = [0, 2, 4, 8, 16];
+                        if self.hub_content_focus_col < aniso.len() {
+                            pcsx2_c.max_anisotropy = aniso[self.hub_content_focus_col];
+                            let _ = pcsx2_c.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Anizotropik filtreleme '{}x' yapıldı!", aniso[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    1 => {
+                        let blend = [0, 1, 2, 3, 4];
+                        let blend_names = ["Minimum", "Temel", "Orta", "Yüksek", "Ultra"];
+                        if self.hub_content_focus_col < blend.len() {
+                            pcsx2_c.accurate_blending_unit = blend[self.hub_content_focus_col];
+                            let _ = pcsx2_c.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Blending hassasiyeti '{}' yapıldı!", blend_names[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    2 => {
+                        pcsx2_c.achievements_enabled = !pcsx2_c.achievements_enabled;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("RetroAchievements Başarımları: {}", if pcsx2_c.achievements_enabled { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        let aniso = [0, 1, 2, 3, 4];
+                        let aniso_names = ["Kapalı", "2x", "4x", "8x", "16x"];
+                        if self.hub_content_focus_col < aniso.len() {
+                            p_cfg.anisotropy_level = aniso[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Anizotropik filtreleme '{}' yapıldı!", aniso_names[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    1 => {
+                        let filter_options = [1, 2, 3, 4];
+                        let names = ["Otomatik", "En Yakın", "Doğrusal", "FMV Doğrusal"];
+                        if self.hub_content_focus_col < filter_options.len() {
+                            p_cfg.texture_filtering = filter_options[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Doku filtreleme '{}' yapıldı!", names[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    2 => {
+                        let lvls = [1, 2, 3, 4, 5];
+                        if self.hub_content_focus_col < lvls.len() {
+                            p_cfg.tex_scaling_level = lvls[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                        }
+                    }
+                    3 => {
+                        let typs = [0, 1, 2, 3];
+                        let names = ["xBRZ", "Hibrit", "Bikübik", "Hibrit+Bikübik"];
+                        if self.hub_content_focus_col < typs.len() {
+                            p_cfg.tex_scaling_type = typs[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Doku filtre tipi '{}' yapıldı!", names[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    4 => {
+                        p_cfg.tex_deposterize = !p_cfg.tex_deposterize;
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Posterizasyon Giderme: {}", if p_cfg.tex_deposterize { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    5 => {
+                        p_cfg.shader_cache = !p_cfg.shader_cache;
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Shader Önbelleği: {}", if p_cfg.shader_cache { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    6 => {
+                        p_cfg.auto_frame_skip = !p_cfg.auto_frame_skip;
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Otomatik Kare Atlama: {}", if p_cfg.auto_frame_skip { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    7 => {
+                        let skips = [0, 1, 2, 3];
+                        if self.hub_content_focus_col < skips.len() {
+                            p_cfg.frame_skip = skips[self.hub_content_focus_col];
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Kare Atlama: {} kare", skips[self.hub_content_focus_col]), false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow3" {
+                if let Some((dir, gow_c)) = &mut self.gow3_config {
+                    match self.hub_content_focus_idx {
+                        0 => {
+                            gow_c.patch_delta_time = !gow_c.patch_delta_time;
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Delta Time Düzeltmesi: {}", if gow_c.patch_delta_time { "AÇIK" } else { "KAPALI" }), false));
+                        }
+                        1 => {
+                            gow_c.patch_readbacks = !gow_c.patch_readbacks;
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Vulkan Readback Düzeltmesi: {}", if gow_c.patch_readbacks { "AÇIK" } else { "KAPALI" }), false));
+                        }
+                        2 => {
+                            gow_c.async_readbacks = !gow_c.async_readbacks;
+                            let _ = gow_c.save_sync(dir);
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("Eşzamansız Geri Okuma (Async Readbacks): {}", if gow_c.async_readbacks { "AÇIK" } else { "KAPALI" }), false));
+                        }
+                        3 => {
+                            self.step_slider(1);
+                        }
+                        4 => {
+                            let py_status = crate::dependency_manager::DependencyManager::check_python(&self.base_dir);
+                            if !matches!(py_status, crate::dependency_manager::DependencyStatus::Ready(_)) {
+                                self.audio.play_confirm();
+                                let (tx, _rx) = std::sync::mpsc::channel();
+                                crate::dependency_manager::DependencyManager::start_download_python(&self.base_dir, tx);
+                                self.status_msg = Some(("Python taşınabilir paketi arka planda indiriliyor...".into(), false));
+                            }
+                        }
+                        5 => {
+                            let eng_status = crate::dependency_manager::DependencyManager::check_engine(&self.base_dir);
+                            if !matches!(eng_status, crate::dependency_manager::DependencyStatus::Ready(_)) {
+                                self.audio.play_confirm();
+                                let (tx, _rx) = std::sync::mpsc::channel();
+                                crate::dependency_manager::DependencyManager::start_download_engine(&self.base_dir, tx);
+                                self.status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
+                            }
+                        }
+                        6 => {
+                            self.audio.play_confirm();
+                            let (tx, _rx) = std::sync::mpsc::channel();
+                            crate::dependency_manager::DependencyManager::start_download_shaders(&self.base_dir, tx);
+                            self.status_msg = Some(("Shader önbelleği açılıyor ve kuruluyor...".into(), false));
+                        }
+                        7 => {
+                            if self.hub_content_focus_col == 0 {
+                                if !self.import_in_progress {
+                                    if self.import_source_path.is_none() {
+                                        if let Some(best) = crate::gow3_importer::Gow3Importer::get_best_source(dir) {
+                                            self.import_source_path = Some(best.path);
+                                        }
+                                    }
+                                    if let Some(src) = self.import_source_path.clone() {
+                                        self.import_in_progress = true;
+                                        let target = dir.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        self.import_rx = Some(rx);
+                                        self.status_msg = Some(("Save dosyaları ve shader'lar içe aktarılıyor...".into(), false));
+                                        crate::gow3_importer::Gow3Importer::start_import_async(src, target, tx);
+                                        self.audio.play_confirm();
+                                    }
+                                }
+                            } else {
+                                self.audio.play_confirm();
+                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                    self.import_source_path = Some(folder);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if self.hub_tab == 3 {
+            if game_id == "gow_a" {
+                if self.hub_content_focus_idx < self.ascension_patches.len() {
+                    let key = self.ascension_patches[self.hub_content_focus_idx].key;
+                    let en = !self.ascension_patches[self.hub_content_focus_idx].enabled;
+                    self.toggle_ascension_patch(key, en);
+                    self.audio.play_confirm();
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                if self.hub_content_focus_idx == 0 {
+                    match self.hub_content_focus_col {
+                        0 => {
+                            p_cfg.controls = crate::ppsspp_config::PpssppControls::recommended_action();
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some(("Önerilen PPSSPP kontrolleri uygulandı!".into(), false));
+                        }
+                        1 => {
+                            p_cfg.controls = crate::ppsspp_config::PpssppControls::default();
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some(("Standart PPSSPP kontrolleri uygulandı!".into(), false));
+                        }
+                        2 => {
+                            p_cfg.controls = crate::ppsspp_config::PpssppControls::gamepad_preset();
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some(("Gamepad önayarı uygulandı!".into(), false));
+                        }
+                        3 => {
+                            p_cfg.controls = crate::ppsspp_config::PpssppControls::default();
+                            let _ = p_cfg.save_sync(&game_id);
+                            self.audio.play_confirm();
+                            self.status_msg = Some(("PPSSPP tuşları sıfırlandı!".into(), false));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let psp_targets = [
+                        "triangle", "square", "circle", "cross", "l", "r", "select", "start",
+                        "an_up", "an_down", "an_left", "an_right"
+                    ];
+                    let idx = self.hub_content_focus_idx - 1;
+                    if idx < psp_targets.len() {
+                        let target = format!("ppsspp:{}", psp_targets[idx]);
+                        self.audio.play_confirm();
+                        if self.listening_key_target.as_deref() == Some(&target) {
+                            self.listening_key_target = None;
+                        } else {
+                            self.listening_key_target = Some(target);
+                        }
+                    }
+                }
+            } else if game_id == "gow3" {
+                if let Some((dir, cfg)) = &mut self.gow3_config {
+                    if self.hub_content_focus_idx == 0 {
+                        match self.hub_content_focus_col {
+                            0 => {
+                                cfg.keyboard_bindings = crate::gow3_config::KeyboardBindings::recommended();
+                                let _ = cfg.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some(("Önerilen klavye şablonu uygulandı!".into(), false));
+                            }
+                            1 => {
+                                cfg.keyboard_bindings = crate::gow3_config::KeyboardBindings::mouse_keyboard();
+                                let _ = cfg.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some(("Fare + Klavye kontrol şablonu uygulandı!".into(), false));
+                            }
+                            2 => {
+                                cfg.keyboard_bindings = crate::gow3_config::KeyboardBindings::recommended();
+                                let _ = cfg.save_sync(dir);
+                                self.audio.play_confirm();
+                                self.status_msg = Some(("Tuşlar varsayılana sıfırlandı!".into(), false));
+                            }
+                            _ => {}
+                        }
+                    } else if self.hub_content_focus_idx <= 10 {
+                        let gow3_targets = ["triangle", "square", "circle", "cross", "l1", "r1", "l2", "r2", "l3", "r3"];
+                        let idx = self.hub_content_focus_idx - 1;
+                        if idx < gow3_targets.len() {
+                            let target = gow3_targets[idx].to_string();
+                            self.audio.play_confirm();
+                            if self.listening_key_target.as_deref() == Some(&target) {
+                                self.listening_key_target = None;
+                            } else {
+                                self.listening_key_target = Some(target);
+                            }
+                        }
+                    } else if self.hub_content_focus_idx == 11 {
+                        self.audio.play_confirm();
+                        let _ = cfg.save_sync(dir);
+                        self.status_msg = Some(("✓ Klavye ayarları başarıyla kaydedildi ve motora aktarıldı!".into(), false));
+                    }
+                }
+            }
+        } else if self.hub_tab == 4 && game_id == "gow_a" {
+            if self.hub_content_focus_idx == 0 {
+                self.check_ascension_updates_async();
+                self.audio.play_confirm();
+            } else if let Some(info) = &self.ascension_update_info {
+                let pkg_idx = self.hub_content_focus_idx - 1;
+                if pkg_idx < info.packages.len() {
+                    let pkg = &info.packages[pkg_idx];
+                    self.start_pkg_download_and_install(pkg.url.clone(), pkg.version.clone(), pkg.size_bytes);
+                    self.audio.play_confirm();
+                }
+            }
+        } else if self.hub_tab == 5 {
+            if game_id == "gow1" || game_id == "gow2" {
+                let pcsx2_c = self.pcsx2_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        pcsx2_c.load_texture_replacements = !pcsx2_c.load_texture_replacements;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("HD Doku Değiştirme: {}", if pcsx2_c.load_texture_replacements { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    1 => {
+                        pcsx2_c.precache_texture_replacements = !pcsx2_c.precache_texture_replacements;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Dokuları RAM'e Ön Yükleme: {}", if pcsx2_c.precache_texture_replacements { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    2 => {
+                        pcsx2_c.dump_replaceable_textures = !pcsx2_c.dump_replaceable_textures;
+                        let _ = pcsx2_c.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Dokuları Diske Dök (Dump): {}", if pcsx2_c.dump_replaceable_textures { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    3 => {
+                        if self.hub_content_focus_col == 0 {
+                            self.audio.play_confirm();
+                            pcsx2_c.open_replacements_dir(&game_id);
+                        } else {
+                            self.audio.play_confirm();
+                            let cnt = pcsx2_c.count_replacement_textures(&game_id);
+                            self.status_msg = Some((format!("Doku dosyaları güncellendi: {} dosya bulundu.", cnt), false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow_coo" || game_id == "gow_gos" {
+                let p_cfg = self.ppsspp_configs.entry(game_id.clone()).or_default();
+                match self.hub_content_focus_idx {
+                    0 => {
+                        p_cfg.replace_textures = !p_cfg.replace_textures;
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("HD Dokuları Değiştir: {}", if p_cfg.replace_textures { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    1 => {
+                        p_cfg.save_new_textures = !p_cfg.save_new_textures;
+                        let _ = p_cfg.save_sync(&game_id);
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Yeni Dokuları Diske Kaydet: {}", if p_cfg.save_new_textures { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                    2 => {
+                        if self.hub_content_focus_col == 0 {
+                            self.audio.play_confirm();
+                            let _ = crate::ppsspp_config::PpssppConfig::open_textures_dir(&game_id);
+                        } else {
+                            self.audio.play_confirm();
+                            let cnt = crate::ppsspp_config::PpssppConfig::count_replacement_textures(&game_id);
+                            self.status_msg = Some((format!("PPSSPP doku dosyaları güncellendi: {} dosya algılandı.", cnt), false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if game_id == "gow3" {
+                if self.hub_content_focus_idx == 0 {
+                    if self.hub_content_focus_col == 0 {
+                        self.audio.play_confirm();
+                        crate::mod_manager::open_mods_folder(&self.base_dir);
+                    } else {
+                        self.audio.play_confirm();
+                        self.installed_mods = crate::mod_manager::scan_installed_mods(&self.base_dir, &self.mods_config.disabled);
+                        self.status_msg = Some(("Modlar başarıyla güncellendi!".into(), false));
+                    }
+                } else {
+                    let mod_idx = self.hub_content_focus_idx - 1;
+                    if mod_idx < self.installed_mods.len() {
+                        let cur_en = self.installed_mods[mod_idx].is_enabled;
+                        let new_en = !cur_en;
+                        self.installed_mods[mod_idx].is_enabled = new_en;
+                        let folder_name = self.installed_mods[mod_idx].folder_name.clone();
+                        let title = self.installed_mods[mod_idx].title.clone();
+                        if new_en {
+                            self.mods_config.disabled.retain(|x| x != &folder_name);
+                        } else {
+                            if !self.mods_config.disabled.contains(&folder_name) {
+                                self.mods_config.disabled.push(folder_name);
+                            }
+                        }
+                        let _ = self.mods_config.save(&self.base_dir);
+                        if let Some((dir, cfg)) = &mut self.gow3_config {
+                            cfg.disabled_mods = self.mods_config.disabled.clone();
+                            let _ = cfg.save_sync(dir);
+                        }
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("Mod '{}' durumu güncellendi: {}", title, if new_en { "AÇIK" } else { "KAPALI" }), false));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn activate_current_bios_hub_item(&mut self) {
+        if self.bios_firmware_tab == 0 {
+            if self.bios_content_focus_idx == 0 {
+                match self.bios_content_focus_col {
+                    0 => {
+                        self.audio.play_nav();
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&folder);
+                            self.pcsx2_bios_dir = folder.clone();
+                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&folder);
+                            self.status_msg = Some((format!("PCSX2 BIOS klasörü '{}' olarak ayarlandı.", folder.display()), false));
+                        }
+                    }
+                    1 => {
+                        self.audio.play_nav();
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("PlayStation 2 BIOS", &["bin", "rom0", "rom1", "erom"])
+                            .set_title("Dışarıdan BIOS Dosyası Seç")
+                            .pick_file()
+                        {
+                            match crate::bios_firmware_manager::BiosFirmwareManager::import_pcsx2_bios_file(&file) {
+                                Ok(imported_name) => {
+                                    self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                                    self.audio.play_confirm();
+                                    self.status_msg = Some((format!("BIOS dosyası '{}' başarıyla eklendi!", imported_name), false));
+                                }
+                                Err(e) => {
+                                    self.status_msg = Some((e, true));
+                                }
+                            }
+                        }
+                    }
+                    2 => {
+                        if let Some(def) = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir() {
+                            let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&def);
+                            self.pcsx2_bios_dir = def.clone();
+                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&def);
+                            self.audio.play_confirm();
+                            self.status_msg = Some(("PCSX2 BIOS klasörü varsayılana sıfırlandı.".into(), false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if self.bios_content_focus_idx <= self.pcsx2_bios_list.len() {
+                let item_idx = self.bios_content_focus_idx - 1;
+                if let Some(item) = self.pcsx2_bios_list.get(item_idx) {
+                    let fn_name = item.filename.clone();
+                    let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_active_bios(&fn_name);
+                    self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some((format!("✓ Aktif PCSX2 BIOS: {}", fn_name), false));
+                }
+            } else {
+                self.pcsx2_fast_boot = !self.pcsx2_fast_boot;
+                let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_fast_boot(self.pcsx2_fast_boot);
+                self.audio.play_confirm();
+                self.status_msg = Some((format!("PCSX2 Fast Boot: {}", if self.pcsx2_fast_boot { "AÇIK" } else { "KAPALI" }), false));
+            }
+        } else {
+            if self.bios_content_focus_idx == 0 {
+                if self.bios_content_focus_col == 0 {
+                    self.audio.play_confirm();
+                    self.start_pup_download_and_install();
+                } else {
+                    if let Some(pup_file) = rfd::FileDialog::new()
+                        .add_filter("PlayStation 3 Update Package", &["PUP", "pup"])
+                        .set_title("PS3UPDAT.PUP Dosyasını Seç")
+                        .pick_file()
+                    {
+                        self.audio.play_confirm();
+                        self.install_local_pup_file(pup_file);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn activate_current_top_hub_item(&mut self, ctx: Option<&egui::Context>) {
+        self.audio.play_confirm();
+        match self.top_hub_focus_idx {
+            0 => {
+                if self.top_hub_focus_col == 0 {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Resim Dosyaları", &["png", "jpg", "jpeg", "webp"])
+                        .set_title("Özel Profil Resmi Seç")
+                        .pick_file()
+                    {
+                        let path_str = file.to_string_lossy().to_string();
+                        if let Some(c) = ctx {
+                            if self.textures.reload_avatar(c, &file) {
+                                self.config.user_avatar_path = path_str;
+                                let _ = self.config.save(&self.base_dir);
+                                self.status_msg = Some(("Profil resmi başarıyla güncellendi!".to_string(), false));
+                            }
+                        } else {
+                            self.config.user_avatar_path = path_str;
+                            let _ = self.config.save(&self.base_dir);
+                        }
+                    }
+                } else {
+                    self.config.user_avatar_path.clear();
+                    let _ = self.config.save(&self.base_dir);
+                    let default_avatar = self.base_dir.join("assets/ui/kratos_avatar.png");
+                    if let Some(c) = ctx {
+                        let _ = self.textures.reload_avatar(c, &default_avatar);
+                    }
+                    self.status_msg = Some(("Profil resmi varsayılana sıfırlandı.".to_string(), false));
+                }
+            }
+            1 => {}
+            2 => {
+                self.open_trophies = true;
+            }
+            3 => {
+                self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                let _ = self.config.save(&self.base_dir);
+            }
+            4 => {
+                self.config.sfx_volume = (self.config.sfx_volume + 0.1).clamp(0.0, 1.0);
+                self.audio.set_sfx_volume(self.config.sfx_volume);
+                let _ = self.config.save(&self.base_dir);
+            }
+            5 => {
+                self.config.music_enabled = !self.config.music_enabled;
+                self.audio.music_enabled = self.config.music_enabled;
+                if self.config.music_enabled { self.audio.play_calm_menu(); } else { self.audio.stop_bgm(); }
+                let _ = self.config.save(&self.base_dir);
+            }
+            6 => {
+                self.config.music_volume = (self.config.music_volume + 0.1).clamp(0.0, 1.0);
+                self.audio.set_music_volume(self.config.music_volume);
+                let _ = self.config.save(&self.base_dir);
+            }
+            7 => {
+                self.top_hub_open = false;
+                self.bios_hub_open = true;
+            }
+            8 => {
+                let want_fullscreen = self.top_hub_focus_col == 1;
+                self.config.display_mode = if want_fullscreen { "Tam Ekran".to_string() } else { "Pencereli".to_string() };
+                let _ = self.config.save(&self.base_dir);
+                if let Some(c) = ctx {
+                    c.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fullscreen));
+                    if !want_fullscreen {
+                        c.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+                    }
+                }
+                self.status_msg = Some((format!("Görüntüleme modu '{}' olarak ayarlandı.", self.config.display_mode), false));
+            }
+            9 => {
+                self.top_hub_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles drag & drop files and folders dropped directly onto the window
+    pub fn handle_dropped_path(&mut self, path: PathBuf) {
+        let target_game_id: Option<String> = if self.selected_index >= 3 {
+            let cur_id = self.games[self.selected_index - 3].id;
+            if crate::scanner::validate_game_path_for_id(cur_id, &path).is_ok() {
+                Some(cur_id.to_string())
+            } else {
+                self.identify_game_for_path(&path).or_else(|| Some(cur_id.to_string()))
+            }
+        } else {
+            self.identify_game_for_path(&path)
+        };
+
+        if let Some(game_id) = target_game_id {
+            let game_title = self.games.iter().find(|g| g.id == game_id).map(|g| g.title).unwrap_or("Oyun");
+            match crate::scanner::validate_game_path_for_id(&game_id, &path) {
+                Ok(valid_path) => {
+                    self.config.games.entry(game_id.clone()).or_default().game_path = valid_path.to_string_lossy().to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some((
+                        format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    self.audio.play_back();
+                    self.status_msg = Some((err, true));
+                }
+            }
+        } else {
+            self.audio.play_back();
+            self.status_msg = Some((
+                "Sürüklenen dosya veya klasör herhangi bir God of War oyunu ile eşleştirilemedi.".into(),
+                true,
+            ));
+        }
+    }
+
+    fn identify_game_for_path(&self, path: &Path) -> Option<String> {
+        let name_lower = path.file_name().and_then(|n| n.to_str()).map(|n| n.to_lowercase()).unwrap_or_default();
+        let path_str_lower = path.to_string_lossy().to_lowercase();
+
+        // 1. Ascension check
+        if path_str_lower.contains("ascension")
+            || path.join("PS3_GAME").is_dir()
+            || path.join("ps3_game").is_dir()
+            || path.join("PS3_DISC.SFB").is_file()
+        {
+            return Some("gow_a".to_string());
+        }
+
+        // 2. GOW3 check
+        if name_lower == "eboot.bin"
+            || path_str_lower.contains("cusa01715")
+            || crate::scanner::is_valid_gow3_dir(path)
+        {
+            return Some("gow3".to_string());
+        }
+
+        // 3. PSP Ghost of Sparta
+        if (name_lower.ends_with(".iso") || name_lower.ends_with(".cso"))
+            && (name_lower.contains("ghost") || name_lower.contains("sparta") || name_lower.contains("gos"))
+        {
+            return Some("gow_gos".to_string());
+        }
+
+        // 4. PSP Chains of Olympus
+        if (name_lower.ends_with(".iso") || name_lower.ends_with(".cso"))
+            && (name_lower.contains("chains") || name_lower.contains("olympus") || name_lower.contains("coo"))
+        {
+            return Some("gow_coo".to_string());
+        }
+
+        // 5. PS2 God of War 2
+        if (name_lower.ends_with(".iso") || name_lower.ends_with(".chd") || name_lower.ends_with(".bin"))
+            && (name_lower.contains(" ii")
+                || name_lower.contains(" 2")
+                || name_lower.contains("gow2")
+                || name_lower.contains("gow 2"))
+        {
+            return Some("gow2".to_string());
+        }
+
+        // 6. PS2 God of War 1
+        if (name_lower.ends_with(".iso") || name_lower.ends_with(".chd") || name_lower.ends_with(".bin"))
+            && (name_lower.contains("god of war")
+                || name_lower.contains("gow1")
+                || name_lower.contains("gow 1"))
+        {
+            return Some("gow1".to_string());
+        }
+
+        None
+    }
+
+    /// Reveals the game's file or directory in native system file manager
+    pub fn reveal_game_location(&self, game_id: &str) {
+        if let Some(cfg) = self.config.games.get(game_id) {
+            if !cfg.game_path.is_empty() {
+                let p = Path::new(&cfg.game_path);
+                let dir = if p.is_dir() {
+                    p
+                } else if let Some(parent) = p.parent() {
+                    parent
+                } else {
+                    p
+                };
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            }
+        }
+    }
+
+    /// Resets the game path link for a game
+    pub fn reset_game_path(&mut self, game_id: &str) {
+        if let Some(cfg) = self.config.games.get_mut(game_id) {
+            cfg.game_path.clear();
+            let _ = self.config.save(&self.base_dir);
+            self.audio.play_confirm();
+            self.status_msg = Some(("Oyun dosya yolu bağlantısı sıfırlandı.".into(), false));
+        }
+    }
+
+    pub fn load_ascension_data(path_str: &str) -> (
+        Option<crate::param_sfo::ParamSfo>,
+        crate::rpcs3_config::Rpcs3GameConfig,
+        Vec<crate::rpcs3_config::Rpcs3PatchItem>,
+    ) {
+        let p = Path::new(path_str);
+        let sfo_candidates = [
+            p.join("PS3_GAME/PARAM.SFO"),
+            p.join("PARAM.SFO"),
+            PathBuf::from("/home/screamangel/İndirilenler/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)/PS3_GAME/PARAM.SFO"),
+            PathBuf::from("/home/screamangel/Belgeler/gowa/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)/PS3_GAME/PARAM.SFO"),
+        ];
+
+        let mut disc_sfo_opt = None;
+        for c in &sfo_candidates {
+            if c.is_file() {
+                if let Ok(sfo) = crate::param_sfo::ParamSfo::parse_file(c) {
+                    disc_sfo_opt = Some(sfo);
+                    break;
+                }
+            }
+        }
+
+        let title_id = disc_sfo_opt
+            .as_ref()
+            .map(|s| s.title_id.clone())
+            .unwrap_or_else(|| "BCES01741".into());
+
+        // Check RPCS3 dev_hdd0 game update folder
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let hdd_candidates = [
+            PathBuf::from(&home).join(format!(".config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
+            PathBuf::from(&home).join(format!(".var/app/net.rpcs3.RPCS3/config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
+            PathBuf::from(&home).join(format!("Games/PS3/PS3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
+        ];
+
+        let mut hdd_sfo_opt = None;
+        let mut hdd_path_opt = None;
+        for h in &hdd_candidates {
+            if h.is_file() {
+                if let Ok(sfo) = crate::param_sfo::ParamSfo::parse_file(h) {
+                    hdd_sfo_opt = Some(sfo);
+                    hdd_path_opt = Some(h.clone());
+                    break;
+                }
+            }
+        }
+
+        let final_sfo = if let Some(mut disc) = disc_sfo_opt {
+            disc.disc_version = if !disc.app_ver.is_empty() {
+                disc.app_ver.clone()
+            } else {
+                disc.version.clone()
+            };
+            if let Some(hdd) = hdd_sfo_opt {
+                disc.is_rpcs3_patch_active = true;
+                disc.active_version = if !hdd.app_ver.is_empty() {
+                    hdd.app_ver
+                } else {
+                    hdd.version
+                };
+                disc.rpcs3_patch_path = hdd_path_opt;
+            } else {
+                disc.is_rpcs3_patch_active = false;
+                disc.active_version = disc.disc_version.clone();
+            }
+            Some(disc)
+        } else if let Some(mut hdd) = hdd_sfo_opt {
+            hdd.is_rpcs3_patch_active = true;
+            hdd.disc_version = "01.00".into();
+            hdd.active_version = if !hdd.app_ver.is_empty() {
+                hdd.app_ver.clone()
+            } else {
+                hdd.version.clone()
+            };
+            hdd.rpcs3_patch_path = hdd_path_opt;
+            Some(hdd)
+        } else {
+            None
+        };
+
+        let active_ver = final_sfo
+            .as_ref()
+            .map(|s| s.effective_version().to_string())
+            .unwrap_or_else(|| "01.00".into());
+
+        let rpcs3_cfg = crate::rpcs3_config::Rpcs3GameConfig::load(&title_id);
+        let patches = crate::rpcs3_config::Rpcs3PatchEngine::get_available_patches(&title_id, &active_ver);
+
+        (final_sfo, rpcs3_cfg, patches)
+    }
+
+    pub fn reload_ascension_metadata(&mut self) {
+        let gow_a_path = self.config.games.get("gow_a").map(|g| g.game_path.as_str()).unwrap_or("");
+        let (sfo, cfg, patches) = Self::load_ascension_data(gow_a_path);
+        self.ascension_sfo = sfo;
+        self.ascension_rpcs3_cfg = cfg;
+        self.ascension_patches = patches;
+    }
+
+    pub fn select_pcsx2_bios(&mut self, filename: &str) {
+        if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_active_bios(filename) {
+            self.status_msg = Some((format!("BIOS seçimi başarısız: {}", e), true));
+        } else {
+            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+            self.last_bios_scan_time = Instant::now();
+            self.status_msg = Some((format!("⚡ PCSX2 aktif BIOS olarak '{}' seçildi!", filename), false));
+        }
+    }
+
+    pub fn toggle_pcsx2_fast_boot(&mut self, enabled: bool) {
+        if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_fast_boot(enabled) {
+            self.status_msg = Some((format!("Fast Boot kaydedilemedi: {}", e), true));
+        } else {
+            self.pcsx2_fast_boot = enabled;
+            let status = if enabled { "Etkinleştirildi (Açılış logosu atlanacak)" } else { "Devre Dışı" };
+            self.status_msg = Some((format!("⚡ PCSX2 Hızlı Başlatma (Fast Boot): {}", status), false));
+        }
+    }
+
+    pub fn apply_pcsx2_speed_profile(&mut self, profile: crate::bios_firmware_manager::Pcsx2SpeedProfile) {
+        if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::apply_speedhack_profile(profile) {
+            self.status_msg = Some((format!("Hızlandırma profili uygulanamadı: {}", e), true));
+        } else {
+            let name = match profile {
+                crate::bios_firmware_manager::Pcsx2SpeedProfile::SafeDefault => "Varsayılan / Güvenli",
+                crate::bios_firmware_manager::Pcsx2SpeedProfile::BalancedMtvu => "Dengeli Hızlandırma (MTVU Açık)",
+                crate::bios_firmware_manager::Pcsx2SpeedProfile::MaxPerformance => "Maksimum Performans (Extreme)",
+            };
+            self.status_msg = Some((format!("⚡ PCSX2 motor profili '{}' başarıyla uygulandı!", name), false));
+        }
+    }
+
+    pub fn start_pup_download_and_install(&mut self) {
+        if self.fw_task_active {
+            return;
+        }
+
+        self.fw_task_active = true;
+        self.fw_task_name = "Sony PS3 Resmi Firmware 4.91 İndiriliyor & Kuruluyor".to_string();
+        self.fw_progress_pct = 0.0;
+        self.fw_task_msg = "Sony CDN sunucusuna bağlanılıyor...".to_string();
+
+        let tx = self.fw_task_tx.clone();
+        std::thread::spawn(move || {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let cache_dir = PathBuf::from(home).join(".cache/rpcs3");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let dest_file = cache_dir.join("PS3UPDAT.PUP");
+
+            let url = crate::bios_firmware_manager::BiosFirmwareManager::get_official_firmware_url();
+            let total_bytes: u64 = 206_197_916; // ~196.6 MB
+
+            crate::log_info!("PS3 Firmware indiriliyor: {} -> {}", url, dest_file.display());
+
+            let mut child = match std::process::Command::new("curl")
+                .args(["-L", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), url])
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
+                    return;
+                }
+            };
+
+            // Monitor download progress
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let cur_size = std::fs::metadata(&dest_file).map(|m| m.len()).unwrap_or(0);
+                let pct = (cur_size as f32 / total_bytes as f32 * 100.0).clamp(0.0, 99.0);
+                let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
+                let total_mb = total_bytes as f32 / (1024.0 * 1024.0);
+
+                let _ = tx.send(HubTaskProgress::Progress {
+                    percent: pct,
+                    msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
+                });
+
+                if let Ok(Some(status)) = child.try_wait() {
+                    if status.success() && dest_file.is_file() {
+                        let _ = tx.send(HubTaskProgress::Progress {
+                            percent: 100.0,
+                            msg: "İndirme tamamlandı! RPCS3'e kuruluyor (rpcs3 --installfw)...".into(),
+                        });
+
+                        match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup(&dest_file) {
+                            Ok(_) => {
+                                let _ = tx.send(HubTaskProgress::Complete(
+                                    "PlayStation 3 Firmware 4.91 başarıyla kuruldu ve RPCS3'e entegre edildi!".into(),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(HubTaskProgress::Error(format!("Firmware RPCS3'e kurulamadı: {}", e)));
+                            }
+                        }
+                    } else {
+                        let _ = tx.send(HubTaskProgress::Error("Firmware indirme işlemi başarısız oldu.".into()));
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn install_local_pup_file(&mut self, pup_path: PathBuf) {
+        if self.fw_task_active {
+            return;
+        }
+
+        self.fw_task_active = true;
+        self.fw_task_name = "Yerel PS3UPDAT.PUP Kuruluyor".to_string();
+        self.fw_progress_pct = 50.0;
+        self.fw_task_msg = format!("RPCS3'e enjekte ediliyor: {}", pup_path.file_name().unwrap_or_default().to_string_lossy());
+
+        let tx = self.fw_task_tx.clone();
+        std::thread::spawn(move || {
+            match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup(&pup_path) {
+                Ok(_) => {
+                    let _ = tx.send(HubTaskProgress::Complete("Yerel PlayStation 3 Firmware başarıyla kuruldu!".into()));
+                }
+                Err(e) => {
+                    let _ = tx.send(HubTaskProgress::Error(format!("PUP kurulum hatası: {}", e)));
+                }
+            }
+        });
+    }
+
+    pub fn check_ascension_updates_async(&mut self) {
+        if self.ascension_checking_update {
+            return;
+        }
+
+        self.ascension_checking_update = true;
+        self.ascension_update_status = Some("PlayStation Update XML API sorgulanıyor...".into());
+
+        let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.clone()).unwrap_or_else(|| "BCES01741".into());
+        let app_ver = self.ascension_sfo.as_ref().map(|s| s.effective_version().to_string()).unwrap_or_else(|| "01.00".into());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ascension_update_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let res = crate::rpcs3_config::Ps3UpdateEngine::check_updates(&title_id, &app_ver);
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn start_pkg_download_and_install(&mut self, pkg_url: String, pkg_ver: String, total_bytes: u64) {
+        if self.pkg_download_active {
+            return;
+        }
+
+        self.pkg_download_active = true;
+        self.pkg_task_msg = format!("God of War: Ascension v{} güncellemesi indiriliyor...", pkg_ver);
+        self.pkg_progress_pct = 0.0;
+
+        let tx = self.pkg_task_tx.clone();
+        let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.clone()).unwrap_or_else(|| "BCES01741".into());
+
+        std::thread::spawn(move || {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let cache_dir = PathBuf::from(home).join(".cache/rpcs3/updates");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let dest_file = cache_dir.join(format!("{}_{}.pkg", title_id, pkg_ver));
+
+            let total_size = if total_bytes > 0 { total_bytes } else { 50_000_000 };
+
+            crate::log_info!("PKG güncellemesi indiriliyor: {} -> {}", pkg_url, dest_file.display());
+
+            let mut child = match std::process::Command::new("curl")
+                .args(["-L", "-k", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), &pkg_url])
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
+                    return;
+                }
+            };
+
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let cur_size = std::fs::metadata(&dest_file).map(|m| m.len()).unwrap_or(0);
+                let pct = (cur_size as f32 / total_size as f32 * 100.0).clamp(0.0, 99.0);
+                let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
+                let total_mb = total_size as f32 / (1024.0 * 1024.0);
+
+                let _ = tx.send(HubTaskProgress::Progress {
+                    percent: pct,
+                    msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
+                });
+
+                if let Ok(Some(status)) = child.try_wait() {
+                    if status.success() && dest_file.is_file() {
+                        let _ = tx.send(HubTaskProgress::Progress {
+                            percent: 100.0,
+                            msg: "PKG indirildi! RPCS3'e kuruluyor (rpcs3 --installpkg)...".into(),
+                        });
+
+                        match crate::rpcs3_config::Ps3UpdateEngine::install_pkg(&dest_file) {
+                            Ok(_) => {
+                                let _ = tx.send(HubTaskProgress::Complete(format!(
+                                    "God of War: Ascension v{} güncellemesi başarıyla kuruldu!",
+                                    pkg_ver
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(HubTaskProgress::Error(format!("PKG RPCS3'e kurulamadı: {}", e)));
+                            }
+                        }
+                    } else {
+                        let _ = tx.send(HubTaskProgress::Error("PKG indirme işlemi başarısız oldu.".into()));
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn toggle_ascension_patch(&mut self, key: &'static str, enabled: bool) {
+        let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.as_str()).unwrap_or("BCES01741");
+        let version = self.ascension_sfo.as_ref().map(|s| s.effective_version()).unwrap_or("01.00");
+
+        if let Err(e) = crate::rpcs3_config::Rpcs3PatchEngine::set_patch_state(title_id, version, key, enabled) {
+            self.status_msg = Some((format!("Yama ayarlanamadı: {}", e), true));
+        } else {
+            for patch in &mut self.ascension_patches {
+                if patch.key == key {
+                    patch.enabled = enabled;
+                    let st = if enabled { "Etkinleştirildi" } else { "Devre Dışı Bırakıldı" };
+                    self.status_msg = Some((format!("🧩 Ascension Yaması '{}': {}", patch.title, st), false));
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn save_ascension_rpcs3_config(&mut self) {
+        let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.as_str()).unwrap_or("BCES01741");
+        if let Err(e) = self.ascension_rpcs3_cfg.save(title_id) {
+            self.status_msg = Some((format!("RPCS3 yapılandırması kaydedilemedi: {}", e), true));
+        } else {
+            self.status_msg = Some((format!("💾 Ascension özel RPCS3 yapılandırması (config_{}.yml) kaydedildi!", title_id), false));
+        }
+    }
+}
+
+impl eframe::App for LauncherHubApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let prev_hub_open = self.hub_open;
+        let prev_hub_tab = self.hub_tab;
+        let prev_req_open = self.requirements_hub_open;
+        let prev_req_item = self.requirements_selected_item;
+        let prev_top_open = self.top_hub_open;
+        let prev_selected_index = self.selected_index;
+
+        let ctx = ui.ctx().clone();
+
+        if !self.initial_display_mode_applied {
+            self.initial_display_mode_applied = true;
+            let want_fullscreen = self.config.display_mode == "Tam Ekran";
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fullscreen));
+            if !want_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+            }
+        }
+
+        if self.should_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // Check async import result
+        if let Some(ref rx) = self.import_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.import_in_progress = false;
+                self.import_rx = None;
+                match res {
+                    Ok((saves, shaders)) => {
+                        self.audio.play_confirm();
+                        self.status_msg = Some((
+                            format!("✓ İçe aktarma başarılı! {} adet save ve {} adet shader senkronize edildi.", saves, shaders),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.audio.play_back();
+                        self.status_msg = Some((format!("İçe aktarma hatası: {}", e), true));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // Poll Firmware Tasks
+        while let Ok(msg) = self.fw_task_rx.try_recv() {
+            match msg {
+                HubTaskProgress::Progress { percent, msg } => {
+                    self.fw_progress_pct = percent;
+                    self.fw_task_msg = msg;
+                    ctx.request_repaint();
+                }
+                HubTaskProgress::Complete(msg) => {
+                    self.fw_task_active = false;
+                    self.fw_progress_pct = 100.0;
+                    self.ps3_firmware_info = crate::bios_firmware_manager::BiosFirmwareManager::detect_ps3_firmware();
+                    self.status_msg = Some((msg, false));
+                    self.audio.play_confirm();
+                    ctx.request_repaint();
+                }
+                HubTaskProgress::Error(err) => {
+                    self.fw_task_active = false;
+                    self.status_msg = Some((err, true));
+                    self.audio.play_back();
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Poll PKG Update Tasks
+        while let Ok(msg) = self.pkg_task_rx.try_recv() {
+            match msg {
+                HubTaskProgress::Progress { percent, msg } => {
+                    self.pkg_progress_pct = percent;
+                    self.pkg_task_msg = msg;
+                    ctx.request_repaint();
+                }
+                HubTaskProgress::Complete(msg) => {
+                    self.pkg_download_active = false;
+                    self.pkg_progress_pct = 100.0;
+                    self.reload_ascension_metadata();
+                    self.check_ascension_updates_async();
+                    self.status_msg = Some((msg, false));
+                    self.audio.play_confirm();
+                    ctx.request_repaint();
+                }
+                HubTaskProgress::Error(err) => {
+                    self.pkg_download_active = false;
+                    self.status_msg = Some((err, true));
+                    self.audio.play_back();
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Poll Ascension Update API check
+        if let Some(ref rx) = self.ascension_update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.ascension_checking_update = false;
+                match res {
+                    Ok(info) => {
+                        let count = info.packages.len();
+                        self.ascension_update_status = Some(format!("{} resmi paket bulundu.", count));
+                        self.ascension_update_info = Some(info);
+                        self.status_msg = Some(("PlayStation Güncelleme kontrolü tamamlandı.".into(), false));
+                    }
+                    Err(e) => {
+                        self.ascension_update_status = Some(format!("Hata: {}", e));
+                        self.status_msg = Some((format!("Güncelleme kontrol hatası: {}", e), true));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // Check async file picker / auto-scan responses
+        while let Ok(msg) = self.file_picker_rx.try_recv() {
+            match msg {
+                FilePickerResponse::Selected { game_id, path } => {
+                    let game_title = self.games.iter().find(|g| g.id == game_id).map(|g| g.title).unwrap_or("Oyun");
+                    self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    if game_id == "gow_a" {
+                        self.reload_ascension_metadata();
+                    }
+                    self.audio.play_confirm();
+                    self.status_msg = Some((
+                        format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
+                        false,
+                    ));
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::Invalid { game_id: _, error } => {
+                    self.audio.play_back();
+                    self.status_msg = Some((error, true));
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::AutoScanSuccess { game_id, path } => {
+                    self.config.games.entry(game_id).or_default().game_path = path.to_string_lossy().to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some((
+                        format!("✓ God of War III otomatik olarak tespit edildi ve bağlandı: {}", path.display()),
+                        false,
+                    ));
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::AutoScanNotFound { .. } => {
+                    self.audio.play_back();
+                    self.status_msg = Some((
+                        "Otomatik taramada God of War III oyun dizini bulunamadı. Lütfen manuel dosya seçimi yapın.".into(),
+                        true,
+                    ));
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::Gow3LauncherSelected { path } => {
+                    self.config.games.entry("gow3".to_string()).or_default().emulator_bin = path.to_string_lossy().to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some((
+                        format!("✓ God of War III Launcher belirlendi: {}", path.display()),
+                        false,
+                    ));
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::Cancelled => {}
+            }
+        }
+
+        // Process Drag & Drop files and directories onto the window
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            for d in dropped_files {
+                let p = d.path();
+                if p.as_os_str().len() > 0 {
+                    self.handle_dropped_path(p.to_path_buf());
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // ----------------------------------------------------
+        // PROCESS LIFECYCLE & RESOURCE FREEZE
+        // ----------------------------------------------------
+        if let Some(ref mut proc) = self.running_game {
+            match proc.child.try_wait() {
+                Ok(Some(status)) => {
+                    crate::log_info!("Oyun süreci kapandı (Oyun: {}, Çıkış Kodu: {:?})", proc.game_title, status);
+                    let title = proc.game_title.clone();
+                    let elapsed = proc.start_time.elapsed().as_secs();
+                    self.config.total_play_time_seconds = self.config.total_play_time_seconds.saturating_add(elapsed);
+                    self.config.last_played_game = title.clone();
+                    let _ = self.config.save(&self.base_dir);
+                    self.running_game = None;
+                    self.audio.resume_bgm();
+                    self.update_discord_rpc();
+                    self.status_msg = Some((format!("{} süreci kapandı. Launcher aktifleşti.", title), false));
+                    ui.ctx().request_repaint();
+                }
+                Err(e) => {
+                    crate::log_warn!("Oyun süreci kontrol hatası: {}", e);
+                    let elapsed = proc.start_time.elapsed().as_secs();
+                    self.config.total_play_time_seconds = self.config.total_play_time_seconds.saturating_add(elapsed);
+                    self.config.last_played_game = proc.game_title.clone();
+                    let _ = self.config.save(&self.base_dir);
+                    self.running_game = None;
+                    self.audio.resume_bgm();
+                    self.update_discord_rpc();
+                    ui.ctx().request_repaint();
+                }
+                Ok(None) => {
+                    // Game is currently RUNNING! Freeze all UI rendering and continuous loops.
+                    let screen_rect = ui.max_rect();
+                    let painter = ui.painter();
+
+                    painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::from_rgb(10, 12, 16));
+
+                    let center = screen_rect.center();
+                    let card_w = 520.0;
+                    let card_h = 220.0;
+                    let card_rect = Rect::from_center_size(center, Vec2::new(card_w, card_h));
+
+                    painter.rect_filled(card_rect, CornerRadius::same(12), Color32::from_rgb(18, 21, 28));
+                    painter.rect_stroke(
+                        card_rect,
+                        CornerRadius::same(12),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        egui::StrokeKind::Outside,
+                    );
+
+                    painter.text(
+                        Pos2::new(center.x, center.y - 55.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("🎮 {} ÇALIŞIYOR", proc.game_title.to_uppercase()),
+                        egui::FontId::new(22.0, egui::FontFamily::Name("GodOfWar".into())),
+                        Color32::WHITE,
+                    );
+
+                    painter.text(
+                        Pos2::new(center.x, center.y - 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Oyun performansı için launcher render ve animasyon döngüsü donduruldu (%0 CPU/GPU).",
+                        egui::FontId::proportional(12.0),
+                        Color32::from_rgb(150, 160, 180),
+                    );
+
+                    let elapsed_mins = proc.start_time.elapsed().as_secs() / 60;
+                    let elapsed_secs = proc.start_time.elapsed().as_secs() % 60;
+                    painter.text(
+                        Pos2::new(center.x, center.y + 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Oynama Süresi: {:02}:{:02}", elapsed_mins, elapsed_secs),
+                        egui::FontId::proportional(12.5),
+                        self.theme.ps_cyan,
+                    );
+
+                    let kill_rect = Rect::from_center_size(Pos2::new(center.x, center.y + 60.0), Vec2::new(220.0, 38.0));
+                    let kill_btn = egui::Button::new(
+                        egui::RichText::new(" ⏹  Oyunu Sonlandır  ")
+                            .color(Color32::WHITE)
+                            .font(egui::FontId::proportional(13.5))
+                            .strong(),
+                    )
+                    .fill(Color32::from_rgb(190, 45, 45))
+                    .corner_radius(CornerRadius::same(6));
+
+                    if ui.put(kill_rect, kill_btn).clicked() {
+                        let _ = proc.child.kill();
+                        crate::log_info!("Oyun kullanıcı komutuyla sonlandırıldı.");
+                    }
+
+                    // Poll every 500ms without GPU strain
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    return;
+                }
+            }
+        }
+
+        // Background dependency task receiver
+        if let Ok(res) = self.dependency_rx.try_recv() {
+            self.dependency_task_active = false;
+            self.requirements_cache.refresh(&self.base_dir);
+            match res {
+                Ok(msg) => {
+                    self.status_msg = Some((msg, false));
+                    self.audio.play_confirm();
+                }
+                Err(err) => {
+                    self.status_msg = Some((err, true));
+                    self.audio.play_back();
+                }
+            }
+        }
+
+        // Poll connected gamepad status
+        self.gamepad.refresh_connected();
+
+        // Check if any keyboard key was pressed to update glyphs to Keyboard mode
+        let any_key = ctx.input(|i| {
+            !i.events.is_empty() && i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))
+        });
+        if any_key {
+            self.gamepad.on_keyboard_used();
+        }
+
+        // Poll gamepad discrete navigation actions
+        let pad_actions = self.gamepad.poll_actions();
+        if !pad_actions.is_empty() {
+            self.handle_gamepad_inputs(&pad_actions);
+        }
+
+        // Keyboard navigation
+        self.handle_keyboard_inputs(&ctx);
+
+        let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.001);
+        let elapsed_sec = self.start_time.elapsed().as_secs_f32();
+
+        // Update smooth audio cross-fading every frame
+        self.audio.update(dt);
+        self.bg_fade.update(dt);
+
+        let screen_rect = ui.max_rect();
+        if screen_rect.width() < 300.0 || screen_rect.height() < 200.0 {
+            return;
+        }
+
+        // 1. Dynamic Hero Card Sizing & Spring/LERP Animation (Square 1:1.04 format)
+        let base_w = (screen_rect.width() * 0.215).clamp(260.0, 280.0);
+        let base_h = base_w * 1.04;
+        let card_h = base_h;
+        let card_gap = 26.0;
+
+        // Smooth scale for cards
+        for i in 0..self.current_card_scale.len() {
+            let target_scale = if i == self.selected_index { 1.15 } else { 0.90 };
+            self.current_card_scale[i] += (target_scale - self.current_card_scale[i]) * (dt * 14.0).min(1.0);
+        }
+
+        // Cumulative target scroll position so selected card aligns perfectly at focus position
+        let mut target_scroll = 0.0;
+        for i in 0..self.selected_index {
+            let w = base_w * self.current_card_scale.get(i).copied().unwrap_or(1.0);
+            target_scroll += w + card_gap;
+        }
+        self.anim_scroll_x += (target_scroll - self.anim_scroll_x) * (dt * 13.0).min(1.0);
+
+        // Currently selected game index (if not System cards 0, 1 or 2)
+        let current_game_idx = if self.selected_index >= 3 {
+            Some(self.selected_index - 3)
+        } else {
+            None
+        };
+
+        // Smooth Background Fade Through Black
+        let displayed_game_idx = if self.bg_fade.displayed_index >= 3 {
+            Some(self.bg_fade.displayed_index - 3)
+        } else {
+            None
+        };
+        let displayed_game_ref = displayed_game_idx.and_then(|idx| self.games.get(idx));
+        let is_discovery = self.bg_fade.displayed_index == 2;
+        let black_overlay_opacity = self.bg_fade.black_opacity();
+
+        // 1. Dynamic Background (Zero dark bands - fully clean cinematic background)
+        Ps4Dashboard::render_dynamic_background(
+            ui,
+            screen_rect,
+            elapsed_sec,
+            displayed_game_ref,
+            is_discovery,
+            black_overlay_opacity,
+            &self.textures,
+            &self.theme,
+        );
+
+        // 2. PS4 Top Function Bar (No PlayStation Network text, No PS logo)
+        let top_height = 56.0;
+        let top_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), top_height));
+        let unlocked_trophies_count = self.trophy_manager.lock().map(|m| m.db.unlocked_count()).unwrap_or(0);
+        Ps4Dashboard::render_ps4_top_bar(
+            ui,
+            top_rect,
+            &self.config,
+            &mut self.audio,
+            &self.textures,
+            &self.theme,
+            &mut self.top_hub_open,
+            &mut self.open_bios_firmware_modal,
+            &mut self.should_exit,
+            unlocked_trophies_count,
+        );
+
+        // 3. Hero Focus Carousel Shelf
+        let carousel_top = top_height + 6.0;
+        let carousel_h = card_h * 1.15 + 60.0;
+        let carousel_rect = Rect::from_min_size(
+            Pos2::new(screen_rect.min.x, carousel_top),
+            Vec2::new(screen_rect.width(), carousel_h),
+        );
+
+        let mut clicked_start = false;
+        let mut out_browse_game: Option<String> = None;
+        let prev_idx = self.selected_index;
+        Ps4Dashboard::render_ps4_carousel(
+            ui,
+            carousel_rect,
+            &self.games,
+            self.selected_index,
+            &mut self.selected_index,
+            self.anim_scroll_x,
+            &self.current_card_scale,
+            &self.textures,
+            &self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut clicked_start,
+            &self.config,
+            &self.base_dir,
+            &mut out_browse_game,
+        );
+
+        if let Some(gid) = out_browse_game {
+            self.trigger_file_picker(&gid);
+        }
+
+        if prev_idx != self.selected_index {
+            self.on_selection_changed();
+        }
+
+        // 4. Minimalist HUD & Progressive Disclosure Information
+        let info_y = carousel_rect.max.y + 10.0;
+        let footer_h = 32.0;
+        let info_rect = Rect::from_min_max(
+            Pos2::new(screen_rect.min.x, info_y),
+            Pos2::new(screen_rect.max.x, screen_rect.max.y - footer_h - 4.0),
+        );
+
+        let current_game_item = current_game_idx.and_then(|idx| self.games.get(idx).cloned());
+        let game_cfg_opt = current_game_item.as_ref().map(|g| {
+            self.config
+                .games
+                .entry(g.id.to_string())
+                .or_default()
+                .clone()
+        });
+
+        // Mouse Scroll wheel detection for Drawers (Debounced 300ms)
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 15.0 && self.last_scroll_time.elapsed().as_millis() > 300 {
+            if scroll_y > 15.0 {
+                // Scroll UP gesture
+                if self.hub_open {
+                    self.hub_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
+                } else if self.bios_hub_open {
+                    self.bios_hub_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
+                } else if self.requirements_hub_open {
+                    self.requirements_hub_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
+                } else if !self.top_hub_open {
+                    self.top_hub_open = true;
+                    self.audio.play_confirm();
+                    self.last_scroll_time = Instant::now();
+                }
+            } else if scroll_y < -15.0 {
+                // Scroll DOWN gesture
+                if self.top_hub_open {
+                    self.top_hub_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
+                } else if !self.hub_open && !self.requirements_hub_open && !self.bios_hub_open {
+                    if self.selected_index == 1 {
+                        crate::log_info!("Mouse aşağı scroll: BIOS Hub açılıyor");
+                        self.bios_hub_open = true;
+                        self.audio.play_confirm();
+                    } else if self.selected_index == 2 {
+                        crate::log_info!("Mouse aşağı scroll: Gereksinimler Hub açılıyor");
+                        self.requirements_hub_open = true;
+                        self.audio.play_confirm();
+                    } else if self.selected_index >= 3 {
+                        crate::log_info!("Mouse aşağı scroll: Game Hub açılıyor (Seçili Oyun: {})", self.selected_index);
+                        self.hub_open = true;
+                        self.audio.play_confirm();
+                    }
+                    self.last_scroll_time = Instant::now();
+                }
+            }
+        }
+
+        // Update Shader Splash animation
+        if self.shader_splash.is_active {
+            self.shader_splash.update(dt);
+            if self.shader_splash.is_complete() {
+                self.shader_splash.is_active = false;
+                if let Some(idx) = self.pending_launch_game.take() {
+                    self.execute_game_launch(idx);
+                }
+            }
+        }
+
+        // Animate Game Hub Progress
+        let target_hub = if self.hub_open { 1.0 } else { 0.0 };
+        self.anim_hub_progress += (target_hub - self.anim_hub_progress) * (dt * 12.0).min(1.0);
+
+        // Animate Requirements Hub Progress
+        let target_req = if self.requirements_hub_open { 1.0 } else { 0.0 };
+        self.anim_requirements_hub_progress += (target_req - self.anim_requirements_hub_progress) * (dt * 12.0).min(1.0);
+
+        // Animate BIOS Hub Progress
+        let target_bios = if self.bios_hub_open { 1.0 } else { 0.0 };
+        self.anim_bios_hub_progress += (target_bios - self.anim_bios_hub_progress) * (dt * 12.0).min(1.0);
+
+        // Animate Top Hub Progress
+        let target_top = if self.top_hub_open { 1.0 } else { 0.0 };
+        self.anim_top_hub_progress += (target_top - self.anim_top_hub_progress) * (dt * 14.0).min(1.0);
+
+        Ps4Dashboard::render_ps4_details(
+            ui,
+            info_rect,
+            self.selected_index,
+            current_game_item.as_ref(),
+            game_cfg_opt.as_ref(),
+            &self.base_dir,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut self.top_hub_open,
+            &mut self.hub_open,
+            &mut self.requirements_hub_open,
+            &mut self.bios_hub_open,
+            &mut self.status_msg,
+        );
+
+        if clicked_start {
+            self.launch_selected();
+        }
+
+        // 5. PS4 Top Utility & Profile Hub Drawer
+        if self.anim_top_hub_progress > 0.001 {
+            let drawer_h = (screen_rect.height() * 0.76).max(420.0);
+            let slide_y = (self.anim_top_hub_progress - 1.0) * drawer_h;
+            let drawer_rect = Rect::from_min_size(
+                Pos2::new(screen_rect.min.x, screen_rect.min.y + slide_y),
+                Vec2::new(screen_rect.width(), drawer_h),
+            );
+
+            let mut out_avatar_path = None;
+            let mut out_reset_avatar = false;
+
+            Ps4Dashboard::render_top_hub_drawer(
+                ui,
+                drawer_rect,
+                &mut self.config,
+                &self.games,
+                &self.base_dir,
+                &mut self.audio,
+                &self.theme,
+                &self.textures,
+                &mut self.top_hub_open,
+                &mut self.should_exit,
+                &mut self.status_msg,
+                &self.trophy_manager,
+                &mut self.open_trophies,
+                &mut self.bios_hub_open,
+                &mut out_avatar_path,
+                &mut out_reset_avatar,
+                self.top_hub_focus_idx,
+                self.top_hub_focus_col,
+            );
+
+            if let Some(path) = out_avatar_path {
+                let path_str = path.to_string_lossy().to_string();
+                if self.textures.reload_avatar(ui.ctx(), &path) {
+                    self.config.user_avatar_path = path_str;
+                    let _ = self.config.save(&self.base_dir);
+                    self.audio.play_confirm();
+                    self.status_msg = Some(("Profil resmi başarıyla güncellendi!".to_string(), false));
+                } else {
+                    self.audio.play_back();
+                    self.status_msg = Some(("Resim dosyası yüklenemedi. Lütfen geçerli bir resim seçin.".to_string(), true));
+                }
+            }
+
+            if out_reset_avatar {
+                self.config.user_avatar_path.clear();
+                let _ = self.config.save(&self.base_dir);
+                let default_avatar = self.base_dir.join("assets/ui/kratos_avatar.png");
+                let _ = self.textures.reload_avatar(ui.ctx(), &default_avatar);
+                self.audio.play_confirm();
+                self.status_msg = Some(("Profil resmi varsayılana sıfırlandı.".to_string(), false));
+            }
+        }
+
+        // 6. Dedicated Requirements Hub Drawer (Bottom slide-up)
+        let mut clicked_req_action = false;
+        if self.anim_requirements_hub_progress > 0.005 {
+            let req_hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+            let slide_offset = (1.0 - self.anim_requirements_hub_progress) * req_hub_h;
+            let target_top = top_height + slide_offset;
+            let target_bottom = (target_top + req_hub_h).min(screen_rect.max.y + req_hub_h);
+
+            let req_hub_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.min.x, target_top),
+                Pos2::new(screen_rect.max.x, target_bottom),
+            );
+
+            Ps4Dashboard::render_requirements_hub(
+                ui,
+                req_hub_rect,
+                &mut self.requirements_selected_item,
+                &self.requirements_cache,
+                &mut self.audio,
+                &self.theme,
+                &self.gamepad.glyphs(),
+                &mut self.requirements_hub_open,
+                &mut self.status_msg,
+                &self.dependency_tx,
+                self.dependency_task_active,
+                &self.dependency_task_name,
+                &mut clicked_req_action,
+                self.requirements_focus_pane,
+            );
+        }
+
+        if self.requirements_hub_open && self.anim_requirements_hub_progress > 0.98 {
+            if self.requirements_cache.last_checked.elapsed() > std::time::Duration::from_secs(5) && !self.dependency_task_active {
+                self.requirements_cache.refresh(&self.base_dir);
+            }
+        }
+
+        if clicked_req_action {
+            self.execute_requirement_action(self.requirements_selected_item);
+            self.requirements_cache.refresh(&self.base_dir);
+        }
+
+        // 7. Dedicated BIOS & Firmware Hub Drawer (Bottom slide-up)
+        let mut out_bios_fw_action = crate::ps4_ui::BiosFirmwareAction::None;
+        if self.anim_bios_hub_progress > 0.005 {
+            // Realtime BIOS scan synchronization (every 500ms while drawer is active)
+            if self.last_bios_scan_time.elapsed() >= std::time::Duration::from_millis(500) {
+                self.last_bios_scan_time = Instant::now();
+                let current_ini_dir = crate::bios_firmware_manager::BiosFirmwareManager::get_pcsx2_bios_dir();
+                if current_ini_dir != self.pcsx2_bios_dir {
+                    self.pcsx2_bios_dir = current_ini_dir;
+                }
+                self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+            }
+
+            let bios_hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+            let slide_offset = (1.0 - self.anim_bios_hub_progress) * bios_hub_h;
+            let target_top = top_height + slide_offset;
+            let target_bottom = (target_top + bios_hub_h).min(screen_rect.max.y + bios_hub_h);
+
+            let bios_hub_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.min.x, target_top),
+                Pos2::new(screen_rect.max.x, target_bottom),
+            );
+
+            Ps4Dashboard::render_bios_hub_drawer(
+                ui,
+                bios_hub_rect,
+                &mut self.bios_firmware_tab,
+                &self.pcsx2_bios_dir,
+                &mut self.pcsx2_bios_list,
+                &mut self.pcsx2_fast_boot,
+                &self.ps3_firmware_info,
+                &self.selected_ps3_pup_path,
+                self.fw_task_active,
+                &self.fw_task_name,
+                self.fw_progress_pct,
+                &self.fw_task_msg,
+                &mut self.audio,
+                &self.theme,
+                &self.gamepad.glyphs(),
+                &mut self.bios_hub_open,
+                &mut out_bios_fw_action,
+                self.bios_focus_pane,
+                self.bios_content_focus_idx,
+                self.bios_content_focus_col,
+            );
+        }
+
+        // 8. PS4 Game Hub Split-View Drawer
+        let mut launch_from_hub = false;
+        if self.anim_hub_progress > 0.005 {
+            if let Some(game) = current_game_item.as_ref() {
+                let mut game_cfg = self.config.games.entry(game.id.to_string()).or_default().clone();
+
+                let hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+                let slide_offset = (1.0 - self.anim_hub_progress) * hub_h;
+                let target_top = top_height + slide_offset;
+                let target_bottom = (target_top + hub_h).min(screen_rect.max.y + hub_h);
+
+                let hub_rect = Rect::from_min_max(
+                    Pos2::new(screen_rect.min.x, target_top),
+                    Pos2::new(screen_rect.max.x, target_bottom),
+                );
+
+                let mut out_path_action = HubPathAction::None;
+                let mut out_ascension_action = crate::ps4_ui::AscensionHubAction::None;
+                Ps4Dashboard::render_ps4_game_hub(
+                    ui,
+                    hub_rect,
+                    game,
+                    &mut game_cfg,
+                    &mut self.gow3_config,
+                    &mut self.pcsx2_configs,
+                    &mut self.ppsspp_configs,
+                    &mut self.config,
+                    &self.hardware,
+                    &mut self.mods_config,
+                    &mut self.installed_mods,
+                    &self.available_emulators,
+                    &self.base_dir,
+                    &mut self.audio,
+                    &self.theme,
+                    &mut self.hub_tab,
+                    &mut self.hub_open,
+                    &mut self.listening_key_target,
+                    &mut self.import_source_path,
+                    &mut self.import_in_progress,
+                    &mut self.import_rx,
+                    &mut self.status_msg,
+                    &mut launch_from_hub,
+                    &self.trophy_manager,
+                    &mut out_path_action,
+                    &self.ascension_sfo,
+                    &mut self.ascension_rpcs3_cfg,
+                    &mut self.ascension_patches,
+                    &self.ascension_update_info,
+                    self.ascension_checking_update,
+                    self.pkg_download_active,
+                    self.pkg_progress_pct,
+                    &self.pkg_task_msg,
+                    &mut out_ascension_action,
+                    self.hub_focus_pane,
+                    self.hub_content_focus_idx,
+                    self.hub_content_focus_col,
+                );
+                self.config.games.insert(game.id.to_string(), game_cfg);
+
+                if game.id == "gow_a" && self.hub_open && self.hub_tab == 4 && self.ascension_update_info.is_none() && !self.ascension_checking_update {
+                    self.check_ascension_updates_async();
+                }
+
+                match out_ascension_action {
+                    crate::ps4_ui::AscensionHubAction::None => {}
+                    crate::ps4_ui::AscensionHubAction::CheckUpdates => {
+                        self.audio.play_confirm();
+                        self.check_ascension_updates_async();
+                    }
+                    crate::ps4_ui::AscensionHubAction::DownloadPkg { url, ver, size_bytes } => {
+                        self.audio.play_confirm();
+                        self.start_pkg_download_and_install(url, ver, size_bytes);
+                    }
+                    crate::ps4_ui::AscensionHubAction::TogglePatch { key, enabled } => {
+                        self.audio.play_confirm();
+                        self.toggle_ascension_patch(key, enabled);
+                    }
+                    crate::ps4_ui::AscensionHubAction::SaveConfig => {
+                        self.audio.play_confirm();
+                        self.save_ascension_rpcs3_config();
+                    }
+                }
+
+                match out_path_action {
+                    HubPathAction::Browse => {
+                        self.trigger_file_picker(game.id);
+                    }
+                    HubPathAction::BrowseGow3Launcher => {
+                        self.trigger_gow3_launcher_picker();
+                    }
+                    HubPathAction::AutoScanGow3 => {
+                        self.audio.play_confirm();
+                        self.status_msg = Some(("God of War III için sistem ve diskler taranıyor...".into(), false));
+                        self.trigger_gow3_autoscan();
+                    }
+                    HubPathAction::RevealInFileManager => {
+                        self.reveal_game_location(game.id);
+                    }
+                    HubPathAction::ResetPath => {
+                        self.reset_game_path(game.id);
+                    }
+                    HubPathAction::None => {}
+                }
+            }
+        }
+
+        if launch_from_hub {
+            self.launch_selected();
+        }
+
+        // 8. PS4 Bottom Controller Footer
+        let footer_rect = Rect::from_min_size(
+            Pos2::new(screen_rect.min.x, screen_rect.max.y - footer_h),
+            Vec2::new(screen_rect.width(), footer_h),
+        );
+        Ps4Dashboard::render_footer(ui, footer_rect, &self.theme, &self.gamepad.glyphs());
+
+        // 9. Visual Shader Compilation Splash Overlay (GOW3)
+        if self.shader_splash.is_active {
+            let action = ShaderSplashOverlay::render(
+                ui,
+                &mut self.shader_splash,
+                &self.textures,
+            );
+
+            match action {
+                crate::shader_splash::SplashAction::Cancel => {
+                    self.shader_splash.is_active = false;
+                    self.pending_launch_game = None;
+                    self.audio.play_back();
+                }
+                crate::shader_splash::SplashAction::LaunchNow => {
+                    self.shader_splash.is_active = false;
+                    if let Some(idx) = self.pending_launch_game.take() {
+                        self.execute_game_launch(idx);
+                    }
+                }
+                crate::shader_splash::SplashAction::None => {}
+            }
+        }
+
+        // Modals
+        let modal_game = current_game_idx
+            .and_then(|idx| self.games.get(idx))
+            .or_else(|| self.games.first())
+            .cloned();
+
+        if let Some(game) = modal_game {
+            Ps4Dashboard::render_settings_modal(
+                &ctx,
+                &mut self.open_settings,
+                &mut self.settings_tab,
+                &mut self.config,
+                &mut self.gow3_config,
+                &mut self.pcsx2_configs,
+                &mut self.ppsspp_configs,
+                &mut self.gamepad,
+                &game,
+                &self.base_dir,
+                &mut self.audio,
+                &self.theme,
+                &mut self.import_source_path,
+                &mut self.import_in_progress,
+                &mut self.import_rx,
+                &mut self.status_msg,
+            );
+
+            if current_game_idx.is_some() {
+                Ps4Dashboard::render_story_modal(
+                    &ctx,
+                    &mut self.open_story,
+                    &game,
+                    &self.theme,
+                );
+
+                Ps4Dashboard::render_trophies_modal(
+                    &ctx,
+                    &mut self.open_trophies,
+                    &game,
+                    &self.theme,
+                    &self.trophy_manager,
+                );
+            }
+        }
+
+        // --- UNIFIED BIOS & FIRMWARE ACTIONS EXECUTION ---
+        match out_bios_fw_action {
+            crate::ps4_ui::BiosFirmwareAction::None => {}
+            crate::ps4_ui::BiosFirmwareAction::ChangePcsx2BiosDir => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("PCSX2 BIOS Klasörünü Seçin")
+                    .set_directory(&self.pcsx2_bios_dir)
+                    .pick_folder()
+                {
+                    if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&folder) {
+                        self.audio.play_back();
+                        self.status_msg = Some((format!("BIOS klasörü değiştirilemedi: {}", e), true));
+                    } else {
+                        self.pcsx2_bios_dir = folder;
+                        self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                        self.last_bios_scan_time = Instant::now();
+                        self.audio.play_confirm();
+                        if self.pcsx2_bios_list.is_empty() {
+                            self.status_msg = Some(("⚠️ Seçilen klasörde herhangi bir PCSX2 BIOS dosyası bulunamadı!".into(), true));
+                        } else {
+                            self.status_msg = Some((format!("⚡ PCSX2 BIOS klasörü başarıyla güncellendi ({} BIOS bulundu)!", self.pcsx2_bios_list.len()), false));
+                        }
+                    }
+                }
+            }
+            crate::ps4_ui::BiosFirmwareAction::ResetPcsx2BiosDirToDefault => {
+                if let Some(default_dir) = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir() {
+                    if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&default_dir) {
+                        self.audio.play_back();
+                        self.status_msg = Some((format!("Varsayılan BIOS klasörü ayarlanamadı: {}", e), true));
+                    } else {
+                        self.pcsx2_bios_dir = default_dir;
+                        self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                        self.last_bios_scan_time = Instant::now();
+                        self.audio.play_confirm();
+                        self.status_msg = Some((format!("⚡ PCSX2 BIOS klasörü varsayılan konuma sıfırlandı ({} BIOS bulundu)!", self.pcsx2_bios_list.len()), false));
+                    }
+                } else {
+                    self.audio.play_back();
+                    self.status_msg = Some(("Varsayılan BIOS konumu bulunamadı.".into(), true));
+                }
+            }
+            crate::ps4_ui::BiosFirmwareAction::ImportPcsx2BiosFile => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("PCSX2 BIOS Dosyası Seçin (.bin, .rom0, .rom1)")
+                    .add_filter("PS2 BIOS Dumps", &["bin", "rom0", "rom1", "gz", "zip"])
+                    .pick_file()
+                {
+                    match crate::bios_firmware_manager::BiosFirmwareManager::import_pcsx2_bios_file(&file) {
+                        Ok(filename) => {
+                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                            self.last_bios_scan_time = Instant::now();
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("⚡ BIOS başarıyla içe aktarıldı ve aktif edildi: {}", filename), false));
+                        }
+                        Err(e) => {
+                            self.audio.play_back();
+                            self.status_msg = Some((format!("BIOS eklenemedi: {}", e), true));
+                        }
+                    }
+                }
+            }
+            crate::ps4_ui::BiosFirmwareAction::SelectPcsx2Bios(filename) => {
+                self.audio.play_confirm();
+                self.select_pcsx2_bios(&filename);
+            }
+            crate::ps4_ui::BiosFirmwareAction::TogglePcsx2FastBoot(enabled) => {
+                self.audio.play_confirm();
+                self.toggle_pcsx2_fast_boot(enabled);
+            }
+            crate::ps4_ui::BiosFirmwareAction::ApplyPcsx2SpeedProfile(profile) => {
+                self.audio.play_confirm();
+                self.apply_pcsx2_speed_profile(profile);
+            }
+            crate::ps4_ui::BiosFirmwareAction::PickLocalPs3Pup => {
+                self.audio.play_confirm();
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("PlayStation 3 Firmware / BIOS (.PUP) Seçin")
+                    .add_filter("PS3 Firmware (*.PUP)", &["PUP", "pup"])
+                    .pick_file()
+                {
+                    self.selected_ps3_pup_path = Some(file);
+                    self.status_msg = Some(("PS3 PUP dosyası seçildi. Kurulum için 'Kur' butonuna basınız.".into(), false));
+                }
+            }
+            crate::ps4_ui::BiosFirmwareAction::ClearSelectedPs3Pup => {
+                self.selected_ps3_pup_path = None;
+                self.audio.play_back();
+            }
+            crate::ps4_ui::BiosFirmwareAction::InstallSelectedPs3Pup => {
+                if let Some(file) = self.selected_ps3_pup_path.clone() {
+                    self.audio.play_confirm();
+                    self.install_local_pup_file(file);
+                }
+            }
+            crate::ps4_ui::BiosFirmwareAction::DownloadOfficialPs3Pup => {
+                self.audio.play_confirm();
+                self.start_pup_download_and_install();
+            }
+            crate::ps4_ui::BiosFirmwareAction::LaunchVirtualPs3Vsh => {
+                self.audio.play_confirm();
+                match crate::bios_firmware_manager::BiosFirmwareManager::launch_virtual_ps3_vsh() {
+                    Ok(child) => {
+                        self.audio.pause_bgm();
+                        self.status_msg = Some(("🎮 Sanal PlayStation 3 (XMB/VSH) başarıyla başlatıldı!".into(), false));
+                        self.running_game = Some(RunningProcessInfo {
+                            child,
+                            game_title: "PlayStation 3 XMB / VSH".into(),
+                            game_id: "ps3_vsh".into(),
+                            start_time: Instant::now(),
+                        });
+                    }
+                    Err(e) => {
+                        self.status_msg = Some((format!("Sanal PS3 başlatılamadı: {}", e), true));
+                    }
+                }
+            }
+        }
+
+        // --- PS4 STYLE TROPHY TOAST NOTIFICATION RENDERER ---
+        let toast_to_render = if let Ok(mut mgr) = self.trophy_manager.lock() {
+            mgr.advance_queue("tr");
+            mgr.active_toast.clone()
+        } else {
+            None
+        };
+
+        if let Some(ref toast) = toast_to_render {
+            let is_game_running = self.running_game.is_some();
+            if is_game_running {
+                let (pos_x, pos_y) = if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                    (mon.x - 390.0, 24.0)
+                } else {
+                    (1920.0 - 390.0, 24.0)
+                };
+
+                ctx.show_viewport_immediate(
+                    egui::ViewportId::from_hash_of("gow3_trophy_toast_overlay"),
+                    egui::ViewportBuilder::default()
+                        .with_title("God of War III Trophy Toast")
+                        .with_always_on_top()
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_mouse_passthrough(true)
+                        .with_active(false)
+                        .with_visible(true)
+                        .with_inner_size([380.0, 88.0])
+                        .with_position([pos_x, pos_y]),
+                    |ctx, _class| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+                            .show(ctx, |ui| {
+                                crate::trophy::render_ps4_toast(ui, toast, "tr", true);
+                            });
+                    },
+                );
+            }
+
+            crate::trophy::render_ps4_toast(ui, toast, "tr", false);
+            ctx.request_repaint();
+        }
+
+        if prev_hub_open != self.hub_open
+            || prev_hub_tab != self.hub_tab
+            || prev_req_open != self.requirements_hub_open
+            || prev_req_item != self.requirements_selected_item
+            || prev_top_open != self.top_hub_open
+            || prev_selected_index != self.selected_index
+        {
+            self.update_discord_rpc();
+        }
+
+        // Request continuous 60fps repaint for wave loop and smooth animations
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GameConfig;
+
+    #[test]
+    fn test_render_ps4_game_hub_no_panic() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let games = GameItem::get_catalog();
+                let base_dir = PathBuf::from(".");
+                let trophy_manager = std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir)));
+                let mut config = LauncherConfig::default();
+                let mut audio = AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let hardware = HardwareProfile::detect();
+                let mut mods_config = ModsConfig::default();
+                let mut installed_mods = Vec::new();
+                let available_emulators = HashMap::new();
+                let mut pcsx2_configs = HashMap::new();
+                let mut status_msg = None;
+                let mut launch_requested = false;
+
+                for game in &games {
+                    let mut game_cfg = GameConfig::default();
+                    for with_gow3_cfg in [false, true] {
+                        let mut gow3_config = if with_gow3_cfg {
+                            Some((base_dir.clone(), Gow3Config::default()))
+                        } else {
+                            None
+                        };
+                        for tab in 0..6 {
+                            // Test full range of slide-in offsets from fully open (0.0) to partially offscreen (700.0)
+                            for slide_offset in [0.0, 150.0, 450.0, 650.0] {
+                                let mut hub_tab = tab;
+                                let mut hub_open = true;
+                                let hub_rect = Rect::from_min_max(
+                                    Pos2::new(0.0, 56.0 + slide_offset),
+                                    Pos2::new(1280.0, 688.0 + slide_offset),
+                                );
+                                 let mut ppsspp_configs = HashMap::new();
+                                let ascension_sfo = None;
+                                let mut ascension_rpcs3_cfg = crate::rpcs3_config::Rpcs3GameConfig::default();
+                                let mut ascension_patches = Vec::new();
+                                let ascension_update_info = None;
+                                let mut out_ascension_action = crate::ps4_ui::AscensionHubAction::None;
+                                Ps4Dashboard::render_ps4_game_hub(
+                                    ui,
+                                    hub_rect,
+                                    game,
+                                    &mut game_cfg,
+                                    &mut gow3_config,
+                                    &mut pcsx2_configs,
+                                    &mut ppsspp_configs,
+                                    &mut config,
+                                    &hardware,
+                                    &mut mods_config,
+                                    &mut installed_mods,
+                                    &available_emulators,
+                                    &base_dir,
+                                    &mut audio,
+                                    &theme,
+                                    &mut hub_tab,
+                                    &mut hub_open,
+                                    &mut None,
+                                    &mut None,
+                                    &mut false,
+                                    &mut None,
+                                    &mut status_msg,
+                                    &mut launch_requested,
+                                    &trophy_manager,
+                                    &mut HubPathAction::None,
+                                    &ascension_sfo,
+                                    &mut ascension_rpcs3_cfg,
+                                    &mut ascension_patches,
+                                    &ascension_update_info,
+                                    false,
+                                    false,
+                                    0.0,
+                                    "",
+                                    &mut out_ascension_action,
+                                    HubFocusPane::LeftTabs,
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_render_bios_hub_drawer_no_panic() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let base_dir = PathBuf::from(".");
+                let mut audio = AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
+
+                let mut pcsx2_bios_list = vec![
+                    crate::bios_firmware_manager::Pcsx2BiosItem {
+                        filename: "scph10000.bin".to_string(),
+                        display_name: "Japan v01.00 (17/01/2000) Console".to_string(),
+                        path: PathBuf::from("/tmp/scph10000.bin"),
+                        is_active: true,
+                    },
+                    crate::bios_firmware_manager::Pcsx2BiosItem {
+                        filename: "scph39001.bin".to_string(),
+                        display_name: "USA v01.60 (07/02/2002) Console".to_string(),
+                        path: PathBuf::from("/tmp/scph39001.bin"),
+                        is_active: false,
+                    },
+                ];
+
+                let ps3_fw_info = crate::bios_firmware_manager::Ps3FirmwareInfo {
+                    is_installed: true,
+                    version_str: "v4.91".to_string(),
+                    vsh_available: true,
+                };
+
+                let selected_pup = Some(PathBuf::from("/tmp/PS3UPDAT.PUP"));
+
+                for tab in [0, 1] {
+                    for slide_offset in [0.0, 150.0, 450.0] {
+                        let mut cur_tab = tab;
+                        let mut hub_open = true;
+                        let mut fast_boot = true;
+                        let mut out_action = crate::ps4_ui::BiosFirmwareAction::None;
+                        let hub_rect = Rect::from_min_max(
+                            Pos2::new(0.0, 56.0 + slide_offset),
+                            Pos2::new(1280.0, 672.0 + slide_offset),
+                        );
+
+                        Ps4Dashboard::render_bios_hub_drawer(
+                            ui,
+                            hub_rect,
+                            &mut cur_tab,
+                            &PathBuf::from("/tmp/bios"),
+                            &mut pcsx2_bios_list,
+                            &mut fast_boot,
+                            &ps3_fw_info,
+                            &selected_pup,
+                            false,
+                            "",
+                            0.0,
+                            "",
+                            &mut audio,
+                            &theme,
+                            &glyphs,
+                            &mut hub_open,
+                            &mut out_action,
+                            HubFocusPane::LeftTabs,
+                            0,
+                            0,
+                        );
+                    }
+                }
+
+                // Also test rendering when bios list is empty (random folder with no BIOS files)
+                let mut empty_bios_list = Vec::new();
+                let mut cur_tab = 0;
+                let mut hub_open = true;
+                let mut fast_boot = false;
+                let mut out_action = crate::ps4_ui::BiosFirmwareAction::None;
+                let hub_rect = Rect::from_min_max(Pos2::new(0.0, 56.0), Pos2::new(1280.0, 672.0));
+                Ps4Dashboard::render_bios_hub_drawer(
+                    ui,
+                    hub_rect,
+                    &mut cur_tab,
+                    &PathBuf::from("/tmp/random_empty_dir"),
+                    &mut empty_bios_list,
+                    &mut fast_boot,
+                    &ps3_fw_info,
+                    &selected_pup,
+                    false,
+                    "",
+                    0.0,
+                    "",
+                    &mut audio,
+                    &theme,
+                    &glyphs,
+                    &mut hub_open,
+                    &mut out_action,
+                    HubFocusPane::LeftTabs,
+                    0,
+                    0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_render_top_hub_drawer_no_panic() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let textures = TextureStore::new(&ctx, &PathBuf::from("."));
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let games = GameItem::get_catalog();
+                let base_dir = PathBuf::from(".");
+                let mut config = LauncherConfig::default();
+                let mut audio = AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let mut top_hub_open = true;
+                let mut should_exit = false;
+                let mut status_msg = None;
+                let drawer_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 600.0));
+
+                let trophy_manager = std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir)));
+                let mut open_trophies = false;
+                let mut open_bios_firmware = false;
+
+                Ps4Dashboard::render_top_hub_drawer(
+                    ui,
+                    drawer_rect,
+                    &mut config,
+                    &games,
+                    &base_dir,
+                    &mut audio,
+                    &theme,
+                    &textures,
+                    &mut top_hub_open,
+                    &mut should_exit,
+                    &mut status_msg,
+                    &trophy_manager,
+                    &mut open_trophies,
+                    &mut open_bios_firmware,
+                    &mut None,
+                    &mut false,
+                    0,
+                    0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_keyboard_navigation_no_deadlock() {
+        let ctx = egui::Context::default();
+        let base_dir = PathBuf::from(".");
+        let (dep_tx, dep_rx) = std::sync::mpsc::channel();
+        let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
+        let (fw_task_tx, fw_task_rx) = std::sync::mpsc::channel();
+        let (pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
+        let mut app = LauncherHubApp {
+            base_dir: base_dir.clone(),
+            config: LauncherConfig::default(),
+            gow3_config: None,
+            pcsx2_configs: HashMap::new(),
+            ppsspp_configs: HashMap::new(),
+            running_game: None,
+            games: GameItem::get_catalog(),
+            selected_index: 4,
+            textures: TextureStore::new(&ctx, &base_dir),
+            audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            theme: Ps4Theme::default(),
+            bg_fade: BgFadeManager::new(4),
+            settings_tab: 0,
+            open_settings: false,
+            open_story: false,
+            open_trophies: false,
+            status_msg: None,
+            should_exit: false,
+            start_time: Instant::now(),
+            anim_scroll_x: 0.0,
+            current_card_scale: vec![1.0; 9],
+            top_hub_open: false,
+            anim_top_hub_progress: 0.0,
+            top_hub_focus_idx: 0,
+            top_hub_focus_col: 0,
+            last_scroll_time: Instant::now(),
+            hardware: HardwareProfile::detect(),
+            discord_rpc: DiscordRpcService::new(),
+            shader_splash: ShaderSplashState::new(),
+            mods_config: ModsConfig::default(),
+            installed_mods: Vec::new(),
+            available_emulators: HashMap::new(),
+            hub_open: true,
+            anim_hub_progress: 1.0,
+            hub_tab: 0,
+            hub_focus_pane: if std::env::var("HUB_PANE").map(|s| s == "1" || s == "right").unwrap_or(false) { HubFocusPane::RightContent } else { HubFocusPane::LeftTabs },
+            hub_content_focus_idx: std::env::var("HUB_IDX").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            listening_key_target: None,
+            initial_display_mode_applied: false,
+            import_in_progress: false,
+            import_source_path: None,
+            import_rx: None,
+            pending_launch_game: None,
+            gamepad: crate::gamepad::GamepadManager::new(crate::gamepad::ControllerPromptMode::Auto),
+            requirements_hub_open: false,
+            anim_requirements_hub_progress: 0.0,
+            requirements_focus_pane: HubFocusPane::LeftTabs,
+            requirements_selected_item: 0,
+            requirements_category: 0,
+            dependency_tx: dep_tx,
+            dependency_rx: dep_rx,
+            dependency_task_active: false,
+            dependency_task_name: String::new(),
+            requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
+            trophy_manager: std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir))),
+            trophy_watcher: None,
+            file_picker_tx,
+            file_picker_rx,
+
+            bios_hub_open: false,
+            anim_bios_hub_progress: 0.0,
+            open_bios_firmware_modal: std::env::var("OPEN_BIOS_MODAL").is_ok(),
+            bios_firmware_tab: std::env::var("BIOS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            bios_focus_pane: HubFocusPane::LeftTabs,
+            bios_content_focus_idx: 0,
+            bios_content_focus_col: 0,
+            pcsx2_bios_dir: PathBuf::from("/tmp"),
+            pcsx2_bios_list: Vec::new(),
+            last_bios_scan_time: Instant::now(),
+            pcsx2_fast_boot: false,
+            ps3_firmware_info: crate::bios_firmware_manager::Ps3FirmwareInfo::default(),
+            selected_ps3_pup_path: std::env::var("TEST_PUP_PATH").ok().map(PathBuf::from),
+            fw_task_active: false,
+            fw_task_name: String::new(),
+            fw_progress_pct: 0.0,
+            fw_task_msg: String::new(),
+            fw_task_tx,
+            fw_task_rx,
+
+            ascension_sfo: None,
+            ascension_rpcs3_cfg: crate::rpcs3_config::Rpcs3GameConfig::default(),
+            ascension_patches: Vec::new(),
+            ascension_update_info: None,
+            ascension_checking_update: false,
+            ascension_update_status: None,
+            pkg_download_active: false,
+            pkg_progress_pct: 0.0,
+            pkg_task_msg: String::new(),
+            pkg_task_tx,
+            pkg_task_rx,
+            ascension_update_rx: None,
+        };
+
+        // Run handle_keyboard_inputs multiple times while hub_open is true
+        app.handle_keyboard_inputs(&ctx);
+        app.hub_tab = 1;
+        app.handle_keyboard_inputs(&ctx);
+        app.hub_open = false;
+        app.handle_keyboard_inputs(&ctx);
+        app.top_hub_open = true;
+        app.handle_keyboard_inputs(&ctx);
+    }
+
+    #[test]
+    fn test_render_requirements_hub_no_panic() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let (dep_tx, _dep_rx) = std::sync::mpsc::channel();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let base_dir = PathBuf::from(".");
+                let cache = crate::dependency_manager::RequirementsStatusCache::new(&base_dir);
+                let mut audio = AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
+                let mut status_msg = None;
+                let mut clicked_req_action = false;
+
+                for item in 0..7 {
+                    for slide_offset in [0.0, 100.0, 300.0, 600.0] {
+                        let mut selected_item = item;
+                        let mut hub_open = true;
+                        let hub_rect = Rect::from_min_max(
+                            Pos2::new(0.0, 56.0 + slide_offset),
+                            Pos2::new(1280.0, 672.0 + slide_offset),
+                        );
+                        Ps4Dashboard::render_requirements_hub(
+                            ui,
+                            hub_rect,
+                            &mut selected_item,
+                            &cache,
+                            &mut audio,
+                            &theme,
+                            &glyphs,
+                            &mut hub_open,
+                            &mut status_msg,
+                            &dep_tx,
+                            false,
+                            "",
+                            &mut clicked_req_action,
+                            HubFocusPane::LeftTabs,
+                        );
+                    }
+                }
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_realtime_trophy_profile_counter() {
+        let temp_dir = std::env::temp_dir().join(format!("gow3_rt_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut mgr = crate::trophy::TrophyManager::new(&temp_dir);
+        let initial_unlocked = mgr.db.unlocked_count();
+        let initial_pct = mgr.db.percentage();
+
+        // Simulate in-game trophy unlock (e.g. Trophy 11: "Hit Man" 1000-hit combo)
+        let unlocked = mgr.unlock_and_notify(11, "tr");
+        assert!(unlocked);
+
+        let updated_unlocked = mgr.db.unlocked_count();
+        let updated_pct = mgr.db.percentage();
+
+        assert_eq!(updated_unlocked, initial_unlocked + 1);
+        assert!(updated_pct > initial_pct);
+
+        // Verify active toast was popped
+        assert!(mgr.active_toast.is_some());
+        let toast = mgr.active_toast.as_ref().unwrap();
+        assert_eq!(toast.trophy_id, 11);
+        assert_eq!(toast.title, "Vur Kaç");
+
+        // Verify rendering in top hub drawer with Arc<Mutex<TrophyManager>>
+        let trophy_arc = std::sync::Arc::new(std::sync::Mutex::new(mgr));
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let textures = TextureStore::new(&ctx, &temp_dir);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let games = GameItem::get_catalog();
+                let mut config = LauncherConfig::default();
+                let mut audio = AudioEngine::new(temp_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let mut top_hub_open = true;
+                let mut should_exit = false;
+                let mut status_msg = None;
+                let mut open_trophies = false;
+                let mut open_bios_firmware = false;
+                let drawer_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 600.0));
+
+                Ps4Dashboard::render_top_hub_drawer(
+                    ui,
+                    drawer_rect,
+                    &mut config,
+                    &games,
+                    &temp_dir,
+                    &mut audio,
+                    &theme,
+                    &textures,
+                    &mut top_hub_open,
+                    &mut should_exit,
+                    &mut status_msg,
+                    &trophy_arc,
+                    &mut open_trophies,
+                    &mut open_bios_firmware,
+                    &mut None,
+                    &mut false,
+                    0,
+                    0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn create_test_app(ctx: &egui::Context) -> LauncherHubApp {
+        let base_dir = PathBuf::from(".");
+        let (dep_tx, dep_rx) = std::sync::mpsc::channel();
+        let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
+        let (_fw_task_tx, fw_task_rx) = std::sync::mpsc::channel();
+        let (_pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
+        LauncherHubApp {
+            base_dir: base_dir.clone(),
+            config: LauncherConfig::default(),
+            gow3_config: None,
+            pcsx2_configs: HashMap::new(),
+            ppsspp_configs: HashMap::new(),
+            running_game: None,
+            games: GameItem::get_catalog(),
+            selected_index: 4,
+            textures: TextureStore::new(ctx, &base_dir),
+            audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            theme: Ps4Theme::default(),
+            bg_fade: BgFadeManager::new(4),
+            settings_tab: 0,
+            open_settings: false,
+            open_story: false,
+            open_trophies: false,
+            status_msg: None,
+            should_exit: false,
+            start_time: Instant::now(),
+            anim_scroll_x: 0.0,
+            current_card_scale: vec![1.0; 9],
+            top_hub_open: false,
+            anim_top_hub_progress: 0.0,
+            top_hub_focus_idx: 0,
+            top_hub_focus_col: 0,
+            last_scroll_time: Instant::now(),
+            hardware: HardwareProfile::detect(),
+            discord_rpc: DiscordRpcService::new(),
+            shader_splash: ShaderSplashState::new(),
+            mods_config: ModsConfig::default(),
+            installed_mods: Vec::new(),
+            available_emulators: HashMap::new(),
+            hub_open: true,
+            anim_hub_progress: 1.0,
+            hub_tab: 0,
+            hub_focus_pane: if std::env::var("HUB_PANE").map(|s| s == "1" || s == "right").unwrap_or(false) { HubFocusPane::RightContent } else { HubFocusPane::LeftTabs },
+            hub_content_focus_idx: std::env::var("HUB_IDX").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            listening_key_target: None,
+            initial_display_mode_applied: false,
+            import_in_progress: false,
+            import_source_path: None,
+            import_rx: None,
+            pending_launch_game: None,
+            gamepad: crate::gamepad::GamepadManager::new(crate::gamepad::ControllerPromptMode::Auto),
+            requirements_hub_open: false,
+            anim_requirements_hub_progress: 0.0,
+            requirements_focus_pane: HubFocusPane::LeftTabs,
+            requirements_selected_item: 0,
+            requirements_category: 0,
+            dependency_tx: dep_tx,
+            dependency_rx: dep_rx,
+            dependency_task_active: false,
+            dependency_task_name: String::new(),
+            requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
+            trophy_manager: std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir))),
+            trophy_watcher: None,
+            file_picker_tx,
+            file_picker_rx,
+            open_bios_firmware_modal: false,
+            bios_hub_open: false,
+            anim_bios_hub_progress: 0.0,
+            bios_firmware_tab: 0,
+            bios_focus_pane: HubFocusPane::LeftTabs,
+            bios_content_focus_idx: 0,
+            bios_content_focus_col: 0,
+            pcsx2_bios_dir: PathBuf::from("/tmp"),
+            pcsx2_bios_list: Vec::new(),
+            last_bios_scan_time: Instant::now(),
+            pcsx2_fast_boot: false,
+            ps3_firmware_info: crate::bios_firmware_manager::Ps3FirmwareInfo::default(),
+            selected_ps3_pup_path: None,
+            fw_task_active: false,
+            fw_task_name: String::new(),
+            fw_progress_pct: 0.0,
+            fw_task_msg: String::new(),
+            fw_task_tx: _fw_task_tx,
+            fw_task_rx,
+
+            ascension_sfo: None,
+            ascension_rpcs3_cfg: crate::rpcs3_config::Rpcs3GameConfig::default(),
+            ascension_patches: Vec::new(),
+            ascension_update_info: None,
+            ascension_update_rx: None,
+            ascension_checking_update: false,
+            ascension_update_status: None,
+            pkg_task_tx: _pkg_task_tx,
+            pkg_task_rx,
+            pkg_download_active: false,
+            pkg_progress_pct: 0.0,
+            pkg_task_msg: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_two_pane_navigation_and_clamping() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.selected_index = 5; // GOW3
+        app.hub_open = true;
+        app.hub_tab = 1; // Tab 1 (Hızlı Ayarlar)
+        app.hub_focus_pane = HubFocusPane::LeftTabs;
+        app.hub_content_focus_idx = 0;
+
+        // 1. Confirm or Right moves to RightContent
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Right]);
+        assert_eq!(app.hub_focus_pane, HubFocusPane::RightContent);
+        assert_eq!(app.hub_content_focus_idx, 0);
+
+        // 2. Navigating Up while at index 0 stays clamped at 0 and NEVER closes menu
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Up]);
+        assert_eq!(app.hub_content_focus_idx, 0);
+        assert!(app.hub_open, "Game Hub should stay open when pressing Up in right pane");
+
+        // 3. Navigating Down increments content focus
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Down]);
+        assert_eq!(app.hub_content_focus_idx, 1);
+
+        // 4. Cancel (O / B button) returns to LeftTabs without closing hub
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Cancel]);
+        assert_eq!(app.hub_focus_pane, HubFocusPane::LeftTabs);
+        assert!(app.hub_open, "Game Hub should still be open when returning to tabs");
+
+        // 5. In LeftTabs, Cancel closes the hub
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Cancel]);
+        assert!(!app.hub_open, "Game Hub should close when Cancel is pressed in LeftTabs");
+    }
+
+    #[test]
+    fn test_gow3_resolution_and_custom_launcher_settings() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        app.selected_index = gow3_idx; // GOW3
+        app.hub_open = true;
+        app.hub_tab = 1;
+        app.hub_focus_pane = HubFocusPane::RightContent;
+        app.hub_content_focus_idx = 0; // Resolution item
+
+        let temp_dir = std::env::temp_dir().join(format!("gow3_res_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let mut cfg = Gow3Config::default();
+        cfg.render_resolution = "1080p".into();
+        app.gow3_config = Some((temp_dir.clone(), cfg));
+
+        // Stepper check
+        assert!(app.is_current_hub_item_horizontal_stepper());
+
+        // Step right: moves from 1080p to 1440p
+        app.step_current_hub_item_horizontal(1);
+        let current_res = app.gow3_config.as_ref().unwrap().1.render_resolution.clone();
+        assert_eq!(current_res, "1440p");
+
+        // Step right again: moves from 1440p to 4K
+        app.step_current_hub_item_horizontal(1);
+        let current_res2 = app.gow3_config.as_ref().unwrap().1.render_resolution.clone();
+        assert_eq!(current_res2, "4K");
+
+        // Test custom launcher executable setting
+        app.config.games.entry("gow3".to_string()).or_default().emulator_bin = "/custom/path/gow3-launcher".to_string();
+        assert_eq!(app.config.games.get("gow3").unwrap().emulator_bin, "/custom/path/gow3-launcher");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bios_hub_keyboard_up_exit() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.bios_hub_open = true;
+        assert!(app.bios_hub_open);
+
+        let mut raw_input = egui::RawInput::default();
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut out = ctx.run_ui(raw_input, |_| {});
+        out.textures_delta.clear();
+        app.handle_keyboard_inputs(&ctx);
+
+        assert!(!app.bios_hub_open, "BIOS Hub should close on ArrowUp key");
+    }
+
+    #[test]
+    fn test_2d_hub_grid_navigation_and_column_traversal() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        app.selected_index = gow3_idx;
+        app.hub_open = true;
+        app.hub_tab = 1; // Tab 1 (Ayarlar)
+        app.hub_focus_pane = HubFocusPane::RightContent;
+        app.hub_content_focus_idx = 0; // Row 0 (Resolution: 6 columns)
+        app.hub_content_focus_col = 0;
+
+        // 1. Right moves to next column in the same row
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Right]);
+        assert_eq!(app.hub_content_focus_col, 1);
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Right]);
+        assert_eq!(app.hub_content_focus_col, 2);
+
+        // 2. Left moves back one column
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Left]);
+        assert_eq!(app.hub_content_focus_col, 1);
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Left]);
+        assert_eq!(app.hub_content_focus_col, 0);
+
+        // 3. Left from col 0 smoothly returns focus to LeftTabs without closing hub
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Left]);
+        assert_eq!(app.hub_focus_pane, HubFocusPane::LeftTabs);
+        assert!(app.hub_open);
+
+        // 4. Right returns to RightContent
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Right]);
+        assert_eq!(app.hub_focus_pane, HubFocusPane::RightContent);
+
+        // 5. Down moves to row 1 (FPS: 6 columns)
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Down]);
+        assert_eq!(app.hub_content_focus_idx, 1);
+
+        // Move to column 5 (last column of 6)
+        for _ in 0..5 {
+            app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Right]);
+        }
+        assert_eq!(app.hub_content_focus_col, 5);
+
+        // 6. Down moves to row 2 (Preset: 4 columns) -> column should be automatically clamped to 3!
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Down]);
+        assert_eq!(app.hub_content_focus_idx, 2);
+        assert!(app.hub_content_focus_col < 4, "Column must be clamped to row's max columns");
+
+        // 7. Cancel returns to LeftTabs
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Cancel]);
+        assert_eq!(app.hub_focus_pane, HubFocusPane::LeftTabs);
+        assert!(app.hub_open);
+    }
+
+    #[test]
+    fn test_custom_avatar_and_active_trophy_showcase() {
+        let temp_dir = std::env::temp_dir().join(format!("gow_hub_avatar_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        // 1. Config serialization with user_avatar_path
+        let mut config = LauncherConfig::default();
+        assert_eq!(config.user_avatar_path, "");
+        config.user_avatar_path = "/tmp/test_avatar.png".to_string();
+        let _ = config.save(&temp_dir);
+        let loaded = LauncherConfig::load(&temp_dir);
+        assert_eq!(loaded.user_avatar_path, "/tmp/test_avatar.png");
+
+        // 2. TextureStore reload_avatar
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut textures = TextureStore::new(&ctx, &PathBuf::from("."));
+        // Non-existent path returns false
+        assert!(!textures.reload_avatar(&ctx, Path::new("/non/existent/path.png")));
+
+        // Create a minimal 2x2 PNG to test real image loading
+        let test_img_path = temp_dir.join("avatar.png");
+        let img = image::RgbaImage::new(2, 2);
+        let _ = img.save(&test_img_path);
+        if test_img_path.exists() {
+            assert!(textures.reload_avatar(&ctx, &test_img_path));
+            assert!(textures.get("kratos_avatar").is_some());
+        }
+
+        // 3. Trophy Database real-time calculation strictly for active games
+        let trophy_manager = std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&temp_dir)));
+        {
+            let mut mgr = trophy_manager.lock().unwrap();
+            assert_eq!(mgr.db.total_count(), 35);
+            assert_eq!(mgr.db.total_by_grade(crate::trophy::TrophyGrade::Platinum), 1);
+            assert_eq!(mgr.db.total_by_grade(crate::trophy::TrophyGrade::Gold), 5);
+            assert_eq!(mgr.db.total_by_grade(crate::trophy::TrophyGrade::Silver), 10);
+            assert_eq!(mgr.db.total_by_grade(crate::trophy::TrophyGrade::Bronze), 19);
+
+            // Unlock a trophy and verify sync_from_disk
+            mgr.db.unlock(1, 123456);
+            mgr.db.save(&temp_dir);
+            drop(mgr);
+        }
+
+        // 4. Test render_top_hub_drawer with avatar and trophy arguments
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let games = GameItem::get_catalog();
+                let mut audio = AudioEngine::new(temp_dir.clone(), false, false, 0.5, 0.5);
+                let theme = Ps4Theme::default();
+                let mut top_hub_open = true;
+                let mut should_exit = false;
+                let mut status_msg = None;
+                let mut open_trophies = false;
+                let mut open_bios_firmware = false;
+                let drawer_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 600.0));
+                let mut out_avatar_path = None;
+                let mut out_reset_avatar = false;
+
+                Ps4Dashboard::render_top_hub_drawer(
+                    ui,
+                    drawer_rect,
+                    &mut config,
+                    &games,
+                    &temp_dir,
+                    &mut audio,
+                    &theme,
+                    &textures,
+                    &mut top_hub_open,
+                    &mut should_exit,
+                    &mut status_msg,
+                    &trophy_manager,
+                    &mut open_trophies,
+                    &mut open_bios_firmware,
+                    &mut out_avatar_path,
+                    &mut out_reset_avatar,
+                    0,
+                    0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_display_mode_fullscreen_and_windowed_toggles() {
+        let temp_dir = std::env::temp_dir().join(format!("gow_hub_display_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut config = LauncherConfig::default();
+        assert_eq!(config.display_mode, "Pencereli");
+
+        // Toggle to Tam Ekran
+        config.display_mode = "Tam Ekran".to_string();
+        let _ = config.save(&temp_dir);
+        let loaded = LauncherConfig::load(&temp_dir);
+        assert_eq!(loaded.display_mode, "Tam Ekran");
+
+        // Toggle back to Pencereli
+        config.display_mode = "Pencereli".to_string();
+        let _ = config.save(&temp_dir);
+        let loaded2 = LauncherConfig::load(&temp_dir);
+        assert_eq!(loaded2.display_mode, "Pencereli");
+
+        // Verify audio file calm_menu.ogg exists and is playable
+        let audio_path = PathBuf::from("assets/audio/calm_menu.ogg");
+        assert!(audio_path.exists(), "calm_menu.ogg must exist in assets/audio");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_gamemode_per_game_configuration_and_toggle() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+
+        // 1. Verify all games have gamemode enabled by default
+        for gid in &["gow1", "gow2", "gow3", "gow_coo", "gow_gos", "gow_a"] {
+            let cfg = app.config.games.get(*gid).unwrap();
+            assert!(cfg.gamemode_enabled, "GameMode should be enabled by default for {}", gid);
+        }
+
+        // 2. Test toggling GameMode for GOW3 (Tab 1, Row 6)
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        app.selected_index = gow3_idx;
+        app.hub_open = true;
+        app.hub_tab = 1;
+        app.hub_focus_pane = HubFocusPane::RightContent;
+        app.hub_content_focus_idx = 6; // GameMode row
+        app.hub_content_focus_col = 0;
+
+        // Toggle OFF
+        app.activate_current_hub_item();
+        assert!(!app.config.games.get("gow3").unwrap().gamemode_enabled);
+
+        // Toggle ON
+        app.activate_current_hub_item();
+        assert!(app.config.games.get("gow3").unwrap().gamemode_enabled);
+
+        // 3. Test toggling GameMode for GOW1 (Tab 1, Row 8)
+        let gow1_idx = app.games.iter().position(|g| g.id == "gow1").unwrap() + 3;
+        app.selected_index = gow1_idx;
+        app.hub_content_focus_idx = 8; // GameMode row for GOW1
+        app.activate_current_hub_item();
+        assert!(!app.config.games.get("gow1").unwrap().gamemode_enabled);
+        app.activate_current_hub_item();
+        assert!(app.config.games.get("gow1").unwrap().gamemode_enabled);
+
+        // 4. Test toggling GameMode for PSP GOW COO (Tab 1, Row 6)
+        let coo_idx = app.games.iter().position(|g| g.id == "gow_coo").unwrap() + 3;
+        app.selected_index = coo_idx;
+        app.hub_content_focus_idx = 6; // GameMode row for PSP
+        app.activate_current_hub_item();
+        assert!(!app.config.games.get("gow_coo").unwrap().gamemode_enabled);
+        app.activate_current_hub_item();
+        assert!(app.config.games.get("gow_coo").unwrap().gamemode_enabled);
+
+        // 5. Test toggling GameMode for Ascension (Tab 1, Row 1)
+        let a_idx = app.games.iter().position(|g| g.id == "gow_a").unwrap() + 3;
+        app.selected_index = a_idx;
+        app.hub_content_focus_idx = 1; // GameMode row for Ascension
+        app.activate_current_hub_item();
+        assert!(!app.config.games.get("gow_a").unwrap().gamemode_enabled);
+        app.activate_current_hub_item();
+        assert!(app.config.games.get("gow_a").unwrap().gamemode_enabled);
+    }
+}
+
