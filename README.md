@@ -17,6 +17,9 @@
 
 ---
 
+<img width="1919" height="1078" alt="image" src="https://github.com/user-attachments/assets/1863a53d-03fa-4e4f-acd9-c988e6519002" />
+
+
 ## ✨ PS4 Dashboard Deneyimi ve Özellikleri
 
 1. **Dinamik Arka Plan (Live Dynamic Background):**
