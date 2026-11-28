@@ -47,6 +47,9 @@
 
 | Eylem | Klavye Tuşları | Gamepad / PS Kolu |
 | :--- | :---: | :---: |
+
+
+   > **Disclaimer:** God of War is a registered trademark of Sony Interactive Entertainment LLC and Santa Monica Studio. This repository **does not contain any copyrighted game assets, ROMs, or binaries**. Users must supply their own legally obtained game files.
 | **Oyun Değiştir** | `←` / `→` veya `A` / `D` | D-Pad Sol / Sağ |
 | **Oyunu Başlat** | `Enter` veya `Space` | `✕` (Cross / A) |
 | **Ayarları Aç** | `S` veya `Tab` | `△` (Triangle / Y) |
