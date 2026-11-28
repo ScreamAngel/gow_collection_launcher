@@ -36,11 +36,7 @@
    * **[ △ AYARLAR / YAPILANDIR ]**: Oyunun ISO/ROM yolunu seçme, emülatör belirleme ve parametre düzenleme.
    * **[ ℹ HİKAYE ]**: Kratos'un o oyundaki destanını, intikam öyküsünü ve düşmanlarını anlatan özet paneli.
    * **[ 🏆 KUPALAR ]**: O oyuna özel PlayStation Platin, Altın, Gümüş kupaları ve başarım açıklamaları.
-5. **Ses Motoru (PS4 System Sounds):**
-   * Navigasyon klik sesi (`nav.wav`)
-   * Onay ve açılış zili (`confirm.wav`)
-   * Oyun başlatma efekti (`launch.wav`)
-   * Arka planda God of War epik tema müziği desteği (Açılıp kapatılabilir).
+
 
 ---
 
@@ -55,11 +51,3 @@
 
 ---
 
-## 🚀 Başlatma
-
-Klasör içindeki `start.sh` komutu ile veya doğrudan binary ile çalıştırılabilir:
-
-```bash
-cd "/home/screamangel/İndirilenler/GOW3 Emu Linux/GOW-Genel-launcher"
-./start.sh
-```
