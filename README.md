@@ -8,12 +8,12 @@
 
 | Oyun Başlığı | Çıkış Yılı | Orijinal Platform | Hedef Motor / Emülatör |
 | :--- | :---: | :---: | :--- |
-| **God of War** | 2005 | PlayStation 2 | PCSX2 (`/usr/bin/pcsx2`) |
-| **God of War II** | 2007 | PlayStation 2 | PCSX2 (`/usr/bin/pcsx2`) |
-| **God of War: Chains of Olympus** | 2008 | PlayStation Portable | PPSSPP (`/usr/bin/ppsspp`) / RPCS3 |
-| **God of War III Remastered** | 2010/2015 | PlayStation 4 / PC | **GOW3 PC Launcher** (`gow3-launcher`) |
-| **God of War: Ghost of Sparta** | 2010 | PlayStation Portable | PPSSPP (`/usr/bin/ppsspp`) / RPCS3 |
-| **God of War: Ascension** | 2013 | PlayStation 3 | RPCS3 (`/usr/bin/rpcs3`) |
+| **God of War** | 2005 | PlayStation 2 | PCSX2 |
+| **God of War II** | 2007 | PlayStation 2 | PCSX2 |
+| **God of War: Chains of Olympus** | 2008 | PlayStation Portable | PPSSPP |
+| **God of War III Remastered** | 2010/2015 | PlayStation 4 / PC | **GOW3 PC Launcher** |
+| **God of War: Ghost of Sparta** | 2010 | PlayStation Portable | PPSSPP |
+| **God of War: Ascension** | 2013 | PlayStation 3 | RPCS3 |
 
 ---
 
