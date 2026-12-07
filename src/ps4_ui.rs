@@ -502,7 +502,7 @@ impl Ps4Dashboard {
 
                 // Collection Header in Spartan Font (No PS logo)
                 ui.label(
-                    egui::RichText::new("GOD OF WAR COLLECTION  v0.1")
+                    egui::RichText::new("GOD OF WAR COLLECTION  v0.2")
                         .font(egui::FontId::new(16.0, egui::FontFamily::Name("GodOfWar".into())))
                         .color(theme.gold),
                 );
@@ -575,7 +575,7 @@ impl Ps4Dashboard {
 
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("v0.1")
+                    egui::RichText::new("v0.2")
                         .font(egui::FontId::proportional(11.0))
                         .color(theme.ps_cyan)
                         .strong(),
@@ -1457,7 +1457,7 @@ impl Ps4Dashboard {
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.1")
+                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.2")
                                 .color(theme.ps_cyan)
                                 .font(egui::FontId::proportional(13.5)),
                         );
@@ -1497,7 +1497,7 @@ impl Ps4Dashboard {
                             {
                                 audio.play_confirm();
                                 *status_msg = Some((
-                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.1)".to_string(),
+                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.2)".to_string(),
                                     false,
                                 ));
                             }
@@ -7719,7 +7719,7 @@ impl Ps4Dashboard {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.1")
+                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.2")
                             .font(egui::FontId::proportional(11.5))
                             .color(theme.ps_cyan)
                             .strong(),
@@ -7907,7 +7907,7 @@ impl Ps4Dashboard {
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.1", player_level, player_rank)).color(theme.gold).strong());
+                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.2", player_level, player_rank)).color(theme.gold).strong());
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
                                                     ui.label(egui::RichText::new("🟢 Çevrim İçi").color(Color32::from_rgb(0, 230, 140)));
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
@@ -8134,7 +8134,7 @@ impl Ps4Dashboard {
 
                                             ui.add_space(16.0);
                                             ui.label(
-                                                egui::RichText::new("God of War Collection • v0.1 • Linux Native")
+                                                egui::RichText::new(format!("God of War Collection • v0.2 • {} Native", crate::platform::os_display_name()))
                                                     .color(theme.text_muted)
                                                     .font(egui::FontId::proportional(11.0)),
                                             );

@@ -1585,7 +1585,7 @@ impl LauncherHubApp {
             // Check for Updates action
             self.audio.play_confirm();
             self.status_msg = Some((
-                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.1 — God of War Collection)".to_string(),
+                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.2 — God of War Collection)".to_string(),
                 false,
             ));
             return;
