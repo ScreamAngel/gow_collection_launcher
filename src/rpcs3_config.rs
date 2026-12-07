@@ -54,15 +54,11 @@ impl Default for Rpcs3GameConfig {
 
 impl Rpcs3GameConfig {
     pub fn get_config_dir() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = PathBuf::from(home).join(".config/rpcs3/custom_configs");
-            if let Err(e) = fs::create_dir_all(&p) {
-                crate::log_warn!("Could not create rpcs3 custom_configs directory: {}", e);
-            }
-            p
-        } else {
-            PathBuf::from("/tmp")
+        let p = crate::platform::locate_rpcs3_config_dir().join("custom_configs");
+        if let Err(e) = fs::create_dir_all(&p) {
+            crate::log_warn!("Could not create rpcs3 custom_configs directory: {}", e);
         }
+        p
     }
 
     pub fn get_config_path(title_id: &str) -> PathBuf {
@@ -208,11 +204,7 @@ pub struct Rpcs3PatchEngine;
 
 impl Rpcs3PatchEngine {
     pub fn get_patch_config_path() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".config/rpcs3/patch_config.yml")
-        } else {
-            PathBuf::from("/tmp/patch_config.yml")
-        }
+        crate::platform::locate_rpcs3_config_dir().join("patch_config.yml")
     }
 
     pub fn get_available_patches(title_id: &str, version: &str) -> Vec<Rpcs3PatchItem> {
@@ -410,7 +402,9 @@ impl Ps3UpdateEngine {
             title_id, title_id
         );
 
-        let output = Command::new("curl")
+        let mut curl_cmd = Command::new("curl");
+        crate::platform::hide_console_window(&mut curl_cmd);
+        let output = curl_cmd
             .arg("-k") // Ignore legacy Sony CDN SSL CA issues
             .arg("-s")
             .arg("--max-time")
@@ -480,41 +474,39 @@ impl Ps3UpdateEngine {
     /// that cause Linux kernel __vm_enough_memory rejection and rsx::thread null-pointer segfaults,
     /// and cleans truncated/corrupted 0-byte cache files.
     pub fn ensure_rpcs3_memory_safety() {
-        if let Ok(home) = std::env::var("HOME") {
-            let rpcs3_dir = PathBuf::from(&home).join(".config/rpcs3");
-            let main_cfg = rpcs3_dir.join("config.yml");
-            if main_cfg.is_file() {
-                if let Ok(content) = fs::read_to_string(&main_cfg) {
-                    if content.contains("VRAM allocation limit (MB): 65536") {
-                        let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
-                        let _ = fs::write(&main_cfg, fixed);
-                        crate::log_info!("RPCS3 config.yml VRAM allocation limit 0 (Auto) olarak güvenli hale getirildi.");
-                    }
+        let rpcs3_dir = crate::platform::locate_rpcs3_config_dir();
+        let main_cfg = rpcs3_dir.join("config.yml");
+        if main_cfg.is_file() {
+            if let Ok(content) = fs::read_to_string(&main_cfg) {
+                if content.contains("VRAM allocation limit (MB): 65536") {
+                    let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
+                    let _ = fs::write(&main_cfg, fixed);
+                    crate::log_info!("RPCS3 config.yml VRAM allocation limit 0 (Auto) olarak güvenli hale getirildi.");
                 }
             }
+        }
 
-            let custom_dir = rpcs3_dir.join("custom_configs");
-            if custom_dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(&custom_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("yml") {
-                            if let Ok(content) = fs::read_to_string(&path) {
-                                if content.contains("VRAM allocation limit (MB): 65536") {
-                                    let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
-                                    let _ = fs::write(&path, fixed);
-                                }
+        let custom_dir = rpcs3_dir.join("custom_configs");
+        if custom_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&custom_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("yml") {
+                        if let Ok(content) = fs::read_to_string(&path) {
+                            if content.contains("VRAM allocation limit (MB): 65536") {
+                                let fixed = content.replace("VRAM allocation limit (MB): 65536", "VRAM allocation limit (MB): 0");
+                                let _ = fs::write(&path, fixed);
                             }
                         }
                     }
                 }
             }
+        }
 
-            // Clean 0-byte cache files that cause compiler crashes
-            let cache_dir = PathBuf::from(&home).join(".cache/rpcs3/cache");
-            if cache_dir.is_dir() {
-                clean_corrupted_cache_dir(&cache_dir);
-            }
+        // Clean 0-byte cache files that cause compiler crashes
+        let cache_dir = crate::platform::locate_rpcs3_cache_dir().join("cache");
+        if cache_dir.is_dir() {
+            clean_corrupted_cache_dir(&cache_dir);
         }
     }
 
@@ -526,15 +518,15 @@ impl Ps3UpdateEngine {
 
         Self::ensure_rpcs3_memory_safety();
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let log_path = PathBuf::from(&home).join(".cache/rpcs3/RPCS3.log");
+        let log_path = crate::platform::locate_rpcs3_cache_dir().join("RPCS3.log");
         let pkg_filename = pkg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
 
-        let mut child = Command::new("rpcs3")
+        let mut child = Command::new(&rpcs3_bin)
             .arg("--installpkg")
             .arg(pkg_path)
             .spawn()
-            .map_err(|e| format!("RPCS3 PKG kurulum komutu çalıştırılamadı: {}", e))?;
+            .map_err(|e| format!("RPCS3 PKG kurulum komutu çalıştırılamadı ({}): {}", rpcs3_bin, e))?;
 
         let start_time = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(90);

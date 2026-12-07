@@ -1642,9 +1642,13 @@ impl LauncherHubApp {
             match game.launch(cfg, &self.base_dir) {
                 Ok(child) => {
                     self.audio.pause_bgm();
-                    let gamemode_active = cfg.gamemode_enabled && crate::game::which_binary("gamemoderun");
+                    let gamemode_active = cfg.gamemode_enabled && crate::platform::is_gamemode_available();
                     let gm_note = if gamemode_active {
-                        " (⚡ Feral GameMode ile maksimum performansta başlatıldı)"
+                        if crate::platform::is_windows() {
+                            " (⚡ Windows Yüksek Performans Modu aktif)"
+                        } else {
+                            " (⚡ Feral GameMode ile maksimum performansta başlatıldı)"
+                        }
                     } else {
                         ""
                     };
@@ -2101,6 +2105,7 @@ impl LauncherHubApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_current_hub_item_horizontal_stepper(&self) -> bool {
         let game_id = self.get_current_game_id();
         if self.hub_tab == 1 {
@@ -2125,6 +2130,7 @@ impl LauncherHubApp {
         false
     }
 
+    #[allow(dead_code)]
     pub fn step_current_hub_item_horizontal(&mut self, direction: i32) {
         let game_id = self.get_current_game_id().to_string();
         if self.hub_tab == 1 {
@@ -2535,7 +2541,7 @@ impl LauncherHubApp {
                         self.config.games.entry("gow3".to_string()).or_default().gamemode_enabled = !cur;
                         let _ = self.config.save(&self.base_dir);
                         self.audio.play_confirm();
-                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                     }
                     7 => {
                         if self.hub_content_focus_col == 0 {
@@ -2644,7 +2650,7 @@ impl LauncherHubApp {
                         self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
                         let _ = self.config.save(&self.base_dir);
                         self.audio.play_confirm();
-                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                     }
                     9 => {
                         self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
@@ -2703,7 +2709,7 @@ impl LauncherHubApp {
                         self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
                         let _ = self.config.save(&self.base_dir);
                         self.audio.play_confirm();
-                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                     }
                     7 => {
                         self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
@@ -2729,7 +2735,7 @@ impl LauncherHubApp {
                         self.config.games.entry(game_id.clone()).or_default().gamemode_enabled = !cur;
                         let _ = self.config.save(&self.base_dir);
                         self.audio.play_confirm();
-                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { "gamemoderun" } else { "standart mod" }), false));
+                        self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                     }
                     2 => {
                         self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
@@ -3464,7 +3470,7 @@ impl LauncherHubApp {
                 } else {
                     p
                 };
-                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                let _ = crate::platform::open_path_in_file_manager(dir);
             }
         }
     }
@@ -3507,13 +3513,16 @@ impl LauncherHubApp {
             .map(|s| s.title_id.clone())
             .unwrap_or_else(|| "BCES01741".into());
 
-        // Check RPCS3 dev_hdd0 game update folder
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let hdd_candidates = [
-            PathBuf::from(&home).join(format!(".config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
-            PathBuf::from(&home).join(format!(".var/app/net.rpcs3.RPCS3/config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
-            PathBuf::from(&home).join(format!("Games/PS3/PS3/dev_hdd0/game/{}/PARAM.SFO", title_id)),
+        // Check RPCS3 dev_hdd0 game update folder (cross-platform Linux & Windows)
+        let rpcs3_root = crate::platform::locate_rpcs3_config_dir();
+        let mut hdd_candidates = vec![
+            rpcs3_root.join(format!("dev_hdd0/game/{}/PARAM.SFO", title_id)),
         ];
+        if let Some(home) = crate::platform::user_home_dir() {
+            hdd_candidates.push(home.join(format!(".config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)));
+            hdd_candidates.push(home.join(format!(".var/app/net.rpcs3.RPCS3/config/rpcs3/dev_hdd0/game/{}/PARAM.SFO", title_id)));
+            hdd_candidates.push(home.join(format!("Games/PS3/PS3/dev_hdd0/game/{}/PARAM.SFO", title_id)));
+        }
 
         let mut hdd_sfo_opt = None;
         let mut hdd_path_opt = None;
@@ -3624,8 +3633,7 @@ impl LauncherHubApp {
 
         let tx = self.fw_task_tx.clone();
         std::thread::spawn(move || {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            let cache_dir = PathBuf::from(home).join(".cache/rpcs3");
+            let cache_dir = crate::platform::locate_rpcs3_cache_dir();
             let _ = std::fs::create_dir_all(&cache_dir);
             let dest_file = cache_dir.join("PS3UPDAT.PUP");
 
@@ -3634,7 +3642,9 @@ impl LauncherHubApp {
 
             crate::log_info!("PS3 Firmware indiriliyor: {} -> {}", url, dest_file.display());
 
-            let mut child = match std::process::Command::new("curl")
+            let mut curl_cmd = std::process::Command::new("curl");
+            crate::platform::hide_console_window(&mut curl_cmd);
+            let mut child = match curl_cmd
                 .args(["-L", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), url])
                 .spawn()
             {
@@ -3740,8 +3750,7 @@ impl LauncherHubApp {
         let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.clone()).unwrap_or_else(|| "BCES01741".into());
 
         std::thread::spawn(move || {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            let cache_dir = PathBuf::from(home).join(".cache/rpcs3/updates");
+            let cache_dir = crate::platform::locate_rpcs3_cache_dir().join("updates");
             let _ = std::fs::create_dir_all(&cache_dir);
             let dest_file = cache_dir.join(format!("{}_{}.pkg", title_id, pkg_ver));
 
@@ -3749,7 +3758,9 @@ impl LauncherHubApp {
 
             crate::log_info!("PKG güncellemesi indiriliyor: {} -> {}", pkg_url, dest_file.display());
 
-            let mut child = match std::process::Command::new("curl")
+            let mut curl_cmd = std::process::Command::new("curl");
+            crate::platform::hide_console_window(&mut curl_cmd);
+            let mut child = match curl_cmd
                 .args(["-L", "-k", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), &pkg_url])
                 .spawn()
             {

@@ -47,13 +47,26 @@
 
 | Eylem | Klavye Tuşları | Gamepad / PS Kolu |
 | :--- | :---: | :---: |
-
-
-   > **Disclaimer:** God of War is a registered trademark of Sony Interactive Entertainment LLC and Santa Monica Studio. This repository **does not contain any copyrighted game assets, ROMs, or binaries**. Users must supply their own legally obtained game files.
 | **Oyun Değiştir** | `←` / `→` veya `A` / `D` | D-Pad Sol / Sağ |
 | **Oyunu Başlat** | `Enter` veya `Space` | `✕` (Cross / A) |
 | **Ayarları Aç** | `S` veya `Tab` | `△` (Triangle / Y) |
 | **Geri / Çıkış** | `Escape` | `◯` (Circle / B) |
 
 ---
+
+## 💻 Linux, Windows ve Dual-Boot Desteği
+
+Launcher hem **Linux** (`./gow-hub`) hem de **Windows** (`gow-hub.exe`) üzerinde yerel olarak çalışır ve **Dual-Boot** sistemler için paylaşılan klasörden sorunsuz kullanım sunar:
+
+* **Dual-Boot Akıllı Yapılandırma:** `gow_hub_config.json` içerisinde Linux (`games`) ve Windows (`games_windows`) oyun/emülatör yolları birbirinden ayrı saklanır. İşletim sistemi değiştirdiğinizde yollarınız silinmez; profiliniz, ses ayarlarınız, toplam oynama süreniz ve kupalarınız (`trophies_state.json`) her iki sistemde de ortak kalır.
+* **Performans Modu (GameMode):** Linux'ta `gamemoderun` (Feral GameMode), Windows'ta dahili `HIGH_PRIORITY_CLASS` (Yüksek İşlem Önceliği) otomatik uygulanır.
+* **Discord Rich Presence:** Linux'ta Unix Socket, Windows'ta Named Pipe (`\\.\pipe\discord-ipc-*`) üzerinden çalışır.
+
+### Çalıştırma
+* **Linux:** `./gow-hub`
+* **Windows:** `gow-hub.exe` (doğrudan GUI olarak açılır, arka planda konsol penceresi açılmaz)
+
+---
+
+> **Disclaimer:** God of War is a registered trademark of Sony Interactive Entertainment LLC and Santa Monica Studio. This repository **does not contain any copyrighted game assets, ROMs, or binaries**. Users must supply their own legally obtained game files.
 

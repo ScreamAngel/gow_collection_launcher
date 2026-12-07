@@ -53,20 +53,9 @@ impl Default for Pcsx2Config {
 }
 
 impl Pcsx2Config {
-    /// Resolves the default PCSX2 configuration directory on Linux
+    /// Resolves the default PCSX2 configuration directory across Linux & Windows
     pub fn locate_pcsx2_dir() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        let standard_path = PathBuf::from(&home).join(".config/PCSX2");
-        if standard_path.is_dir() {
-            return Some(standard_path);
-        }
-
-        let flatpak_path = PathBuf::from(&home).join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
-        if flatpak_path.is_dir() {
-            return Some(flatpak_path);
-        }
-
-        Some(standard_path)
+        crate::platform::locate_pcsx2_config_dir()
     }
 
     pub fn get_serial_for_game(game_id: &str) -> Option<&'static str> {
@@ -243,7 +232,7 @@ impl Pcsx2Config {
     pub fn open_replacements_dir(&self, game_id: &str) {
         let dir = self.get_game_textures_dir(game_id);
         let _ = fs::create_dir_all(&dir);
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        let _ = crate::platform::open_path_in_file_manager(&dir);
     }
 
     /// Saves settings with 2-way persistence into PCSX2.ini and gamesettings/<Serial>.ini

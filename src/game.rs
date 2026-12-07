@@ -318,19 +318,14 @@ impl GameItem {
 
             // 2. Find existing gow3-launcher runner binary in candidate locations
             if target_bin.is_none() {
-                let launcher_candidates = [
-                    base_dir.join("../gow3-launcher"),
-                    PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher"),
-                    base_dir.join("../gow3-linux/gow3-launcher"),
-                    PathBuf::from(&config.game_path),
-                ];
-
-                for c in &launcher_candidates {
-                    if !c.as_os_str().is_empty() && c.is_file() {
-                        let file_name = c.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                        if file_name == "gow3-launcher" || file_name == "gow3-launcher-win.exe" || file_name.contains("gow3") {
-                            target_bin = Some(c.clone());
-                            break;
+                if let Some(found) = crate::platform::find_gow3_launcher_binary(base_dir) {
+                    target_bin = Some(found);
+                } else {
+                    let cfg_p = PathBuf::from(&config.game_path);
+                    if !cfg_p.as_os_str().is_empty() && cfg_p.is_file() {
+                        let file_name = cfg_p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
+                        if file_name.contains("gow3") || file_name.ends_with(".exe") {
+                            target_bin = Some(cfg_p);
                         }
                     }
                 }
@@ -368,8 +363,8 @@ impl GameItem {
                 }
             }
 
-            let use_gamemode = config.gamemode_enabled && which_binary("gamemoderun");
-            let mut cmd = if use_gamemode {
+            let use_linux_gamemode = !crate::platform::is_windows() && config.gamemode_enabled && which_binary("gamemoderun");
+            let mut cmd = if use_linux_gamemode {
                 let mut c = Command::new("gamemoderun");
                 c.arg(&target_bin);
                 c
@@ -382,6 +377,7 @@ impl GameItem {
             }
 
             let child = cmd.spawn().map_err(|e| format!("GOW3 başlatılamadı: {}", e))?;
+            crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);
             return Ok(child);
         }
 
@@ -394,20 +390,16 @@ impl GameItem {
             return Err(format!("Belirtilen oyun dosyası veya dizini bulunamadı: {}", config.game_path));
         }
 
-        let emu = if !config.emulator_bin.is_empty() && (Path::new(&config.emulator_bin).exists() || which_binary(&config.emulator_bin)) {
-            &config.emulator_bin
+        let emu: String = if !config.emulator_bin.is_empty()
+            && (Path::new(&config.emulator_bin).exists() || which_binary(&config.emulator_bin))
+        {
+            config.emulator_bin.clone()
         } else {
             match self.platform {
-                Platform::PS2 => "/usr/bin/pcsx2",
-                Platform::PS3 => "/usr/bin/rpcs3",
-                Platform::PSP => {
-                    if Path::new("/usr/bin/PPSSPPSDL").exists() {
-                        "/usr/bin/PPSSPPSDL"
-                    } else {
-                        "/usr/bin/ppsspp"
-                    }
-                }
-                Platform::PS4 => "",
+                Platform::PS2 => crate::platform::default_emulator_bin_str("pcsx2"),
+                Platform::PS3 => crate::platform::default_emulator_bin_str("rpcs3"),
+                Platform::PSP => crate::platform::default_emulator_bin_str("ppsspp"),
+                Platform::PS4 => String::new(),
             }
         };
 
@@ -415,13 +407,13 @@ impl GameItem {
             return Err("Emülatör yolu belirtilmemiş.".into());
         }
 
-        let use_gamemode = config.gamemode_enabled && which_binary("gamemoderun");
-        let mut cmd = if use_gamemode {
+        let use_linux_gamemode = !crate::platform::is_windows() && config.gamemode_enabled && which_binary("gamemoderun");
+        let mut cmd = if use_linux_gamemode {
             let mut c = Command::new("gamemoderun");
-            c.arg(emu);
+            c.arg(&emu);
             c
         } else {
-            Command::new(emu)
+            Command::new(&emu)
         };
 
         // Custom args
@@ -452,6 +444,7 @@ impl GameItem {
         cmd.arg(&target_launch_path);
 
         let child = cmd.spawn().map_err(|e| format!("Emülatör başlatılamadı ({}: {}): {}", self.platform.name(), emu, e))?;
+        crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);
 
         Ok(child)
     }
@@ -460,14 +453,10 @@ impl GameItem {
     pub fn open_gow3_advanced_launcher(base_dir: &Path, config: &GameConfig) -> Result<(), String> {
         let target_bin = if !config.emulator_bin.is_empty() && Path::new(&config.emulator_bin).is_file() {
             PathBuf::from(&config.emulator_bin)
-        } else if !config.game_path.is_empty() && Path::new(&config.game_path).exists() {
+        } else if !config.game_path.is_empty() && Path::new(&config.game_path).is_file() {
             PathBuf::from(&config.game_path)
-        } else if base_dir.join("../gow3-launcher").exists() {
-            base_dir.join("../gow3-launcher")
-        } else if base_dir.join("../gow3-linux/gow3-launcher").exists() {
-            base_dir.join("../gow3-linux/gow3-launcher")
-        } else if Path::new("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher").exists() {
-            PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher")
+        } else if let Some(found) = crate::platform::find_gow3_launcher_binary(base_dir) {
+            found
         } else {
             return Err("God of War III Launcher bulunamadı.".into());
         };
@@ -483,12 +472,5 @@ impl GameItem {
 }
 
 pub fn which_binary(name: &str) -> bool {
-    if let Ok(path) = std::env::var("PATH") {
-        for p in path.split(':') {
-            if Path::new(p).join(name).exists() {
-                return true;
-            }
-        }
-    }
-    Path::new(name).exists()
+    crate::platform::which_binary(name)
 }

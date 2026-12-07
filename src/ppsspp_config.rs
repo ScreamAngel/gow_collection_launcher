@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PpssppControls {
@@ -299,20 +298,9 @@ impl Default for PpssppConfig {
 }
 
 impl PpssppConfig {
-    /// Resolves the default PPSSPP configuration directory on Linux
+    /// Resolves the default PPSSPP configuration directory across Linux & Windows
     pub fn locate_ppsspp_dir() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        let standard_path = PathBuf::from(&home).join(".config/ppsspp");
-        if standard_path.is_dir() {
-            return Some(standard_path);
-        }
-
-        let flatpak_path = PathBuf::from(&home).join(".var/app/org.ppsspp.PPSSPP/config/ppsspp");
-        if flatpak_path.is_dir() {
-            return Some(flatpak_path);
-        }
-
-        Some(standard_path)
+        crate::platform::locate_ppsspp_config_dir()
     }
 
     pub fn get_serial_for_game(game_id: &str) -> Option<&'static str> {
@@ -503,8 +491,8 @@ impl PpssppConfig {
 
     /// Resolves the textures directory for this game
     pub fn get_game_textures_dir(game_id: &str) -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let textures_root = PathBuf::from(home).join(".config/ppsspp/PSP/TEXTURES");
+        let ppsspp_root = Self::locate_ppsspp_dir().unwrap_or_else(|| PathBuf::from("."));
+        let textures_root = ppsspp_root.join("PSP/TEXTURES");
 
         if let Some(serial) = Self::get_serial_for_game(game_id) {
             // Check if any alias exists
@@ -555,9 +543,7 @@ impl PpssppConfig {
         let dir = Self::get_game_textures_dir(game_id);
         let _ = fs::create_dir_all(&dir);
 
-        Command::new("xdg-open")
-            .arg(&dir)
-            .spawn()
+        crate::platform::open_path_in_file_manager(&dir)
             .map_err(|e| format!("Doku klasörü açılamadı: {}", e))?;
 
         Ok(())

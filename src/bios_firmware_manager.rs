@@ -32,11 +32,10 @@ impl BiosFirmwareManager {
     // ----------------------------------------------------
 
     pub fn get_pcsx2_ini_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
+        let pcsx2_dir = crate::platform::locate_pcsx2_config_dir()?;
         let candidates = [
-            PathBuf::from(&home).join(".config/PCSX2/inis/PCSX2.ini"),
-            PathBuf::from(&home).join(".config/PCSX2/PCSX2.ini"),
-            PathBuf::from(&home).join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini"),
+            pcsx2_dir.join("inis/PCSX2.ini"),
+            pcsx2_dir.join("PCSX2.ini"),
         ];
 
         for p in &candidates {
@@ -45,25 +44,22 @@ impl BiosFirmwareManager {
             }
         }
 
-        Some(PathBuf::from(&home).join(".config/PCSX2/inis/PCSX2.ini"))
+        Some(pcsx2_dir.join("inis/PCSX2.ini"))
     }
 
     pub fn find_default_pcsx2_bios_dir() -> Option<PathBuf> {
-        if let Ok(home) = std::env::var("HOME") {
-            let hp = PathBuf::from(&home);
-            let candidates = [
-                hp.join("Games/PS2/PS2/bios"),
-                hp.join("Games/PS2/bios"),
-                hp.join(".config/PCSX2/bios"),
-                hp.join(".local/share/PCSX2/bios"),
-            ];
-            for c in candidates {
-                if c.is_dir() {
-                    return Some(c);
-                }
-            }
+        let mut candidates = Vec::new();
+        for root in crate::platform::common_games_roots() {
+            candidates.push(root.join("PS2/PS2/bios"));
+            candidates.push(root.join("PS2/bios"));
         }
-        None
+        if let Some(cfg_dir) = crate::platform::locate_pcsx2_config_dir() {
+            candidates.push(cfg_dir.join("bios"));
+        }
+        if let Some(local) = crate::platform::local_data_root_dir() {
+            candidates.push(local.join("PCSX2/bios"));
+        }
+        candidates.into_iter().find(|c| c.is_dir())
     }
 
     pub fn get_active_bios_name() -> Option<String> {
@@ -115,11 +111,11 @@ impl BiosFirmwareManager {
             return default_dir;
         }
 
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".config/PCSX2/bios");
+        if let Some(cfg_dir) = crate::platform::locate_pcsx2_config_dir() {
+            return cfg_dir.join("bios");
         }
 
-        PathBuf::from("/tmp/pcsx2_bios")
+        std::env::temp_dir().join("pcsx2_bios")
     }
 
     pub fn set_pcsx2_bios_dir(new_dir: &Path) -> Result<(), String> {
@@ -460,9 +456,9 @@ impl BiosFirmwareManager {
     // ----------------------------------------------------
 
     pub fn detect_ps3_firmware() -> Ps3FirmwareInfo {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let version_file = PathBuf::from(&home).join(".config/rpcs3/dev_flash/vsh/etc/version.txt");
-        let vsh_file = PathBuf::from(&home).join(".config/rpcs3/dev_flash/vsh/module/vsh.self");
+        let rpcs3_dir = crate::platform::locate_rpcs3_config_dir();
+        let version_file = rpcs3_dir.join("dev_flash/vsh/etc/version.txt");
+        let vsh_file = rpcs3_dir.join("dev_flash/vsh/module/vsh.self");
 
         let vsh_available = vsh_file.is_file();
 
@@ -516,14 +512,14 @@ impl BiosFirmwareManager {
 
         crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let log_path = PathBuf::from(&home).join(".cache/rpcs3/RPCS3.log");
+        let log_path = crate::platform::locate_rpcs3_cache_dir().join("RPCS3.log");
+        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
 
-        let mut child = Command::new("rpcs3")
+        let mut child = Command::new(&rpcs3_bin)
             .arg("--installfw")
             .arg(pup_path)
             .spawn()
-            .map_err(|e| format!("RPCS3 firmware kurulumu başlatılamadı: {}", e))?;
+            .map_err(|e| format!("RPCS3 firmware kurulumu başlatılamadı ({}): {}", rpcs3_bin, e))?;
 
         let start_time = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(120);
@@ -576,17 +572,18 @@ impl BiosFirmwareManager {
 
     /// Launches Virtual PS3 XMB / VSH environment
     pub fn launch_virtual_ps3_vsh() -> Result<std::process::Child, String> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let vsh_file = PathBuf::from(&home).join(".config/rpcs3/dev_flash/vsh/module/vsh.self");
+        let rpcs3_dir = crate::platform::locate_rpcs3_config_dir();
+        let vsh_file = rpcs3_dir.join("dev_flash/vsh/module/vsh.self");
+        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
 
-        let mut cmd = Command::new("rpcs3");
+        let mut cmd = Command::new(&rpcs3_bin);
         if vsh_file.is_file() {
             cmd.arg(&vsh_file);
         } else {
             cmd.arg("--vsh");
         }
 
-        let child = cmd.spawn().map_err(|e| format!("Sanal PS3 sistemi (XMB/VSH) başlatılamadı: {}", e))?;
+        let child = cmd.spawn().map_err(|e| format!("Sanal PS3 sistemi (XMB/VSH) başlatılamadı ({}): {}", rpcs3_bin, e))?;
         Ok(child)
     }
 }

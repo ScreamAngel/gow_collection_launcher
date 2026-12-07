@@ -700,7 +700,22 @@ fn extract_attribute<'a>(line: &'a str, attr: &str) -> Option<&'a str> {
 pub fn play_trophy_sound(_base_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
-        crate::win_input::play_sound_memory(TROPHY_SOUND_WAV);
+        let sound_path = _base_dir.join("user/custom_trophy/trophy.wav");
+        let bytes = if sound_path.is_file() {
+            fs::read(&sound_path).unwrap_or_else(|_| TROPHY_SOUND_WAV.to_vec())
+        } else {
+            TROPHY_SOUND_WAV.to_vec()
+        };
+        std::thread::spawn(move || {
+            if let Ok((_stream, handle)) = rodio::OutputStream::try_default() {
+                if let Ok(sink) = rodio::Sink::try_new(&handle) {
+                    if let Ok(source) = rodio::Decoder::new(std::io::Cursor::new(bytes)) {
+                        sink.append(source);
+                        sink.sleep_until_end();
+                    }
+                }
+            }
+        });
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -826,7 +841,9 @@ pub fn send_desktop_notification(
                  $notifier.Show($notification);",
                 escaped_header, escaped_body
             );
-            let _ = std::process::Command::new("powershell")
+            let mut cmd = std::process::Command::new("powershell");
+            crate::platform::hide_console_window(&mut cmd);
+            let _ = cmd
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
                 .status();
         });

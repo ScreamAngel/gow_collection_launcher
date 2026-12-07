@@ -122,7 +122,7 @@ pub fn resolve_mods_dir(base_dir: &Path) -> PathBuf {
 pub fn open_mods_folder(base_dir: &Path) {
     let dir = resolve_mods_dir(base_dir);
     let _ = fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let _ = crate::platform::open_path_in_file_manager(&dir);
 }
 
 pub fn scan_installed_mods(base_dir: &Path, disabled_mods: &[String]) -> Vec<InstalledMod> {

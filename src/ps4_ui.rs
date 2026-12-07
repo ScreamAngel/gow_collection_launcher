@@ -1231,8 +1231,7 @@ impl Ps4Dashboard {
                                             .strong(),
                                     );
                                     if game.id == "gow_a" {
-                                        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                                        let hdd_sfo = std::path::PathBuf::from(home).join(".config/rpcs3/dev_hdd0/game/BCES01741/PARAM.SFO");
+                                        let hdd_sfo = crate::platform::locate_rpcs3_config_dir().join("dev_hdd0/game/BCES01741/PARAM.SFO");
                                         if hdd_sfo.is_file() {
                                             if let Ok(sfo) = crate::param_sfo::ParamSfo::parse_file(&hdd_sfo) {
                                                 ui.label(
@@ -2924,7 +2923,7 @@ impl Ps4Dashboard {
 
                                                             ui.vertical(|ui| {
                                                                 ui.label(egui::RichText::new("PPSSPP Emülatör Dosyası (Binary)").strong().color(Color32::from_rgb(238, 238, 240)));
-                                                                ui.label(egui::RichText::new("Sistemdeki PPSSPP ikili dosyası (Örn: /usr/bin/PPSSPPSDL)").font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
+                                                                ui.label(egui::RichText::new(format!("Sistemdeki PPSSPP ikili dosyası (Örn: {})", crate::platform::hint_emulator_bin("ppsspp"))).font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
                                                                 ui.add_space(3.0);
                                                                 ui.horizontal(|ui| {
                                                                     ui.add(egui::TextEdit::singleline(&mut cfg.emulator_bin).desired_width(380.0));
@@ -3319,7 +3318,7 @@ impl Ps4Dashboard {
                                                                 ui.label(egui::RichText::new("Oyuna ait disk görüntüsü veya klasör yolu").font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
                                                                 ui.add_space(3.0);
                                                                 ui.horizontal(|ui| {
-                                                                    ui.add(egui::TextEdit::singleline(&mut cfg.game_path).desired_width(380.0).hint_text("/home/screamangel/Games/..."));
+                                                                    ui.add(egui::TextEdit::singleline(&mut cfg.game_path).desired_width(380.0).hint_text(crate::platform::hint_game_path()));
                                                                     if ui.button("📁 Gözat...").clicked() {
                                                                         if let Some(file) = rfd::FileDialog::new()
                                                                             .add_filter("Game Files", &["iso", "bin", "elf", "exe", "AppImage", "*"])
@@ -3335,10 +3334,10 @@ impl Ps4Dashboard {
 
                                                             ui.vertical(|ui| {
                                                                 ui.label(egui::RichText::new("Emülatör Çalıştırılabilir Dosyası").strong().color(Color32::from_rgb(238, 238, 240)));
-                                                                ui.label(egui::RichText::new("Örn: /usr/bin/pcsx2, /usr/bin/rpcs3, /usr/bin/ppsspp").font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
+                                                                ui.label(egui::RichText::new(format!("Örn: {}, {}, {}", crate::platform::hint_emulator_bin("pcsx2"), crate::platform::hint_emulator_bin("rpcs3"), crate::platform::hint_emulator_bin("ppsspp"))).font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
                                                                 ui.add_space(3.0);
                                                                 ui.horizontal(|ui| {
-                                                                    ui.add(egui::TextEdit::singleline(&mut cfg.emulator_bin).desired_width(380.0).hint_text("/usr/bin/pcsx2"));
+                                                                    ui.add(egui::TextEdit::singleline(&mut cfg.emulator_bin).desired_width(380.0).hint_text(crate::platform::hint_emulator_bin("pcsx2")));
                                                                     if ui.button("📁 Seç...").clicked() {
                                                                         if let Some(file) = rfd::FileDialog::new().pick_file() {
                                                                             cfg.emulator_bin = file.to_string_lossy().to_string();
@@ -5631,16 +5630,11 @@ impl Ps4Dashboard {
                                                             let _ = config.save(base_dir);
                                                         }
                                                         let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
-                                                        let gm_installed = crate::game::which_binary("gamemoderun");
-                                                        let gm_desc = if gm_installed {
-                                                            "Linux işlemci ve GPU önceliğini performans moduna alarak (gamemoderun) en yüksek FPS'i sağlar. (Durum: ● Kurulu)"
-                                                        } else {
-                                                            "Feral GameMode optimizasyon katmanı (gamemoderun). (Durum: ⚠ Sistemde gamemoderun paketi bulunamadı)"
-                                                        };
-                                                        if Self::render_focus_toggle_row(ui, "⚡ Feral GameMode (Maksimum Performans)", gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
                                                             audio.play_confirm();
                                                             let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { "gamemoderun" } else { "standart mod" }), false));
+                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                                                         }
                                                     });
 
@@ -5791,16 +5785,11 @@ impl Ps4Dashboard {
                                                             let _ = config.save(base_dir);
                                                         }
                                                         let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
-                                                        let gm_installed = crate::game::which_binary("gamemoderun");
-                                                        let gm_desc = if gm_installed {
-                                                            "Linux işlemci ve GPU önceliğini performans moduna alarak (gamemoderun) en yüksek FPS'i sağlar. (Durum: ● Kurulu)"
-                                                        } else {
-                                                            "Feral GameMode optimizasyon katmanı (gamemoderun). (Durum: ⚠ Sistemde gamemoderun paketi bulunamadı)"
-                                                        };
-                                                        if Self::render_focus_toggle_row(ui, "⚡ Feral GameMode (Maksimum Performans)", gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
                                                             audio.play_confirm();
                                                             let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { "gamemoderun" } else { "standart mod" }), false));
+                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                                                         }
                                                     });
 
@@ -5827,16 +5816,11 @@ impl Ps4Dashboard {
                                                             let _ = config.save(base_dir);
                                                         }
                                                         let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == (if game.id == "gow1" || game.id == "gow2" { 8 } else if is_psp { 6 } else { 1 });
-                                                        let gm_installed = crate::game::which_binary("gamemoderun");
-                                                        let gm_desc = if gm_installed {
-                                                            "Linux işlemci ve GPU önceliğini performans moduna alarak (gamemoderun) en yüksek FPS'i sağlar. (Durum: ● Kurulu)"
-                                                        } else {
-                                                            "Feral GameMode optimizasyon katmanı (gamemoderun). (Durum: ⚠ Sistemde gamemoderun paketi bulunamadı)"
-                                                        };
-                                                        if Self::render_focus_toggle_row(ui, "⚡ Feral GameMode (Maksimum Performans)", gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
                                                             audio.play_confirm();
                                                             let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { "gamemoderun" } else { "standart mod" }), false));
+                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                                                         }
                                                     });
                                                 }
@@ -7926,6 +7910,13 @@ impl Ps4Dashboard {
                                                     ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.1", player_level, player_rank)).color(theme.gold).strong());
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
                                                     ui.label(egui::RichText::new("🟢 Çevrim İçi").color(Color32::from_rgb(0, 230, 140)));
+                                                    ui.label(egui::RichText::new("•").color(theme.text_muted));
+                                                    let os_badge = if crate::platform::is_windows() {
+                                                        "🪟 Windows • Dual-Boot"
+                                                    } else {
+                                                        "🐧 Linux • Dual-Boot"
+                                                    };
+                                                    ui.label(egui::RichText::new(os_badge).color(theme.ps_cyan).font(egui::FontId::proportional(11.0)));
                                                 });
                                                 ui.add_space(2.0);
                                                 let total_hours = config.total_play_time_seconds / 3600;

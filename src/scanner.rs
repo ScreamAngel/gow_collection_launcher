@@ -301,10 +301,8 @@ pub fn get_game_link_status(game_id: &str, game_path: &str, base_dir: &Path) -> 
 
         // Check if GOW3 is auto-detectable in common locations
         if scan_for_gow3(base_dir).is_some()
-            || base_dir.join("../gow3-launcher").exists()
-            || base_dir.join("../gow3-linux/gow3-launcher").exists()
+            || crate::platform::find_gow3_launcher_binary(base_dir).is_some()
             || Path::new("/home/screamangel/İndirilenler/GOW3 Emu Linux/CUSA01715/eboot.bin").exists()
-            || Path::new("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher").exists()
         {
             return GameLinkStatus::Ready;
         }
@@ -342,13 +340,18 @@ pub fn scan_for_gow3(base_dir: &Path) -> Option<PathBuf> {
         check_dirs.push(parent.to_path_buf());
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let home_p = PathBuf::from(&home);
-        check_dirs.push(home_p.join("Games/CUSA01715"));
-        check_dirs.push(home_p.join("Games/God of War 3/CUSA01715"));
-        check_dirs.push(home_p.join("İndirilenler/GOW3 Emu Linux/CUSA01715"));
-        check_dirs.push(home_p.join("Downloads/GOW3 Emu Linux/CUSA01715"));
-        check_dirs.push(home_p.join(".local/share/shadPS4/games/CUSA01715"));
+    if let Some(local_data) = crate::platform::local_data_root_dir() {
+        check_dirs.push(local_data.join("shadPS4/games/CUSA01715"));
+    }
+    if let Some(cfg_root) = crate::platform::config_root_dir() {
+        check_dirs.push(cfg_root.join("shadPS4/games/CUSA01715"));
+    }
+    for root in crate::platform::common_games_roots() {
+        check_dirs.push(root.join("CUSA01715"));
+        check_dirs.push(root.join("PS4/CUSA01715"));
+        check_dirs.push(root.join("God of War 3/CUSA01715"));
+        check_dirs.push(root.join("GOW3/CUSA01715"));
+        check_dirs.push(root.join("GOW3 Emu Linux/CUSA01715"));
     }
 
     for dir in &check_dirs {
@@ -364,7 +367,8 @@ pub fn scan_for_gow3(base_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    // Extended mount point scan
+    // Extended mount point scan (Linux)
+    #[cfg(not(windows))]
     for root_str in &["/run/media", "/media", "/mnt"] {
         let mount_p = PathBuf::from(root_str);
         if mount_p.is_dir() {
@@ -386,19 +390,9 @@ pub fn scan_for_gow3(base_dir: &Path) -> Option<PathBuf> {
 pub fn scan_available_emulators() -> HashMap<String, String> {
     let mut map = HashMap::new();
 
-    let candidates = [
-        ("pcsx2", vec!["/usr/bin/pcsx2", "/usr/bin/pcsx2-qt", "/usr/local/bin/pcsx2"]),
-        ("rpcs3", vec!["/usr/bin/rpcs3", "/usr/local/bin/rpcs3", "/var/lib/flatpak/exports/bin/net.rpcs3.RPCS3"]),
-        ("ppsspp", vec!["/usr/bin/ppsspp", "/usr/bin/PPSSPPSDL", "/usr/bin/ppsspp-qt"]),
-        ("shadps4", vec!["/usr/bin/shadps4", "/usr/local/bin/shadps4"]),
-    ];
-
-    for (emu_key, paths) in candidates {
-        for p in paths {
-            if Path::new(p).is_file() {
-                map.insert(emu_key.to_string(), p.to_string());
-                break;
-            }
+    for emu_key in ["pcsx2", "rpcs3", "ppsspp", "shadps4"] {
+        if let Some(found) = crate::platform::find_emulator_binary(emu_key) {
+            map.insert(emu_key.to_string(), found.to_string_lossy().to_string());
         }
     }
 

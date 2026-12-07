@@ -1,9 +1,17 @@
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::fs::{File, OpenOptions};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+type DiscordIpcStream = UnixStream;
+#[cfg(windows)]
+type DiscordIpcStream = File;
 
 pub const DISCORD_GOW3_APP_ID: &str = "1440140183675867156";
 pub const GOW3_COVER_ICON: &str =
@@ -265,38 +273,52 @@ impl Drop for DiscordRpcService {
     }
 }
 
-fn connect_discord_socket() -> Option<UnixStream> {
-    let mut candidate_paths = Vec::new();
-
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        let p = PathBuf::from(&xdg);
+fn connect_discord_socket() -> Option<DiscordIpcStream> {
+    #[cfg(windows)]
+    {
         for i in 0..10 {
-            candidate_paths.push(p.join(format!("discord-ipc-{}", i)));
-            candidate_paths.push(p.join(format!("app/com.discordapp.Discord/discord-ipc-{}", i)));
-            candidate_paths.push(p.join(format!("app/dev.vencord.Vesktop/discord-ipc-{}", i)));
-            candidate_paths.push(p.join(format!("vesktop-ipc-{}", i)));
-            candidate_paths.push(p.join(format!("snap.discord/discord-ipc-{}", i)));
-        }
-    }
-
-    for i in 0..10 {
-        candidate_paths.push(PathBuf::from(format!("/tmp/discord-ipc-{}", i)));
-    }
-
-    for path in candidate_paths {
-        if path.exists() {
-            if let Ok(stream) = UnixStream::connect(&path) {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                return Some(stream);
+            let pipe_path = format!(r"\\.\pipe\discord-ipc-{}", i);
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&pipe_path) {
+                return Some(file);
             }
         }
+        None
     }
 
-    None
+    #[cfg(unix)]
+    {
+        let mut candidate_paths = Vec::new();
+
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(&xdg);
+            for i in 0..10 {
+                candidate_paths.push(p.join(format!("discord-ipc-{}", i)));
+                candidate_paths.push(p.join(format!("app/com.discordapp.Discord/discord-ipc-{}", i)));
+                candidate_paths.push(p.join(format!("app/dev.vencord.Vesktop/discord-ipc-{}", i)));
+                candidate_paths.push(p.join(format!("vesktop-ipc-{}", i)));
+                candidate_paths.push(p.join(format!("snap.discord/discord-ipc-{}", i)));
+            }
+        }
+
+        for i in 0..10 {
+            candidate_paths.push(PathBuf::from(format!("/tmp/discord-ipc-{}", i)));
+        }
+
+        for path in candidate_paths {
+            if path.exists() {
+                if let Ok(stream) = UnixStream::connect(&path) {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    return Some(stream);
+                }
+            }
+        }
+
+        None
+    }
 }
 
-fn send_ipc_frame(stream: &mut UnixStream, op: u32, payload: &str) -> Result<(), std::io::Error> {
+fn send_ipc_frame(stream: &mut DiscordIpcStream, op: u32, payload: &str) -> Result<(), std::io::Error> {
     let payload_bytes = payload.as_bytes();
     let length = payload_bytes.len() as u32;
 
@@ -307,7 +329,7 @@ fn send_ipc_frame(stream: &mut UnixStream, op: u32, payload: &str) -> Result<(),
     Ok(())
 }
 
-fn read_ipc_frame(stream: &mut UnixStream) -> Result<(u32, String), std::io::Error> {
+fn read_ipc_frame(stream: &mut DiscordIpcStream) -> Result<(u32, String), std::io::Error> {
     let mut op_buf = [0u8; 4];
     stream.read_exact(&mut op_buf)?;
     let op = u32::from_le_bytes(op_buf);

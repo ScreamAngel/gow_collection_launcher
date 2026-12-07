@@ -83,88 +83,34 @@ pub struct DependencyManager;
 impl DependencyManager {
     /// Detects if PCSX2 (PlayStation 2 emulator) is installed
     pub fn check_pcsx2() -> DependencyStatus {
-        let candidates = [
-            "/usr/bin/pcsx2",
-            "/usr/local/bin/pcsx2",
-            "/var/lib/flatpak/exports/bin/net.pcsx2.PCSX2",
-        ];
-        for c in &candidates {
-            if Path::new(c).exists() {
-                return DependencyStatus::Ready(format!("Kurulu ({})", c));
-            }
-        }
-        if let Ok(out) = Command::new("which").arg("pcsx2").output() {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !p.is_empty() {
-                    return DependencyStatus::Ready(format!("Kurulu ({})", p));
-                }
-            }
+        if let Some(found) = crate::platform::find_emulator_binary("pcsx2") {
+            return DependencyStatus::Ready(format!("Kurulu ({})", found.display()));
         }
         DependencyStatus::Missing
     }
 
     /// Detects if PPSSPP (PlayStation Portable emulator) is installed
     pub fn check_ppsspp() -> DependencyStatus {
-        let candidates = [
-            "/usr/bin/PPSSPPSDL",
-            "/usr/bin/ppsspp",
-            "/usr/local/bin/ppsspp",
-            "/var/lib/flatpak/exports/bin/org.ppsspp.PPSSPP",
-        ];
-        for c in &candidates {
-            if Path::new(c).exists() {
-                return DependencyStatus::Ready(format!("Kurulu ({})", c));
-            }
-        }
-        if let Ok(out) = Command::new("which").arg("PPSSPPSDL").output() {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !p.is_empty() {
-                    return DependencyStatus::Ready(format!("Kurulu ({})", p));
-                }
-            }
+        if let Some(found) = crate::platform::find_emulator_binary("ppsspp") {
+            return DependencyStatus::Ready(format!("Kurulu ({})", found.display()));
         }
         DependencyStatus::Missing
     }
 
     /// Detects if RPCS3 (PlayStation 3 emulator) is installed
     pub fn check_rpcs3() -> DependencyStatus {
-        let candidates = [
-            "/usr/bin/rpcs3",
-            "/usr/local/bin/rpcs3",
-            "/var/lib/flatpak/exports/bin/net.rpcs3.RPCS3",
-        ];
-        for c in &candidates {
-            if Path::new(c).exists() {
-                return DependencyStatus::Ready(format!("Kurulu ({})", c));
-            }
-        }
-        if let Ok(out) = Command::new("which").arg("rpcs3").output() {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !p.is_empty() {
-                    return DependencyStatus::Ready(format!("Kurulu ({})", p));
-                }
-            }
+        if let Some(found) = crate::platform::find_emulator_binary("rpcs3") {
+            return DependencyStatus::Ready(format!("Kurulu ({})", found.display()));
         }
         DependencyStatus::Missing
     }
 
     /// Detects if ScreamAngel GOW3 Launcher is available
     pub fn check_gow3_launcher(base_dir: &Path) -> DependencyStatus {
-        let candidates = [
-            base_dir.join("../gow3-launcher"),
-            base_dir.join("gow3-launcher"),
-            base_dir.join("../gow3-launcher-v1.8.2/gow3-launcher"),
-            PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher"),
-        ];
-        for c in &candidates {
-            if c.is_file() {
-                if let Ok(meta) = fs::metadata(c) {
-                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                    return DependencyStatus::Ready(format!("Kurulu & Senkronize ({:.1} MB)", mb));
-                }
+        if let Some(c) = crate::platform::find_gow3_launcher_binary(base_dir) {
+            if let Ok(meta) = fs::metadata(&c) {
+                let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                return DependencyStatus::Ready(format!("Kurulu & Senkronize ({:.1} MB)", mb));
             }
         }
         DependencyStatus::Missing
@@ -181,7 +127,9 @@ impl DependencyManager {
 
         for c in &candidates {
             if c.is_file() {
-                if let Ok(out) = Command::new(c).arg("--version").output() {
+                let mut cmd = Command::new(c);
+                crate::platform::hide_console_window(&mut cmd);
+                if let Ok(out) = cmd.arg("--version").output() {
                     if out.status.success() {
                         let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         let ver_text = if ver.is_empty() {
@@ -195,8 +143,10 @@ impl DependencyManager {
             }
         }
 
-        for cmd in &["python3", "python"] {
-            if let Ok(out) = Command::new(cmd).arg("--version").output() {
+        for cmd_name in &["python3", "python", "py"] {
+            let mut cmd = Command::new(cmd_name);
+            crate::platform::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd.arg("--version").output() {
                 if out.status.success() {
                     let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     let ver_text = if ver.is_empty() {
@@ -214,21 +164,10 @@ impl DependencyManager {
 
     /// Detects if GOW3 game engine binary is present
     pub fn check_engine(base_dir: &Path) -> DependencyStatus {
-        let candidates = [
-            base_dir.join("bin/gow3-probe"),
-            base_dir.join("../bin/gow3-probe"),
-            base_dir.join("gow3-probe"),
-            base_dir.join("../gow3-probe"),
-            base_dir.join("../gow3-linux/bin/gow3-probe"),
-            PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/bin/gow3-probe"),
-        ];
-
-        for c in &candidates {
-            if c.is_file() {
-                if let Ok(meta) = fs::metadata(c) {
-                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                    return DependencyStatus::Ready(format!("Kurulu ({:.1} MB)", mb));
-                }
+        if let Some(c) = crate::platform::find_gow3_engine_binary(base_dir) {
+            if let Ok(meta) = fs::metadata(&c) {
+                let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                return DependencyStatus::Ready(format!("Kurulu ({:.1} MB)", mb));
             }
         }
 
@@ -289,7 +228,9 @@ impl DependencyManager {
             crate::log_info!("Python çalışma ortamı indiriliyor...");
             let zip_path = runtime_dir.join("python_embed.zip");
 
-            let curl_res = Command::new("curl")
+            let mut curl_cmd = Command::new("curl");
+            crate::platform::hide_console_window(&mut curl_cmd);
+            let curl_res = curl_cmd
                 .args([
                     "-fsSL",
                     "--connect-timeout",
@@ -302,9 +243,20 @@ impl DependencyManager {
 
             match curl_res {
                 Ok(out) if out.status.success() && zip_path.is_file() => {
-                    let _ = Command::new("unzip")
-                        .args(["-o", "-q", zip_path.to_str().unwrap_or(""), "-d", python_dir.to_str().unwrap_or("")])
-                        .status();
+                    #[cfg(windows)]
+                    {
+                        let mut ex = Command::new("tar");
+                        crate::platform::hide_console_window(&mut ex);
+                        let _ = ex
+                            .args(["-xf", zip_path.to_str().unwrap_or(""), "-C", python_dir.to_str().unwrap_or("")])
+                            .status();
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = Command::new("unzip")
+                            .args(["-o", "-q", zip_path.to_str().unwrap_or(""), "-d", python_dir.to_str().unwrap_or("")])
+                            .status();
+                    }
                     let _ = fs::remove_file(&zip_path);
 
                     let pth_file = python_dir.join("python311._pth");
@@ -458,17 +410,28 @@ impl DependencyManager {
     pub fn start_download_gow3_launcher(base_dir: &Path, tx: Sender<Result<String, String>>) {
         let base_dir = base_dir.to_path_buf();
         thread::spawn(move || {
-            let target = base_dir.join("../gow3-launcher");
+            let mut dl_cmd = Command::new("curl");
+            crate::platform::hide_console_window(&mut dl_cmd);
+            let (target, url) = if crate::platform::is_windows() {
+                (
+                    base_dir.join("gow3-launcher-win.exe"),
+                    "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-launcher-win.exe",
+                )
+            } else {
+                (
+                    base_dir.join("../gow3-launcher"),
+                    "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-launcher",
+                )
+            };
             crate::log_info!("ScreamAngel GOW3 Launcher indiriliyor...");
-            let url = "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-launcher";
-            let dl = Command::new("curl")
+            let dl = dl_cmd
                 .args(["-fsSL", "--connect-timeout", "20", url, "-o", target.to_str().unwrap_or("")])
                 .output();
 
             match dl {
                 Ok(res) if res.status.success() && target.is_file() => {
-                    let _ = Command::new("chmod").args(["+x", target.to_str().unwrap_or("")]).status();
-                    let _ = tx.send(Ok("ScreamAngel GOW3 Launcher başarıyla indirildi ve yürütülebilir yapıldı!".into()));
+                    crate::platform::make_executable(&target);
+                    let _ = tx.send(Ok("ScreamAngel GOW3 Launcher başarıyla indirildi ve hazırlandı!".into()));
                 }
                 Ok(res) => {
                     let err = String::from_utf8_lossy(&res.stderr).to_string();
@@ -484,24 +447,39 @@ impl DependencyManager {
     /// Opens official installer or package manager for PCSX2
     pub fn open_install_pcsx2(tx: Sender<Result<String, String>>) {
         thread::spawn(move || {
-            let _ = Command::new("xdg-open").arg("https://pcsx2.net/downloads/").status();
-            let _ = tx.send(Ok("PCSX2 resmi indirme sayfası tarayıcıda açıldı. (Arch: 'sudo pacman -S pcsx2', Flatpak: 'net.pcsx2.PCSX2')".into()));
+            let _ = crate::platform::open_url_in_browser("https://pcsx2.net/downloads/");
+            let tip = if crate::platform::is_windows() {
+                "PCSX2 resmi indirme sayfası tarayıcıda açıldı. (Windows x64 Qt sürümünü indirip kurabilirsiniz)"
+            } else {
+                "PCSX2 resmi indirme sayfası tarayıcıda açıldı. (Arch: 'sudo pacman -S pcsx2', Flatpak: 'net.pcsx2.PCSX2')"
+            };
+            let _ = tx.send(Ok(tip.into()));
         });
     }
 
     /// Opens official installer or package manager for PPSSPP
     pub fn open_install_ppsspp(tx: Sender<Result<String, String>>) {
         thread::spawn(move || {
-            let _ = Command::new("xdg-open").arg("https://www.ppsspp.org/download/").status();
-            let _ = tx.send(Ok("PPSSPP resmi indirme sayfası tarayıcıda açıldı. (Arch: 'sudo pacman -S ppsspp', Flatpak: 'org.ppsspp.PPSSPP')".into()));
+            let _ = crate::platform::open_url_in_browser("https://www.ppsspp.org/download/");
+            let tip = if crate::platform::is_windows() {
+                "PPSSPP resmi indirme sayfası tarayıcıda açıldı. (Windows x64 sürümünü indirip kurabilirsiniz)"
+            } else {
+                "PPSSPP resmi indirme sayfası tarayıcıda açıldı. (Arch: 'sudo pacman -S ppsspp', Flatpak: 'org.ppsspp.PPSSPP')"
+            };
+            let _ = tx.send(Ok(tip.into()));
         });
     }
 
     /// Opens official installer or package manager for RPCS3
     pub fn open_install_rpcs3(tx: Sender<Result<String, String>>) {
         thread::spawn(move || {
-            let _ = Command::new("xdg-open").arg("https://rpcs3.net/download").status();
-            let _ = tx.send(Ok("RPCS3 resmi indirme sayfası açıldı. (Arch: 'sudo pacman -S rpcs3', Flatpak: 'net.rpcs3.RPCS3')".into()));
+            let _ = crate::platform::open_url_in_browser("https://rpcs3.net/download");
+            let tip = if crate::platform::is_windows() {
+                "RPCS3 resmi indirme sayfası tarayıcıda açıldı. (Windows 64-bit 7z arşivini indirip çıkarabilirsiniz)"
+            } else {
+                "RPCS3 resmi indirme sayfası açıldı. (Arch: 'sudo pacman -S rpcs3', Flatpak: 'net.rpcs3.RPCS3')"
+            };
+            let _ = tx.send(Ok(tip.into()));
         });
     }
 }

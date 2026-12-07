@@ -32,11 +32,13 @@ impl Gow3Importer {
         candidates.push(PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-linux (kopya 1)"));
         candidates.push(PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher-v1.8.2"));
 
-        // 3. shadPS4 global user dir
-        if let Ok(home) = std::env::var("HOME") {
-            let home_p = PathBuf::from(home);
-            candidates.push(home_p.join(".local/share/shadPS4"));
-            candidates.push(home_p.join(".local/share/gow3"));
+        // 3. shadPS4 global user dir (Linux & Windows)
+        if let Some(data_dir) = crate::platform::local_data_root_dir() {
+            candidates.push(data_dir.join("shadPS4"));
+            candidates.push(data_dir.join("gow3"));
+        }
+        if let Some(cfg_dir) = crate::platform::config_root_dir() {
+            candidates.push(cfg_dir.join("shadPS4"));
         }
 
         // Deduplicate and filter existing dirs
@@ -251,12 +253,16 @@ impl Gow3Importer {
             copied_shaders = Self::copy_dir_all(&src_cache, &target_cache)?;
             crate::log_info!("{} adet derlenmiş shader kopyalandı.", copied_shaders);
 
-            // Ensure symlink CUSA01623 -> CUSA01715
+            // Ensure link/mirror CUSA01623 -> CUSA01715
             let cusa1623 = target_user.join("cache/CUSA01623");
             if !cusa1623.exists() {
                 #[cfg(unix)]
                 {
                     let _ = std::os::unix::fs::symlink("CUSA01715", &cusa1623);
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::os::windows::fs::symlink_dir(&target_cache, &cusa1623);
                 }
             }
         }

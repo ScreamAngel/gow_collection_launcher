@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 pub mod bios_firmware_manager;
@@ -13,6 +15,7 @@ mod logger;
 mod mod_manager;
 pub mod param_sfo;
 mod pcsx2_config;
+pub mod platform;
 pub mod ppsspp_config;
 mod ps4_ui;
 pub mod rpcs3_config;
