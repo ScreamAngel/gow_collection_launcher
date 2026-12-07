@@ -1,6 +1,6 @@
 # God of War Collection — PlayStation® 4 Hub Launcher
 
-**God of War Collection**, PlayStation 4 Dashboard (Orbis OS Dynamic Menu) arayüzünden esinlenerek tasarlanmış, efsanevi God of War serisindeki tüm oyunları tek bir çatı altında toplayan modern, hızlı ve konsol deneyimi sunan genel bir launcher'dır.
+**God of War Collection** is a universal launcher designed with inspiration from the PlayStation 4 Dashboard (Orbis OS Dynamic Menu) interface, offering a modern, fast, and console-like experience that brings together all the games in the legendary God of War series under one roof.
 
 ---
 
@@ -8,9 +8,9 @@
    [![Launcher](https://img.shields.io/badge/Launcher-Rust%20%2F%20egui-blue.svg)](https://www.rust-lang.org)                                                                            
    [![Vulkan](https://img.shields.io/badge/Graphics-Vulkan%201.3-red.svg)](https://www.vulkan.org)   
 
-## 🎮 Dahil Edilen Oyunlar ve Platformlar
+## 🎮 Included Games and Platforms
 
-| Oyun Başlığı | Çıkış Yılı | Orijinal Platform | Hedef Motor / Emülatör |
+| Game Title | Release Year | Original Platform | Target Engine / Emulator |
 | :--- | :---: | :---: | :--- |
 | **God of War** | 2005 | PlayStation 2 | PCSX2 |
 | **God of War II** | 2007 | PlayStation 2 | PCSX2 |
@@ -24,51 +24,51 @@
 <img width="1919" height="1078" alt="image" src="https://github.com/user-attachments/assets/1863a53d-03fa-4e4f-acd9-c988e6519002" />
 
 
-## ✨ PS4 Dashboard Deneyimi ve Özellikleri
+## ✨ PS4 Dashboard Experience and Features
 
-1. **Dinamik Arka Plan (Live Dynamic Background):**
-   * Seçilen oyunun 1080p yüksek çözünürlüklü sinematik arka planı ekrana yansır.
-   * PlayStation'a özgü yumuşak üst ve alt vignette (karartma) ve mavi ortam dalgası.
-2. **PS4 Dinamik Oyun Şeridi (Carousel Shelf):**
-   * Oyun kapakları yatay vitrin üzerinde akıcı şekilde kayar.
-   * Seçili oyun **büyür (zoom)**, beyaz ve neon mavi PlayStation odak çerçevesiyle parlar.
-   * Her kapağın üzerinde platform rozeti (`PS4`, `PS3`, `PS2`, `PSP`) bulunur.
-3. **Üst Fonksiyon Çubuğu (Function Bar):**
-   * PlayStation logosu & God of War Spartan arması.
-   * Kratos dairesel profil avatarı, kullanıcı adı (`ScreamAngel`), çevrimiçi göstergesi.
-   * Kupa özeti, canlı dijital saat ve ses aç/kapat kontrolleri.
-4. **İkonik PS4 Eylem Butonları:**
-   * **[ ✕ BAŞLAT ]**: Tek tuşla veya Enter ile seçili oyunu emülatörde tam ekran başlatır.
-   * **[ ⬡ GOW3 GELİŞMİŞ LAUNCHER ]**: God of War 3 seçildiğinde, kullanıcının mevcut 6 sekmeli dev GOW3 Launcher'ını (Mod Manager, Shader Compiler, Tuner, Discord RPC) tek tıkla açar!
-   * **[ △ AYARLAR / YAPILANDIR ]**: Oyunun ISO/ROM yolunu seçme, emülatör belirleme ve parametre düzenleme.
-   * **[ ℹ HİKAYE ]**: Kratos'un o oyundaki destanını, intikam öyküsünü ve düşmanlarını anlatan özet paneli.
-   * **[ 🏆 KUPALAR ]**: O oyuna özel PlayStation Platin, Altın, Gümüş kupaları ve başarım açıklamaları.
+1. **Live Dynamic Background:**
+   * A 1080p high-resolution cinematic background from the selected game is displayed on the screen.
+   * PlayStation-exclusive soft top and bottom vignettes and a blue ambient wave.
+2. **PS4 Dynamic Game Carousel (Carousel Shelf):**
+   * Game covers smoothly scroll across a horizontal display.
+   * The selected game **zooms in** and shines with a white and neon blue PlayStation highlight frame.
+   * Each cover features a platform badge (`PS4`, `PS3`, `PS2`, `PSP`).
+3. **Top Function Bar:**
+   * PlayStation logo & God of War Spartan crest.
+   * Kratos circular profile avatar, username (`ScreamAngel`), online status indicator.
+   * Trophy summary, live digital clock, and volume on/off controls.
+4. **Iconic PS4 Action Buttons:**
+   * **[ ✕ START ]**: Launches the selected game in full-screen mode in the emulator with a single press or by pressing Enter.
+   * **[ ⬡ GOW3 ADVANCED LAUNCHER ]**: When God of War 3 is selected, opens the user’s current 6-tabbed GOW3 Launcher (Mod Manager, Shader Compiler, Tuner, Discord RPC) with a single click!
+   * **[ △ SETTINGS / CONFIGURATION ]**: Select the game’s ISO/ROM path, choose an emulator, and adjust parameters.
+   * **[ ℹ STORY ]**: A summary panel detailing Kratos’s epic journey, his quest for revenge, and his enemies in that game.
+   * **[ 🏆 TROPHIES ]**: PlayStation Platinum, Gold, and Silver trophies specific to that game, along with achievement descriptions.
 
 
 ---
 
-## 🕹 Kontroller
+## 🕹 Controls
 
-| Eylem | Klavye Tuşları | Gamepad / PS Kolu |
+| Action | Keyboard Keys | Gamepad / PS Controller |
 | :--- | :---: | :---: |
-| **Oyun Değiştir** | `←` / `→` veya `A` / `D` | D-Pad Sol / Sağ |
-| **Oyunu Başlat** | `Enter` veya `Space` | `✕` (Cross / A) |
-| **Ayarları Aç** | `S` veya `Tab` | `△` (Triangle / Y) |
-| **Geri / Çıkış** | `Escape` | `◯` (Circle / B) |
+| **Switch Game** | `←` / `→` or `A` / `D` | D-Pad Left / Right |
+| **Start Game** | `Enter` or `Space` | `✕` (Cross / A) |
+| **Open Settings** | `S` or `Tab` | `△` (Triangle / Y) |
+| **Back / Exit** | `Escape` | `◯` (Circle / B) |
 
 ---
 
-## 💻 Linux, Windows ve Dual-Boot Desteği
+## 💻 Support for Linux, Windows, and Dual-Boot
 
-Launcher hem **Linux** (`./gow-hub`) hem de **Windows** (`gow-hub.exe`) üzerinde yerel olarak çalışır ve **Dual-Boot** sistemler için paylaşılan klasörden sorunsuz kullanım sunar:
+The launcher runs locally on both **Linux** (`./gow-hub`) and **Windows** (`gow-hub.exe`) and offers seamless use from a shared folder for **dual-boot** systems:
 
-* **Dual-Boot Akıllı Yapılandırma:** `gow_hub_config.json` içerisinde Linux (`games`) ve Windows (`games_windows`) oyun/emülatör yolları birbirinden ayrı saklanır. İşletim sistemi değiştirdiğinizde yollarınız silinmez; profiliniz, ses ayarlarınız, toplam oynama süreniz ve kupalarınız (`trophies_state.json`) her iki sistemde de ortak kalır.
-* **Performans Modu (GameMode):** Linux'ta `gamemoderun` (Feral GameMode), Windows'ta dahili `HIGH_PRIORITY_CLASS` (Yüksek İşlem Önceliği) otomatik uygulanır.
-* **Discord Rich Presence:** Linux'ta Unix Socket, Windows'ta Named Pipe (`\\.\pipe\discord-ipc-*`) üzerinden çalışır.
+* **Dual-Boot Smart Configuration:** Game and emulator paths for Linux (`games`) and Windows (`games_windows`) are stored separately within `gow_hub_config.json`. When you switch operating systems, your paths are not deleted; your profile, audio settings, total playtime, and trophies (`trophies_state.json`) remain shared across both systems.
+* **Performance Mode (GameMode):** `gamemoderun` (Feral GameMode) is automatically applied on Linux, and the built-in `HIGH_PRIORITY_CLASS` (High Process Priority) is applied on Windows.
+* **Discord Rich Presence:** Runs via a Unix socket on Linux and a named pipe (`\\.\pipe\discord-ipc-*`) on Windows.
 
-### Çalıştırma
+### Running the Program
 * **Linux:** `./gow-hub`
-* **Windows:** `gow-hub.exe` (doğrudan GUI olarak açılır, arka planda konsol penceresi açılmaz)
+* **Windows:** `gow-hub.exe`
 
 ---
 
