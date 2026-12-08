@@ -4,10 +4,36 @@ use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, PartialEq)]
+/// Zero-copy `AsRef<[u8]>` wrapper around `Arc<Vec<u8>>` so `rodio::Decoder` can read
+/// directly from shared RAM without cloning multi-megabyte WAV buffers.
+#[derive(Clone)]
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+pub enum TrackSource {
+    AssetFile(String),
+    MemoryWav { id: String, bytes: Arc<Vec<u8>> },
+}
+
+impl TrackSource {
+    pub fn key(&self) -> &str {
+        match self {
+            TrackSource::AssetFile(name) => name.as_str(),
+            TrackSource::MemoryWav { id, .. } => id.as_str(),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum FadeState {
     Idle,
-    FadingOut { next_track: String, current_vol: f32 },
+    FadingOut { next_source: TrackSource, current_vol: f32 },
     FadingIn { target_vol: f32, current_vol: f32 },
 }
 
@@ -34,6 +60,7 @@ pub struct AudioEngine {
     _stream: Option<rodio::OutputStream>,
     stream_handle: Option<rodio::OutputStreamHandle>,
     bgm_sink: Option<Arc<Mutex<rodio::Sink>>>,
+    current_source: Option<TrackSource>,
     pub current_track: Option<String>,
     fade_state: FadeState,
     base_dir: PathBuf,
@@ -59,6 +86,7 @@ impl AudioEngine {
             _stream: stream,
             stream_handle,
             bgm_sink: None,
+            current_source: None,
             current_track: None,
             fade_state: FadeState::Idle,
             base_dir: base_dir.clone(),
@@ -106,7 +134,7 @@ impl AudioEngine {
         };
 
         if let Some(bytes) = raw_bytes {
-            let cursor = Cursor::new(bytes.to_vec());
+            let cursor = Cursor::new(SharedBytes(bytes));
             if let Ok(source) = rodio::Decoder::new(cursor) {
                 if let Ok(sink) = rodio::Sink::try_new(handle) {
                     let final_vol = (self.sfx_volume * gain_multiplier).clamp(0.0, 1.0);
@@ -139,31 +167,50 @@ impl AudioEngine {
         self.play_sfx_with_gain("launch.wav", self.sfx_gains.launch);
     }
 
-    /// Request a track change with smooth fade-out and fade-in
+    /// Request a track change from `assets/audio/` with smooth fade-out and fade-in
     pub fn request_track(&mut self, track_filename: &str, immediate: bool) {
+        self.request_source(TrackSource::AssetFile(track_filename.to_string()), immediate);
+    }
+
+    /// Request a track change from either an asset file or in-memory WAV bytes with smooth crossfade
+    pub fn request_source(&mut self, source: TrackSource, immediate: bool) {
+        let key = source.key().to_string();
+
         if !self.music_enabled {
-            self.current_track = Some(track_filename.to_string());
+            self.current_source = Some(source);
+            self.current_track = Some(key);
             return;
         }
 
-        // If same track is already playing or fading into it, do nothing
+        // If already playing this track (and not fading out to something else), do nothing
         if let Some(curr) = &self.current_track {
-            if curr == track_filename {
+            if curr == &key && !matches!(self.fade_state, FadeState::FadingOut { .. }) {
+                return;
+            }
+        }
+        // If already fading out toward this exact target track, keep fading cleanly
+        if let FadeState::FadingOut { next_source, .. } = &self.fade_state {
+            if next_source.key() == key {
                 return;
             }
         }
 
         if immediate || self.bgm_sink.is_none() {
-            self.start_track_direct(track_filename, 0.0);
+            self.start_source_direct(source, 0.0);
             self.fade_state = FadeState::FadingIn {
                 target_vol: self.music_volume,
                 current_vol: 0.0,
             };
         } else {
+            let start_vol = match self.fade_state {
+                FadeState::FadingIn { current_vol, .. } => current_vol,
+                FadeState::FadingOut { current_vol, .. } => current_vol,
+                FadeState::Idle => self.music_volume,
+            };
             // Smoothly fade out current track first
             self.fade_state = FadeState::FadingOut {
-                next_track: track_filename.to_string(),
-                current_vol: self.music_volume,
+                next_source: source,
+                current_vol: start_vol,
             };
         }
     }
@@ -178,21 +225,21 @@ impl AudioEngine {
 
         match self.fade_state.clone() {
             FadeState::Idle => {}
-            FadeState::FadingOut { next_track, current_vol } => {
+            FadeState::FadingOut { next_source, current_vol } => {
                 let new_vol = (current_vol - dt * fade_speed).max(0.0);
                 self.set_active_sink_volume(new_vol);
 
                 if new_vol <= 0.001 {
                     // Fully faded out, now start next track and fade it in!
                     self.stop_bgm();
-                    self.start_track_direct(&next_track, 0.0);
+                    self.start_source_direct(next_source, 0.0);
                     self.fade_state = FadeState::FadingIn {
                         target_vol: self.music_volume,
                         current_vol: 0.0,
                     };
                 } else {
                     self.fade_state = FadeState::FadingOut {
-                        next_track,
+                        next_source,
                         current_vol: new_vol,
                     };
                 }
@@ -222,26 +269,41 @@ impl AudioEngine {
         }
     }
 
-    fn start_track_direct(&mut self, track_filename: &str, initial_vol: f32) {
+    fn start_source_direct(&mut self, source: TrackSource, initial_vol: f32) {
         self.stop_bgm();
-        self.current_track = Some(track_filename.to_string());
+        let key = source.key().to_string();
+        self.current_source = Some(source.clone());
+        self.current_track = Some(key);
 
         let Some(handle) = &self.stream_handle else {
             return;
         };
 
-        let path = self.base_dir.join("assets/audio").join(track_filename);
-        if !path.exists() {
-            return;
-        }
-
-        if let Ok(file) = File::open(&path) {
-            let reader = BufReader::new(file);
-            if let Ok(source) = rodio::Decoder::new_looped(reader) {
-                if let Ok(sink) = rodio::Sink::try_new(handle) {
-                    sink.set_volume(initial_vol);
-                    sink.append(source);
-                    self.bgm_sink = Some(Arc::new(Mutex::new(sink)));
+        match source {
+            TrackSource::AssetFile(track_filename) => {
+                let path = self.base_dir.join("assets/audio").join(&track_filename);
+                if !path.exists() {
+                    return;
+                }
+                if let Ok(file) = File::open(&path) {
+                    let reader = BufReader::new(file);
+                    if let Ok(decoder) = rodio::Decoder::new_looped(reader) {
+                        if let Ok(sink) = rodio::Sink::try_new(handle) {
+                            sink.set_volume(initial_vol);
+                            sink.append(decoder);
+                            self.bgm_sink = Some(Arc::new(Mutex::new(sink)));
+                        }
+                    }
+                }
+            }
+            TrackSource::MemoryWav { id: _, bytes } => {
+                let cursor = Cursor::new(SharedBytes(bytes));
+                if let Ok(decoder) = rodio::Decoder::new_looped(cursor) {
+                    if let Ok(sink) = rodio::Sink::try_new(handle) {
+                        sink.set_volume(initial_vol);
+                        sink.append(decoder);
+                        self.bgm_sink = Some(Arc::new(Mutex::new(sink)));
+                    }
                 }
             }
         }
@@ -251,9 +313,19 @@ impl AudioEngine {
         self.request_track("calm_menu.ogg", false);
     }
 
+    /// Plays a game's own extracted menu theme directly from RAM (looped, with smooth crossfade)
+    pub fn play_memory_theme(&mut self, game_id: &str, wav_bytes: Arc<Vec<u8>>) {
+        self.request_source(
+            TrackSource::MemoryWav {
+                id: format!("game:{}", game_id),
+                bytes: wav_bytes,
+            },
+            false,
+        );
+    }
+
     #[allow(dead_code)]
     pub fn play_game_theme(&mut self, _game_id: &str) {
-        // User requested: Cancel all game themes, only calm_menu.ogg plays!
         self.play_calm_menu();
     }
 
@@ -291,18 +363,18 @@ impl AudioEngine {
                 target_vol: self.music_volume,
                 current_vol: 0.0,
             };
-        } else if let Some(track) = self.current_track.clone() {
-            self.request_track(&track, false);
+        } else if let Some(src) = self.current_source.clone() {
+            self.request_source(src, false);
         } else {
             self.play_calm_menu();
         }
     }
 
-    pub fn toggle_music(&mut self) {
-        self.music_enabled = !self.music_enabled;
+    pub fn set_music_enabled(&mut self, enabled: bool) {
+        self.music_enabled = enabled;
         if self.music_enabled {
-            if let Some(track) = self.current_track.clone() {
-                self.request_track(&track, true);
+            if let Some(src) = self.current_source.clone() {
+                self.request_source(src, true);
             } else {
                 self.play_calm_menu();
             }
@@ -310,6 +382,11 @@ impl AudioEngine {
             self.stop_bgm();
             self.fade_state = FadeState::Idle;
         }
+    }
+
+    pub fn toggle_music(&mut self) {
+        let next = !self.music_enabled;
+        self.set_music_enabled(next);
     }
 
     pub fn set_music_volume(&mut self, vol: f32) {

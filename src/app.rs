@@ -136,6 +136,10 @@ pub struct LauncherHubApp {
     pub selected_index: usize,
     pub theme: Ps4Theme,
     pub audio: AudioEngine,
+    pub game_music: crate::game_music::GameMusicLoader,
+    pub music_debounce_until: Option<Instant>,
+    pub music_sync_needed: bool,
+    pub last_music_source_key: String,
     pub textures: TextureStore,
     pub bg_fade: BgFadeManager,
     pub settings_tab: usize,
@@ -362,6 +366,14 @@ impl LauncherHubApp {
             selected_index,
             theme: Ps4Theme::default(),
             audio,
+            game_music: crate::game_music::GameMusicLoader::new(),
+            music_debounce_until: if selected_index >= 3 {
+                Some(Instant::now())
+            } else {
+                None
+            },
+            music_sync_needed: selected_index >= 3,
+            last_music_source_key: String::new(),
             textures,
             bg_fade,
             settings_tab,
@@ -1446,7 +1458,77 @@ impl LauncherHubApp {
                 let _ = self.config.save(&self.base_dir);
             }
         }
+        // Debounce dynamic per-game music switching (150ms) so fast scrolling stays smooth
+        self.music_debounce_until = Some(Instant::now() + std::time::Duration::from_millis(150));
+        self.music_sync_needed = true;
         self.update_discord_rpc();
+    }
+
+    /// Resolves the active game's source ISO/folder and crossfades into its extracted in-RAM theme.
+    /// Falls back cleanly to `calm_menu.ogg` for system cards or games without a linked dump.
+    pub fn sync_selected_game_music(&mut self) {
+        if self.running_game.is_some() {
+            return;
+        }
+
+        if self.selected_index < 3 {
+            self.audio.play_calm_menu();
+            return;
+        }
+
+        let game_idx = self.selected_index - 3;
+        let Some(game) = self.games.get(game_idx).cloned() else {
+            self.audio.play_calm_menu();
+            return;
+        };
+
+        let game_path_str = self
+            .config
+            .games
+            .get(game.id)
+            .map(|c| c.game_path.as_str())
+            .unwrap_or("");
+        let gow3_dir_opt = self
+            .gow3_config
+            .as_ref()
+            .filter(|(_, c)| !c.game_dir.trim().is_empty())
+            .map(|(_, c)| PathBuf::from(c.game_dir.trim()));
+        self.last_music_source_key = format!(
+            "{}|{}|{}",
+            game.id,
+            game_path_str,
+            self.gow3_config
+                .as_ref()
+                .map(|(_, c)| c.game_dir.as_str())
+                .unwrap_or("")
+        );
+
+        let Some(source_path) = crate::game_music::GameMusicLoader::resolve_source_path(
+            game.id,
+            game.platform,
+            game_path_str,
+            gow3_dir_opt.as_deref(),
+            &self.base_dir,
+        ) else {
+            self.audio.play_calm_menu();
+            return;
+        };
+
+        match self
+            .game_music
+            .get_or_request(game.id, game.platform, &source_path, &self.base_dir)
+        {
+            Some(Some(wav_bytes)) => {
+                self.audio.play_memory_theme(game.id, wav_bytes);
+            }
+            Some(None) => {
+                // Dump has no extractable theme (or ffmpeg unavailable for AT3/AT9)
+                self.audio.play_calm_menu();
+            }
+            None => {
+                // Background extraction in progress; poll_completed() will switch once ready
+            }
+        }
     }
 
     pub fn update_discord_rpc(&mut self) {
@@ -1585,7 +1667,7 @@ impl LauncherHubApp {
             // Check for Updates action
             self.audio.play_confirm();
             self.status_msg = Some((
-                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.2 — God of War Collection)".to_string(),
+                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.3 — God of War Collection)".to_string(),
                 false,
             ));
             return;
@@ -3330,8 +3412,10 @@ impl LauncherHubApp {
             }
             5 => {
                 self.config.music_enabled = !self.config.music_enabled;
-                self.audio.music_enabled = self.config.music_enabled;
-                if self.config.music_enabled { self.audio.play_calm_menu(); } else { self.audio.stop_bgm(); }
+                self.audio.set_music_enabled(self.config.music_enabled);
+                if self.config.music_enabled {
+                    self.sync_selected_game_music();
+                }
                 let _ = self.config.save(&self.base_dir);
             }
             6 => {
@@ -3381,6 +3465,8 @@ impl LauncherHubApp {
                 Ok(valid_path) => {
                     self.config.games.entry(game_id.clone()).or_default().game_path = valid_path.to_string_lossy().to_string();
                     let _ = self.config.save(&self.base_dir);
+                    self.game_music.invalidate_game(&game_id);
+                    self.sync_selected_game_music();
                     self.audio.play_confirm();
                     self.status_msg = Some((
                         format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
@@ -3966,6 +4052,8 @@ impl eframe::App for LauncherHubApp {
                     if game_id == "gow_a" {
                         self.reload_ascension_metadata();
                     }
+                    self.game_music.invalidate_game(&game_id);
+                    self.sync_selected_game_music();
                     self.audio.play_confirm();
                     self.status_msg = Some((
                         format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
@@ -3979,8 +4067,10 @@ impl eframe::App for LauncherHubApp {
                     ctx.request_repaint();
                 }
                 FilePickerResponse::AutoScanSuccess { game_id, path } => {
-                    self.config.games.entry(game_id).or_default().game_path = path.to_string_lossy().to_string();
+                    self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
                     let _ = self.config.save(&self.base_dir);
+                    self.game_music.invalidate_game(&game_id);
+                    self.sync_selected_game_music();
                     self.audio.play_confirm();
                     self.status_msg = Some((
                         format!("✓ God of War III otomatik olarak tespit edildi ve bağlandı: {}", path.display()),
@@ -4157,6 +4247,47 @@ impl eframe::App for LauncherHubApp {
 
         let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.001);
         let elapsed_sec = self.start_time.elapsed().as_secs_f32();
+
+        // Poll completed in-RAM game music extractions & handle debounced track switching
+        let decoded_tracks = self.game_music.poll_completed();
+        if !decoded_tracks.is_empty() && self.selected_index >= 3 {
+            if let Some(sel_game) = self.games.get(self.selected_index - 3) {
+                if decoded_tracks.iter().any(|r| r.game_id == sel_game.id) {
+                    self.sync_selected_game_music();
+                }
+            }
+        }
+        if self.music_sync_needed {
+            let ready = self
+                .music_debounce_until
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if ready {
+                self.music_sync_needed = false;
+                self.music_debounce_until = None;
+                self.sync_selected_game_music();
+            }
+        } else if self.selected_index >= 3 && self.running_game.is_none() {
+            // Auto-detect if the user just linked/edited this game's ISO or folder path in Settings/Hub
+            if let Some(sel_game) = self.games.get(self.selected_index - 3) {
+                let path_str = self
+                    .config
+                    .games
+                    .get(sel_game.id)
+                    .map(|c| c.game_path.as_str())
+                    .unwrap_or("");
+                let gow3_dir = self
+                    .gow3_config
+                    .as_ref()
+                    .map(|(_, c)| c.game_dir.as_str())
+                    .unwrap_or("");
+                let cur_key = format!("{}|{}|{}", sel_game.id, path_str, gow3_dir);
+                if cur_key != self.last_music_source_key {
+                    self.last_music_source_key = cur_key;
+                    self.sync_selected_game_music();
+                }
+            }
+        }
 
         // Update smooth audio cross-fading every frame
         self.audio.update(dt);
@@ -5185,6 +5316,10 @@ mod tests {
             selected_index: 4,
             textures: TextureStore::new(&ctx, &base_dir),
             audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            game_music: crate::game_music::GameMusicLoader::new(),
+            music_debounce_until: None,
+            music_sync_needed: false,
+            last_music_source_key: String::new(),
             theme: Ps4Theme::default(),
             bg_fade: BgFadeManager::new(4),
             settings_tab: 0,
@@ -5432,6 +5567,10 @@ mod tests {
             selected_index: 4,
             textures: TextureStore::new(ctx, &base_dir),
             audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            game_music: crate::game_music::GameMusicLoader::new(),
+            music_debounce_until: None,
+            music_sync_needed: false,
+            last_music_source_key: String::new(),
             theme: Ps4Theme::default(),
             bg_fade: BgFadeManager::new(4),
             settings_tab: 0,

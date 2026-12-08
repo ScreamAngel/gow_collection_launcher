@@ -7,6 +7,7 @@ mod config;
 mod dependency_manager;
 mod discord_rpc;
 mod game;
+pub mod game_music;
 pub mod gamepad;
 mod gow3_config;
 pub mod gow3_importer;
