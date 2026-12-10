@@ -8,6 +8,14 @@
    [![Launcher](https://img.shields.io/badge/Launcher-Rust%20%2F%20egui-blue.svg)](https://www.rust-lang.org)                                                                            
    [![Vulkan](https://img.shields.io/badge/Graphics-Vulkan%201.3-red.svg)](https://www.vulkan.org)   
 
+
+   <img width="1919" height="1078" alt="image" src="https://github.com/user-attachments/assets/1863a53d-03fa-4e4f-acd9-c988e6519002" />
+
+   
+   <img width="720" height="405" alt="demo_optimize" src="https://github.com/user-attachments/assets/6a6411b0-bd50-4b1c-8d83-c3bdf84be473" />
+
+
+
 ## 🎮 Included Games and Platforms
 
 | Game Title | Release Year | Original Platform | Target Engine / Emulator |
@@ -21,7 +29,7 @@
 
 ---
 
-<img width="1919" height="1078" alt="image" src="https://github.com/user-attachments/assets/1863a53d-03fa-4e4f-acd9-c988e6519002" />
+
 
 
 ## ✨ PS4 Dashboard Experience and Features
