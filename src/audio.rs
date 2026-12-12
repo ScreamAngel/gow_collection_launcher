@@ -74,6 +74,17 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new(base_dir: PathBuf, sfx_enabled: bool, music_enabled: bool, sfx_vol: f32, music_vol: f32) -> Self {
+        Self::new_with_autoplay(base_dir, sfx_enabled, music_enabled, sfx_vol, music_vol, true)
+    }
+
+    pub fn new_with_autoplay(
+        base_dir: PathBuf,
+        sfx_enabled: bool,
+        music_enabled: bool,
+        sfx_vol: f32,
+        music_vol: f32,
+        auto_start_bgm: bool,
+    ) -> Self {
         let (stream, stream_handle) = match rodio::OutputStream::try_default() {
             Ok((s, h)) => (Some(s), Some(h)),
             Err(e) => {
@@ -109,11 +120,158 @@ impl AudioEngine {
             }
         }
 
-        if engine.music_enabled {
+        // Synthesize 100% original royalty-free crystalline console boot chime in RAM
+        let boot_chime_wav = Self::synthesize_boot_chime_wav();
+        engine
+            .sfx_cache
+            .insert("__boot_chime__".to_string(), Arc::new(boot_chime_wav));
+
+        if engine.music_enabled && auto_start_bgm {
             engine.request_track("calm_menu.ogg", true);
         }
 
         engine
+    }
+
+    /// Generates an original, 100% royalty-free stereo 44.1 kHz WAV crystalline startup chime
+    /// (warm harmonic sub-pad + staggered glass-bell shimmer + lush stereo reverb tail).
+    pub fn synthesize_boot_chime_wav() -> Vec<u8> {
+        let sample_rate: u32 = 44_100;
+        let duration_sec: f32 = 2.45;
+        let num_frames = (sample_rate as f32 * duration_sec) as usize;
+        let mut dry_l = vec![0.0_f32; num_frames];
+        let mut dry_r = vec![0.0_f32; num_frames];
+
+        let tau = std::f32::consts::TAU;
+
+        // 1. Warm velvet harmonic pad bloom (D3 + A3 with gentle stereo detune)
+        let pad_voices: &[(f32, f32, f32)] = &[
+            (146.83, 0.22, -0.18), // D3
+            (220.00, 0.16, 0.18),  // A3
+            (293.66, 0.10, 0.0),   // D4
+        ];
+
+        // 2. Staggered crystalline glass-bell notes (Dmaj9 shimmer chord)
+        // (start_sec, freq_hz, amp, decay_rate, pan -1..1)
+        let bell_voices: &[(f32, f32, f32, f32, f32)] = &[
+            (0.00, 293.66, 0.24, 1.95, -0.35), // D4
+            (0.055, 369.99, 0.22, 2.05, 0.30), // F#4
+            (0.115, 440.00, 0.25, 1.85, -0.20), // A4
+            (0.180, 659.25, 0.21, 1.75, 0.35), // E5
+            (0.245, 880.00, 0.14, 1.90, 0.00), // A5
+            (0.310, 1174.66, 0.075, 2.20, -0.25), // D6 airy halo
+            (0.360, 1479.98, 0.045, 2.40, 0.25),  // F#6 sparkle
+        ];
+
+        for i in 0..num_frames {
+            let t = i as f32 / sample_rate as f32;
+            let mut sl = 0.0_f32;
+            let mut sr = 0.0_f32;
+
+            // Pad envelope: smooth 200ms bloom + graceful exponential tail
+            let pad_attack = (t / 0.22).clamp(0.0, 1.0);
+            let pad_attack_smooth = pad_attack * pad_attack * (3.0 - 2.0 * pad_attack);
+            let pad_env = pad_attack_smooth * (-t * 1.15).exp();
+
+            for &(freq, amp, pan) in pad_voices {
+                let p_l = (tau * (freq - 0.35) * t).sin() + 0.14 * (tau * (freq * 2.0) * t).sin();
+                let p_r = (tau * (freq + 0.35) * t).sin() + 0.14 * (tau * (freq * 2.0) * t).sin();
+                let gain_l = 0.5 * (1.0 - pan);
+                let gain_r = 0.5 * (1.0 + pan);
+                sl += p_l * amp * pad_env * gain_l * 1.4;
+                sr += p_r * amp * pad_env * gain_r * 1.4;
+            }
+
+            // Glass bell voices with gentle FM harmonic sheen
+            for &(start, freq, amp, decay, pan) in bell_voices {
+                if t >= start {
+                    let lt = t - start;
+                    let atk = (lt / 0.018).clamp(0.0, 1.0);
+                    let atk_s = atk * atk * (3.0 - 2.0 * atk);
+                    let env = atk_s * (-lt * decay).exp();
+                    let fm_index = 0.42 * (-lt * 6.5).exp();
+                    let carrier = (tau * freq * lt + fm_index * (tau * freq * 2.0 * lt).sin()).sin();
+                    let overtone = 0.18 * (tau * freq * 3.0 * lt).sin() * (-lt * 4.5).exp();
+                    let sample = (carrier + overtone) * amp * env;
+                    let gain_l = ((1.0 - pan) * 0.5).sqrt();
+                    let gain_r = ((1.0 + pan) * 0.5).sqrt();
+                    sl += sample * gain_l;
+                    sr += sample * gain_r;
+                }
+            }
+
+            dry_l[i] = sl;
+            dry_r[i] = sr;
+        }
+
+        // 3. Lush stereo multi-tap echo/reverb tail for wide cinematic console ambience
+        let mut wet_l = dry_l.clone();
+        let mut wet_r = dry_r.clone();
+        let taps_l: &[(usize, f32)] = &[
+            ((sample_rate as f32 * 0.047) as usize, 0.24),
+            ((sample_rate as f32 * 0.097) as usize, 0.17),
+            ((sample_rate as f32 * 0.163) as usize, 0.12),
+            ((sample_rate as f32 * 0.251) as usize, 0.07),
+        ];
+        let taps_r: &[(usize, f32)] = &[
+            ((sample_rate as f32 * 0.059) as usize, 0.24),
+            ((sample_rate as f32 * 0.113) as usize, 0.17),
+            ((sample_rate as f32 * 0.181) as usize, 0.12),
+            ((sample_rate as f32 * 0.277) as usize, 0.07),
+        ];
+        for i in 0..num_frames {
+            for &(delay, fb) in taps_l {
+                if i >= delay {
+                    wet_l[i] += dry_r[i - delay] * fb;
+                }
+            }
+            for &(delay, fb) in taps_r {
+                if i >= delay {
+                    wet_r[i] += dry_l[i - delay] * fb;
+                }
+            }
+        }
+
+        // Gentle 1-pole smoothing on tail + soft tanh limiting + smooth 60ms end fade-out
+        let fade_out_frames = (sample_rate as f32 * 0.08) as usize;
+        let mut max_peak = 0.001_f32;
+        for i in 0..num_frames {
+            if i >= num_frames.saturating_sub(fade_out_frames) {
+                let rem = (num_frames - 1 - i) as f32 / fade_out_frames as f32;
+                let fade = rem * rem;
+                wet_l[i] *= fade;
+                wet_r[i] *= fade;
+            }
+            wet_l[i] = (wet_l[i] * 1.15).tanh();
+            wet_r[i] = (wet_r[i] * 1.15).tanh();
+            max_peak = max_peak.max(wet_l[i].abs()).max(wet_r[i].abs());
+        }
+        let norm = (0.82 / max_peak).min(1.5);
+
+        // Encode as standard 16-bit PCM stereo WAV
+        let data_bytes = (num_frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        wav.extend_from_slice(&1u16.to_le_bytes());  // AudioFormat = PCM
+        wav.extend_from_slice(&2u16.to_le_bytes());  // NumChannels = 2 (stereo)
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes()); // ByteRate
+        wav.extend_from_slice(&4u16.to_le_bytes());  // BlockAlign
+        wav.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+        for i in 0..num_frames {
+            let l = (wet_l[i] * norm * 32767.0).clamp(-32767.0, 32767.0) as i16;
+            let r = (wet_r[i] * norm * 32767.0).clamp(-32767.0, 32767.0) as i16;
+            wav.extend_from_slice(&l.to_le_bytes());
+            wav.extend_from_slice(&r.to_le_bytes());
+        }
+        wav
     }
 
     /// Play sound effect with calibrated gain staging
@@ -165,6 +323,11 @@ impl AudioEngine {
 
     pub fn play_launch(&self) {
         self.play_sfx_with_gain("launch.wav", self.sfx_gains.launch);
+    }
+
+    /// Plays the royalty-free synthesized crystalline console boot chime when cards appear on screen.
+    pub fn play_system_boot_chime(&self) {
+        self.play_sfx_with_gain("__boot_chime__", 0.95);
     }
 
     /// Request a track change from `assets/audio/` with smooth fade-out and fade-in

@@ -56,10 +56,15 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("God of War Collection")
-        .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([1024.0, 576.0])
         .with_resizable(true)
+        .with_decorations(!is_fullscreen)
+        .with_maximized(is_fullscreen)
         .with_fullscreen(is_fullscreen);
+
+    if !is_fullscreen {
+        viewport = viewport.with_inner_size([1280.0, 720.0]);
+    }
 
     if let Some(icon) = load_window_icon(&base_dir) {
         viewport = viewport.with_icon(icon);

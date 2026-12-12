@@ -276,7 +276,7 @@ impl DependencyManager {
         });
     }
 
-    /// Asynchronously downloads GOW3 Port Engine
+    /// Asynchronously downloads GOW3 Port Engine (cross-platform Linux & Windows)
     pub fn start_download_engine(base_dir: &Path, tx: Sender<Result<String, String>>) {
         let base_dir = base_dir.to_path_buf();
         thread::spawn(move || {
@@ -285,54 +285,69 @@ impl DependencyManager {
 
             let temp_dir = base_dir.join(".runtime/temp_engine");
             let _ = fs::create_dir_all(&temp_dir);
-            let appimage_path = temp_dir.join("gow3-x86_64.AppImage");
-
-            let urls = [
-                "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-x86_64.AppImage",
-                "https://raw.githubusercontent.com/ScreamAngel/gow3_launcher/main/bin/gow3-probe",
-            ];
 
             let mut success = false;
             let mut err = String::new();
 
-            for url in &urls {
-                crate::log_info!("GOW3 motoru indiriliyor: {}", url);
-                let out = Command::new("curl")
-                    .args(["-fsSL", "--connect-timeout", "20", url, "-o", appimage_path.to_str().unwrap_or("")])
-                    .output();
+            if crate::platform::is_windows() {
+                let zip_path = temp_dir.join("gow3-windows.zip");
+                let url = "https://github.com/FelipePrado0/gow3_pc/releases/download/windows-v2.4.1/gow3-windows.zip";
+                crate::log_info!("GOW3 Windows motoru indiriliyor: {}", url);
 
-                if let Ok(res) = out {
-                    if res.status.success() && appimage_path.is_file() {
-                        let _ = Command::new("chmod").args(["+x", appimage_path.to_str().unwrap_or("")]).status();
-
-                        // Try extracting AppImage
-                        let ext = Command::new(&appimage_path)
-                            .arg("--appimage-extract")
-                            .current_dir(&temp_dir)
-                            .output();
-
-                        if let Ok(ext_res) = ext {
-                            if ext_res.status.success() {
-                                let squash = temp_dir.join("squashfs-root");
-                                if squash.is_dir() {
-                                    let _ = Command::new("cp")
-                                        .args(["-r", &format!("{}/usr/bin/.", squash.to_string_lossy()), &dest_bin.to_string_lossy()])
-                                        .status();
-                                    success = true;
-                                    break;
-                                }
+                let mut curl_cmd = Command::new("curl");
+                crate::platform::hide_console_window(&mut curl_cmd);
+                match curl_cmd
+                    .args(["-fsSL", "--connect-timeout", "20", url, "-o", zip_path.to_str().unwrap_or("")])
+                    .output()
+                {
+                    Ok(res) if res.status.success() && zip_path.is_file() => {
+                        let mut tar_cmd = Command::new("tar");
+                        crate::platform::hide_console_window(&mut tar_cmd);
+                        if let Ok(st) = tar_cmd
+                            .args(["-xf", zip_path.to_str().unwrap_or(""), "-C", dest_bin.to_str().unwrap_or("")])
+                            .status()
+                        {
+                            if st.success() {
+                                success = true;
+                            } else {
+                                err = "gow3-windows.zip arşivi açılamadı.".into();
                             }
+                        } else {
+                            err = "Windows tar komutu çalıştırılamadı.".into();
                         }
-
-                        // If direct binary download
-                        if !success && url.ends_with("gow3-probe") {
-                            let _ = fs::copy(&appimage_path, dest_bin.join("gow3-probe"));
-                            let _ = Command::new("chmod").args(["+x", &dest_bin.join("gow3-probe").to_string_lossy()]).status();
-                            success = true;
-                            break;
-                        }
-                    } else {
+                    }
+                    Ok(res) => {
                         err = String::from_utf8_lossy(&res.stderr).to_string();
+                    }
+                    Err(e) => {
+                        err = format!("curl hatası: {}", e);
+                    }
+                }
+            } else {
+                let target_probe = dest_bin.join("gow3-probe");
+                let part_probe = temp_dir.join("gow3-probe.part");
+                let url = "https://raw.githubusercontent.com/ScreamAngel/gow3_launcher/main/bin/gow3-probe";
+                crate::log_info!("GOW3 Linux motoru indiriliyor: {}", url);
+
+                let mut curl_cmd = Command::new("curl");
+                crate::platform::hide_console_window(&mut curl_cmd);
+                match curl_cmd
+                    .args(["-fsSL", "--connect-timeout", "20", url, "-o", part_probe.to_str().unwrap_or("")])
+                    .output()
+                {
+                    Ok(res) if res.status.success() && part_probe.is_file() => {
+                        if fs::copy(&part_probe, &target_probe).is_ok() {
+                            crate::platform::make_executable(&target_probe);
+                            success = true;
+                        } else {
+                            err = "gow3-probe bin klasörüne kopyalanamadı.".into();
+                        }
+                    }
+                    Ok(res) => {
+                        err = String::from_utf8_lossy(&res.stderr).to_string();
+                    }
+                    Err(e) => {
+                        err = format!("curl hatası: {}", e);
                     }
                 }
             }
@@ -368,7 +383,9 @@ impl DependencyManager {
             } else {
                 let temp_archive = cache_dir.join("gow3-shader-cache.tar.xz.tmp");
                 let url = "https://raw.githubusercontent.com/ScreamAngel/gow3_launcher/main/shaders/gow3-shader-cache.tar.xz";
-                let dl = Command::new("curl")
+                let mut curl_cmd = Command::new("curl");
+                crate::platform::hide_console_window(&mut curl_cmd);
+                let dl = curl_cmd
                     .args(["-fsSL", "--connect-timeout", "20", url, "-o", temp_archive.to_str().unwrap_or("")])
                     .output();
 
@@ -386,7 +403,9 @@ impl DependencyManager {
             };
 
             crate::log_info!("Shader arşivi açılıyor: {}", archive_to_extract.display());
-            let tar_res = Command::new("tar")
+            let mut tar_cmd = Command::new("tar");
+            crate::platform::hide_console_window(&mut tar_cmd);
+            let tar_res = tar_cmd
                 .args(["-xf", archive_to_extract.to_str().unwrap_or(""), "-C", cache_dir.to_str().unwrap_or("")])
                 .status();
 
@@ -415,29 +434,36 @@ impl DependencyManager {
             let (target, url) = if crate::platform::is_windows() {
                 (
                     base_dir.join("gow3-launcher-win.exe"),
-                    "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-launcher-win.exe",
+                    "https://raw.githubusercontent.com/ScreamAngel/gow3_launcher/main/gow3-launcher-win.exe",
                 )
             } else {
                 (
                     base_dir.join("../gow3-launcher"),
-                    "https://github.com/ScreamAngel/gow3_launcher/releases/download/v2.1/gow3-launcher",
+                    "https://raw.githubusercontent.com/ScreamAngel/gow3_launcher/main/gow3-launcher",
                 )
             };
-            crate::log_info!("ScreamAngel GOW3 Launcher indiriliyor...");
+            let part_target = target.with_extension("part");
+            crate::log_info!("ScreamAngel GOW3 Launcher indiriliyor: {}", url);
             let dl = dl_cmd
-                .args(["-fsSL", "--connect-timeout", "20", url, "-o", target.to_str().unwrap_or("")])
+                .args(["-fsSL", "--connect-timeout", "20", url, "-o", part_target.to_str().unwrap_or("")])
                 .output();
 
             match dl {
-                Ok(res) if res.status.success() && target.is_file() => {
+                Ok(res) if res.status.success() && part_target.is_file() => {
+                    if fs::rename(&part_target, &target).is_err() {
+                        let _ = fs::copy(&part_target, &target);
+                        let _ = fs::remove_file(&part_target);
+                    }
                     crate::platform::make_executable(&target);
                     let _ = tx.send(Ok("ScreamAngel GOW3 Launcher başarıyla indirildi ve hazırlandı!".into()));
                 }
                 Ok(res) => {
+                    let _ = fs::remove_file(&part_target);
                     let err = String::from_utf8_lossy(&res.stderr).to_string();
                     let _ = tx.send(Err(format!("Launcher indirilemedi: {}", err)));
                 }
                 Err(e) => {
+                    let _ = fs::remove_file(&part_target);
                     let _ = tx.send(Err(format!("curl hatası: {}", e)));
                 }
             }

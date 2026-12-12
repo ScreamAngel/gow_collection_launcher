@@ -29,7 +29,7 @@ impl Default for GameConfig {
 }
 
 fn default_display_mode() -> String {
-    "Pencereli".to_string()
+    "Tam Ekran".to_string()
 }
 
 fn default_language() -> String {
@@ -47,6 +47,8 @@ pub struct LauncherConfig {
     pub music_volume: f32,
     #[serde(default = "default_display_mode")]
     pub display_mode: String,
+    #[serde(default = "default_true")]
+    pub startup_intro_enabled: bool,
     #[serde(default = "default_language")]
     pub language: String,
     pub last_selected_id: String,
@@ -270,6 +272,7 @@ impl LauncherConfig {
             sfx_volume: 0.75,
             music_volume: 0.40,
             display_mode: default_display_mode(),
+            startup_intro_enabled: true,
             language: default_language(),
             last_selected_id: "gow3".to_string(),
             controller_prompt_mode: Default::default(),

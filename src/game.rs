@@ -376,6 +376,14 @@ impl GameItem {
                 cmd.current_dir(parent);
             }
 
+            crate::log_info!(
+                "Oyun başlatılıyor: {} | binary={} | gamemode_enabled={} | gamemoderun={}",
+                self.title,
+                target_bin.display(),
+                config.gamemode_enabled,
+                use_linux_gamemode
+            );
+
             let child = cmd.spawn().map_err(|e| format!("GOW3 başlatılamadı: {}", e))?;
             crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);
             return Ok(child);
@@ -442,6 +450,17 @@ impl GameItem {
         };
 
         cmd.arg(&target_launch_path);
+
+        crate::log_info!(
+            "Oyun başlatılıyor: {} ({}) | emu={} | args={} | target={} | gamemode_enabled={} | gamemoderun={}",
+            self.title,
+            self.platform.name(),
+            emu,
+            config.custom_args,
+            target_launch_path,
+            config.gamemode_enabled,
+            use_linux_gamemode
+        );
 
         let child = cmd.spawn().map_err(|e| format!("Emülatör başlatılamadı ({}: {}): {}", self.platform.name(), emu, e))?;
         crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);

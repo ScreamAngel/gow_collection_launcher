@@ -289,7 +289,7 @@ pub fn is_gamemode_available() -> bool {
     }
     #[cfg(not(windows))]
     {
-        which_binary("gamemoderun")
+        which_binary("gamemoderun") || which_binary("gamemoded")
     }
 }
 
@@ -304,15 +304,15 @@ pub fn gamemode_ui_labels() -> (&'static str, &'static str) {
     }
     #[cfg(not(windows))]
     {
-        if which_binary("gamemoderun") {
+        if which_binary("gamemoderun") || which_binary("gamemoded") {
             (
                 "⚡ Feral GameMode (Maksimum Performans)",
-                "Linux işlemci ve GPU önceliğini performans moduna alarak (gamemoderun) en yüksek FPS'i sağlar. (Durum: ● Kurulu)",
+                "Linux işlemci ve GPU önceliğini performans moduna alarak (Feral GameMode) en yüksek FPS'i sağlar. (Durum: ● Kurulu)",
             )
         } else {
             (
                 "⚡ Feral GameMode (Maksimum Performans)",
-                "Feral GameMode optimizasyon katmanı (gamemoderun). (Durum: ⚠ Sistemde gamemoderun paketi bulunamadı)",
+                "Feral GameMode optimizasyon katmanı (gamemoderun / gamemoded). (Durum: ⚠ Sistemde gamemode paketi bulunamadı)",
             )
         }
     }
@@ -326,7 +326,187 @@ pub fn gamemode_engine_name() -> &'static str {
     }
     #[cfg(not(windows))]
     {
-        "gamemoderun"
+        "Feral GameMode"
+    }
+}
+
+/// Parses an integer return code from `busctl`, `gdbus`, or `dbus-send` GameMode replies.
+pub fn parse_gamemode_dbus_reply(stdout: &str) -> Option<i32> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // busctl: "i 0" or "i -1"
+    if let Some(rest) = trimmed.strip_prefix("i ") {
+        if let Ok(code) = rest.trim().parse::<i32>() {
+            return Some(code);
+        }
+    }
+    // gdbus: "(0,)" or "(-1,)"
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let inner = trimmed
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim_end_matches(',')
+            .trim();
+        if let Ok(code) = inner.parse::<i32>() {
+            return Some(code);
+        }
+    }
+    // dbus-send: "... int32 0"
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("int32 ") {
+            if let Ok(code) = rest.trim().parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn call_gamemode_dbus_method(method: &str, pid: u32) -> Option<i32> {
+    let pid_str = pid.to_string();
+
+    if which_binary("busctl") {
+        if let Ok(out) = Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "com.feralinteractive.GameMode",
+                "/com/feralinteractive/GameMode",
+                "com.feralinteractive.GameMode",
+                method,
+                "i",
+                &pid_str,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(code) = parse_gamemode_dbus_reply(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+
+    if which_binary("gdbus") {
+        let full_method = format!("com.feralinteractive.GameMode.{}", method);
+        if let Ok(out) = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "com.feralinteractive.GameMode",
+                "--object-path",
+                "/com/feralinteractive/GameMode",
+                "--method",
+                &full_method,
+                &pid_str,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(code) = parse_gamemode_dbus_reply(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+
+    if which_binary("dbus-send") {
+        let full_method = format!("com.feralinteractive.GameMode.{}", method);
+        let arg = format!("int32:{}", pid);
+        if let Ok(out) = Command::new("dbus-send")
+            .args([
+                "--session",
+                "--type=method_call",
+                "--print-reply",
+                "--dest=com.feralinteractive.GameMode",
+                "/com/feralinteractive/GameMode",
+                &full_method,
+                &arg,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(code) = parse_gamemode_dbus_reply(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// RAII guard that keeps Feral GameMode active via user D-Bus for the lifetime of a launched game.
+///
+/// Why this is needed in addition to `gamemoderun`:
+/// Emulators with Linux file capabilities (e.g. Arch/AUR `pcsx2-qt` with `cap_net_admin,cap_net_raw=eip`)
+/// execute under kernel `AT_SECURE=1` + `dumpable=0`. As a result, `ld.so` silently ignores
+/// `LD_PRELOAD=libgamemodeauto.so.0` and `gamemoded` cannot read `/proc/<emu_pid>/exe`.
+/// Registering the unprivileged `gow-hub` launcher PID with `gamemoded` while the game is running
+/// guarantees GameMode (CPU governor, GPU performance mode, screensaver inhibit) activates for every
+/// game and deactivates immediately when the game closes.
+#[derive(Debug)]
+pub struct LinuxGameModeGuard {
+    #[cfg(target_os = "linux")]
+    registered_pid: Option<u32>,
+}
+
+impl LinuxGameModeGuard {
+    pub fn acquire(enabled: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if !enabled || !is_gamemode_available() {
+                return Self { registered_pid: None };
+            }
+            let self_pid = std::process::id();
+            match call_gamemode_dbus_method("RegisterGame", self_pid) {
+                Some(0) => {
+                    crate::log_info!("Feral GameMode D-Bus üzerinden aktifleştirildi (Launcher PID: {}).", self_pid);
+                    Self { registered_pid: Some(self_pid) }
+                }
+                Some(code) => {
+                    crate::log_warn!("Feral GameMode RegisterGame beklenmeyen kod döndürdü: {} (PID: {})", code, self_pid);
+                    Self { registered_pid: None }
+                }
+                None => {
+                    crate::log_warn!("Feral GameMode D-Bus kaydı yapılamadı (gamemoded veya D-Bus aracı erişilemiyor).");
+                    Self { registered_pid: None }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = enabled;
+            Self {}
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.registered_pid.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for LinuxGameModeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(pid) = self.registered_pid.take() {
+                let _ = call_gamemode_dbus_method("UnregisterGame", pid);
+                crate::log_info!("Feral GameMode devre dışı bırakıldı (Launcher PID: {}).", pid);
+            }
+        }
     }
 }
 
@@ -819,5 +999,25 @@ mod tests {
         let (title, desc) = gamemode_ui_labels();
         assert!(!title.is_empty());
         assert!(!desc.is_empty());
+    }
+
+    #[test]
+    fn test_parse_gamemode_dbus_reply() {
+        assert_eq!(parse_gamemode_dbus_reply("i 0\n"), Some(0));
+        assert_eq!(parse_gamemode_dbus_reply("i -1"), Some(-1));
+        assert_eq!(parse_gamemode_dbus_reply("(0,)\n"), Some(0));
+        assert_eq!(parse_gamemode_dbus_reply("(-1,)"), Some(-1));
+        assert_eq!(
+            parse_gamemode_dbus_reply("method return time=1.2 sender=:1.0 -> destination=:1.1\n   int32 0\n"),
+            Some(0)
+        );
+        assert_eq!(parse_gamemode_dbus_reply(""), None);
+        assert_eq!(parse_gamemode_dbus_reply("invalid"), None);
+    }
+
+    #[test]
+    fn test_linux_gamemode_guard_disabled_is_inactive() {
+        let guard = LinuxGameModeGuard::acquire(false);
+        assert!(!guard.is_active());
     }
 }

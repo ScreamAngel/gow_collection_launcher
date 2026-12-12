@@ -454,12 +454,16 @@ impl Ps3UpdateEngine {
             }
         }
 
+        packages.sort_by_key(|p| crate::param_sfo::parse_ps3_version_num(&p.version));
+
         let latest_ver = packages
             .last()
             .map(|p| p.version.clone())
             .unwrap_or_else(|| current_app_ver.to_string());
 
-        let is_available = !packages.is_empty() && latest_ver != current_app_ver;
+        let is_available = !packages.is_empty()
+            && crate::param_sfo::parse_ps3_version_num(&latest_ver)
+                > crate::param_sfo::parse_ps3_version_num(current_app_ver);
 
         Ok(GameUpdateInfo {
             title_id: title_id.to_string(),
@@ -510,18 +514,150 @@ impl Ps3UpdateEngine {
         }
     }
 
-    /// Silently installs a PKG file into RPCS3 with progress tracking and safety checks
+    /// Collects all candidate `RPCS3.log` paths across Linux and Windows (including portable RPCS3 installs).
+    pub fn collect_rpcs3_log_paths(rpcs3_bin: &str) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let cache_log = crate::platform::locate_rpcs3_cache_dir().join("RPCS3.log");
+        paths.push(cache_log);
+
+        let cfg_log = crate::platform::locate_rpcs3_config_dir().join("RPCS3.log");
+        if !paths.contains(&cfg_log) {
+            paths.push(cfg_log);
+        }
+
+        let bin_path = Path::new(rpcs3_bin);
+        if let Some(parent) = bin_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let portable_log = parent.join("RPCS3.log");
+                if !paths.contains(&portable_log) {
+                    paths.push(portable_log);
+                }
+            }
+        }
+        paths
+    }
+
+    /// Gracefully terminates a background RPCS3 installer process (SIGTERM first on Unix, then SIGKILL)
+    /// so RPCS3 can flush `dev_hdd0` and close `RPCS3.log` cleanly.
+    pub fn terminate_rpcs3_gracefully(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            let pid_str = child.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid_str]).status();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Checks whether a fresh `RPCS3.log` confirms installation of THIS specific PKG file / version.
+    /// Deliberately avoids matching generic Title IDs (`BCES01741`) so stale logs from earlier patches
+    /// (e.g. `01.05`) can never falsely complete a newer patch (e.g. `01.06`).
+    pub fn is_pkg_install_log_match(
+        log_content: &str,
+        pkg_filename: &str,
+        expected_version: Option<&str>,
+    ) -> bool {
+        let expected_ver_tag = expected_version
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!("version={}", v.trim()));
+
+        for line in log_content.lines() {
+            if !line.contains("Successfully installed") {
+                continue;
+            }
+            if !pkg_filename.is_empty() && line.contains(pkg_filename) {
+                return true;
+            }
+            if let Some(ref tag) = expected_ver_tag {
+                if line.contains(tag) {
+                    return true;
+                }
+            }
+            if pkg_filename.is_empty() && expected_ver_tag.is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Detects fatal or PKG-specific failure messages inside a fresh `RPCS3.log`.
+    pub fn detect_pkg_install_log_error(log_content: &str) -> Option<String> {
+        for line in log_content.lines() {
+            if line.contains("Failed to install")
+                || line.contains("Invalid PKG")
+                || line.contains("PKG file not found")
+                || line.contains("Corrupted PKG")
+                || line.contains("SIG: Thread terminated due to fatal error")
+            {
+                return Some(line.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Silently installs a PKG file into RPCS3 with default binary discovery.
+    #[allow(dead_code)]
     pub fn install_pkg(pkg_path: &Path) -> Result<(), String> {
-        if !pkg_path.exists() {
+        Self::install_pkg_with_options(pkg_path, None, None)
+    }
+
+    /// Installs a PKG file into RPCS3 with stale-log isolation, exact filename/version verification,
+    /// generous timeout (5 min for 650-950 MB patches), and graceful RPCS3 shutdown.
+    pub fn install_pkg_with_options(
+        pkg_path: &Path,
+        rpcs3_bin_override: Option<&str>,
+        expected_version: Option<&str>,
+    ) -> Result<(), String> {
+        if !pkg_path.is_file() {
             return Err(format!("Kurulacak PKG dosyası bulunamadı: {}", pkg_path.display()));
+        }
+
+        // Verify valid PS3 PKG header magic (`\x7fPKG`) before invoking RPCS3
+        if let Ok(mut f) = fs::File::open(pkg_path) {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_err() || &magic != b"\x7fPKG" {
+                return Err(format!(
+                    "İndirilen PKG dosyası bozuk veya eksik (geçersiz PKG imzası): {}",
+                    pkg_path.display()
+                ));
+            }
         }
 
         Self::ensure_rpcs3_memory_safety();
 
-        let log_path = crate::platform::locate_rpcs3_cache_dir().join("RPCS3.log");
-        let pkg_filename = pkg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
+        let rpcs3_bin = rpcs3_bin_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && (Path::new(s).is_file() || crate::platform::which_binary(s)))
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::platform::default_emulator_bin_str("rpcs3"));
 
+        let log_paths = Self::collect_rpcs3_log_paths(&rpcs3_bin);
+        let pkg_filename = pkg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        // CRITICAL FIX: Remove stale RPCS3.log files BEFORE spawning RPCS3 so we never read
+        // an old "Successfully installed ... 01.05.pkg" line and kill RPCS3 before 01.06 even starts!
+        for lp in &log_paths {
+            if lp.is_file() {
+                let _ = fs::remove_file(lp);
+            }
+        }
+
+        crate::log_info!(
+            "RPCS3 PKG kurulumu başlatılıyor: {} --installpkg {} (beklenen sürüm: {:?})",
+            rpcs3_bin,
+            pkg_path.display(),
+            expected_version
+        );
+
+        let launch_time = std::time::SystemTime::now();
         let mut child = Command::new(&rpcs3_bin)
             .arg("--installpkg")
             .arg(pkg_path)
@@ -529,54 +665,88 @@ impl Ps3UpdateEngine {
             .map_err(|e| format!("RPCS3 PKG kurulum komutu çalıştırılamadı ({}): {}", rpcs3_bin, e))?;
 
         let start_time = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(90);
+        // Large Ascension patches (01.06 = 655 MB, 01.08 = 675 MB, 01.09 = 950 MB) need ample unpack time
+        let timeout = std::time::Duration::from_secs(300);
 
         let mut success = false;
         let mut error_msg = String::new();
 
         while start_time.elapsed() < timeout {
-            // Check if process exited on its own
-            if let Ok(Some(status)) = child.try_wait() {
-                if status.success() {
-                    success = true;
-                } else {
-                    error_msg = format!("RPCS3 işlem çıkış kodu: {}", status);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+
+            // 1. Inspect fresh RPCS3.log files written after launch
+            let mut log_confirmed_success = false;
+            let mut log_confirmed_error: Option<String> = None;
+            for lp in &log_paths {
+                let is_fresh = fs::metadata(lp)
+                    .and_then(|m| m.modified())
+                    .map(|mt| mt + std::time::Duration::from_secs(1) >= launch_time)
+                    .unwrap_or(false);
+                if !is_fresh {
+                    continue;
                 }
+                if let Ok(log_content) = fs::read_to_string(lp) {
+                    if Self::is_pkg_install_log_match(&log_content, pkg_filename, expected_version) {
+                        log_confirmed_success = true;
+                        break;
+                    }
+                    if let Some(err_line) = Self::detect_pkg_install_log_error(&log_content) {
+                        log_confirmed_error = Some(err_line);
+                        break;
+                    }
+                }
+            }
+
+            if log_confirmed_success {
+                // Allow RPCS3 a brief moment to finish flushing dev_hdd0 buffers before closing
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                Self::terminate_rpcs3_gracefully(&mut child);
+                success = true;
                 break;
             }
 
-            // Read log to detect successful installation
-            if let Ok(log_content) = fs::read_to_string(&log_path) {
-                if log_content.contains("Successfully installed")
-                    && (pkg_filename.is_empty() || log_content.contains(pkg_filename) || log_content.contains("BCES01741") || log_content.contains("BCUS98232"))
-                {
-                    success = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-
-                if log_content.contains("SIG: Thread terminated due to fatal error")
-                    || log_content.contains("Failed to install")
-                {
-                    error_msg = "RPCS3 logunda kurulum hatası tespit edildi.".into();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
+            if let Some(err_line) = log_confirmed_error {
+                Self::terminate_rpcs3_gracefully(&mut child);
+                error_msg = format!("RPCS3 logunda kurulum hatası: {}", err_line);
+                break;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // 2. Check if RPCS3 exited on its own
+            if let Ok(Some(status)) = child.try_wait() {
+                // Re-check fresh logs once after exit
+                for lp in &log_paths {
+                    if let Ok(log_content) = fs::read_to_string(lp) {
+                        if Self::is_pkg_install_log_match(&log_content, pkg_filename, expected_version) {
+                            success = true;
+                            break;
+                        }
+                        if let Some(err_line) = Self::detect_pkg_install_log_error(&log_content) {
+                            error_msg = format!("RPCS3 kurulum hatası: {}", err_line);
+                            break;
+                        }
+                    }
+                }
+                if !success && error_msg.is_empty() {
+                    if status.success() {
+                        success = true;
+                    } else {
+                        error_msg = format!("RPCS3 işlem çıkış kodu: {}", status);
+                    }
+                }
+                break;
+            }
         }
 
         if success {
+            crate::log_info!("RPCS3 PKG kurulumu tamamlandı: {}", pkg_filename);
             Ok(())
         } else if !error_msg.is_empty() {
+            crate::log_error!("RPCS3 PKG kurulumu başarısız ({}): {}", pkg_filename, error_msg);
             Err(format!("PKG kurulumu başarısız: {}", error_msg))
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err("PKG kurulumu zaman aşımına uğradı (RPCS3 yanıt vermedi).".into())
+            Self::terminate_rpcs3_gracefully(&mut child);
+            crate::log_error!("RPCS3 PKG kurulumu zaman aşımına uğradı: {}", pkg_filename);
+            Err("PKG kurulumu zaman aşımına uğradı (RPCS3 5 dakika içinde yanıt vermedi).".into())
         }
     }
 }
@@ -636,5 +806,20 @@ mod tests {
 </titlepatch>"#;
 
         assert!(sample_xml.contains("01.12"));
+    }
+
+    #[test]
+    fn test_pkg_install_log_match_rejects_stale_version() {
+        let stale_log = "·S 0:00:02.914685 GUI: Successfully installed /home/user/.cache/rpcs3/updates/BCES01741_01.05.pkg (title_id=BCES01741, title=God of War: Ascension™ (EU), version=01.05).";
+        assert!(
+            !Ps3UpdateEngine::is_pkg_install_log_match(stale_log, "BCES01741_01.06.pkg", Some("01.06")),
+            "Stale 01.05 log MUST NOT match 01.06 installation!"
+        );
+
+        let fresh_log = "·S 0:00:18.402100 GUI: Successfully installed /home/user/.cache/rpcs3/updates/BCES01741_01.06.pkg (title_id=BCES01741, title=God of War: Ascension™ (EU), version=01.06).";
+        assert!(
+            Ps3UpdateEngine::is_pkg_install_log_match(fresh_log, "BCES01741_01.06.pkg", Some("01.06")),
+            "Fresh 01.06 log must match 01.06 installation"
+        );
     }
 }

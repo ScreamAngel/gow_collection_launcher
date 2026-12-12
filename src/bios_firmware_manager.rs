@@ -505,16 +505,48 @@ impl BiosFirmwareManager {
     }
 
     /// Silently installs a PS3UPDAT.PUP into RPCS3
+    #[allow(dead_code)]
     pub fn install_firmware_pup(pup_path: &Path) -> Result<(), String> {
-        if !pup_path.exists() {
+        Self::install_firmware_pup_with_bin(pup_path, None)
+    }
+
+    /// Silently installs a PS3UPDAT.PUP into RPCS3 with stale-log isolation and clean exit handling
+    pub fn install_firmware_pup_with_bin(
+        pup_path: &Path,
+        rpcs3_bin_override: Option<&str>,
+    ) -> Result<(), String> {
+        if !pup_path.is_file() {
             return Err(format!("Firmware dosyası (.PUP) bulunamadı: {}", pup_path.display()));
+        }
+
+        // Verify Sony PS3 PUP header magic (`SCEUF\0`)
+        if let Ok(mut f) = fs::File::open(pup_path) {
+            use std::io::Read;
+            let mut magic = [0u8; 5];
+            if f.read_exact(&mut magic).is_err() || &magic != b"SCEUF" {
+                return Err(format!(
+                    "Geçersiz veya bozuk PS3UPDAT.PUP dosyası (SCEUF başlığı yok): {}",
+                    pup_path.display()
+                ));
+            }
         }
 
         crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
 
-        let log_path = crate::platform::locate_rpcs3_cache_dir().join("RPCS3.log");
-        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
+        let rpcs3_bin = rpcs3_bin_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && (Path::new(s).is_file() || crate::platform::which_binary(s)))
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::platform::default_emulator_bin_str("rpcs3"));
 
+        let log_paths = crate::rpcs3_config::Ps3UpdateEngine::collect_rpcs3_log_paths(&rpcs3_bin);
+        for lp in &log_paths {
+            if lp.is_file() {
+                let _ = fs::remove_file(lp);
+            }
+        }
+
+        let launch_time = std::time::SystemTime::now();
         let mut child = Command::new(&rpcs3_bin)
             .arg("--installfw")
             .arg(pup_path)
@@ -522,12 +554,56 @@ impl BiosFirmwareManager {
             .map_err(|e| format!("RPCS3 firmware kurulumu başlatılamadı ({}): {}", rpcs3_bin, e))?;
 
         let start_time = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(120);
+        let timeout = std::time::Duration::from_secs(240);
 
         let mut success = false;
         let mut error_msg = String::new();
 
         while start_time.elapsed() < timeout {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+
+            let mut log_success = false;
+            let mut log_error: Option<String> = None;
+            for lp in &log_paths {
+                let is_fresh = fs::metadata(lp)
+                    .and_then(|m| m.modified())
+                    .map(|mt| mt + std::time::Duration::from_secs(1) >= launch_time)
+                    .unwrap_or(false);
+                if !is_fresh {
+                    continue;
+                }
+                if let Ok(log_content) = std::fs::read_to_string(lp) {
+                    if log_content.contains("Successfully installed firmware")
+                        || log_content.contains("Firmware installed successfully")
+                        || log_content.contains("Firmware successfully installed")
+                        || log_content.contains("Installed firmware version")
+                    {
+                        log_success = true;
+                        break;
+                    }
+
+                    if log_content.contains("Failed to install firmware")
+                        || log_content.contains("SIG: Thread terminated due to fatal error")
+                    {
+                        log_error = Some("RPCS3 firmware kurulumunda hata tespit edildi.".into());
+                        break;
+                    }
+                }
+            }
+
+            if log_success {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                crate::rpcs3_config::Ps3UpdateEngine::terminate_rpcs3_gracefully(&mut child);
+                success = true;
+                break;
+            }
+
+            if let Some(err) = log_error {
+                crate::rpcs3_config::Ps3UpdateEngine::terminate_rpcs3_gracefully(&mut child);
+                error_msg = err;
+                break;
+            }
+
             if let Ok(Some(status)) = child.try_wait() {
                 if status.success() {
                     success = true;
@@ -536,27 +612,6 @@ impl BiosFirmwareManager {
                 }
                 break;
             }
-
-            if let Ok(log_content) = std::fs::read_to_string(&log_path) {
-                if log_content.contains("Successfully installed firmware")
-                    || log_content.contains("Firmware installed successfully")
-                    || log_content.contains("Installed firmware version")
-                {
-                    success = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-
-                if log_content.contains("SIG: Thread terminated due to fatal error") {
-                    error_msg = "RPCS3 fatal error ile çöktü.".into();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-
-            std::thread::sleep(std::time::Duration::from_millis(500));
         }
 
         if success {
@@ -564,8 +619,7 @@ impl BiosFirmwareManager {
         } else if !error_msg.is_empty() {
             Err(format!("Firmware kurulumu başarısız: {}", error_msg))
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::rpcs3_config::Ps3UpdateEngine::terminate_rpcs3_gracefully(&mut child);
             Err("Firmware kurulumu zaman aşımına uğradı.".into())
         }
     }

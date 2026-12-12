@@ -9,7 +9,7 @@ use crate::ps4_ui::{Ps4Dashboard, Ps4Theme};
 use crate::scanner::scan_available_emulators;
 use crate::shader_splash::{ShaderSplashOverlay, ShaderSplashState};
 use crate::textures::TextureStore;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Pos2, Rect, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -34,16 +34,47 @@ impl BgFadeManager {
         }
     }
 
+    /// Maps carousel indices to their visual background group so cards sharing
+    /// the exact same background (0: Güncellemeleri Denetle, 1: BIOS & Firmware)
+    /// switch seamlessly without fading to black.
+    pub fn background_group(index: usize) -> usize {
+        match index {
+            0 | 1 => 0,
+            other => other,
+        }
+    }
+
     pub fn set_target(&mut self, new_target: usize) {
-        if self.target_index != new_target {
-            self.target_index = new_target;
-            self.is_fading = true;
-            if self.progress >= 0.5 {
-                // If we were fading in, smoothly reverse back toward black
-                self.progress = 1.0 - self.progress;
-            } else if self.progress == 0.0 {
-                self.progress = 0.0;
+        if self.target_index == new_target {
+            return;
+        }
+
+        let same_target_bg =
+            Self::background_group(self.target_index) == Self::background_group(new_target);
+        let same_displayed_bg =
+            Self::background_group(self.displayed_index) == Self::background_group(new_target);
+
+        self.target_index = new_target;
+
+        if same_target_bg {
+            if !self.is_fading {
+                self.displayed_index = new_target;
             }
+            return;
+        }
+
+        if same_displayed_bg && self.is_fading && self.progress < 0.5 {
+            self.displayed_index = new_target;
+            self.progress = 1.0 - self.progress;
+            return;
+        }
+
+        self.is_fading = true;
+        if self.progress >= 0.5 {
+            // If we were fading in, smoothly reverse back toward black
+            self.progress = 1.0 - self.progress;
+        } else if self.progress == 0.0 {
+            self.progress = 0.0;
         }
     }
 
@@ -90,6 +121,8 @@ pub struct RunningProcessInfo {
     #[allow(dead_code)]
     pub game_id: String,
     pub start_time: Instant,
+    #[allow(dead_code)]
+    pub gamemode_guard: crate::platform::LinuxGameModeGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +182,16 @@ pub struct LauncherHubApp {
     pub status_msg: Option<(String, bool)>,
     pub should_exit: bool,
     pub initial_display_mode_applied: bool,
+    pub pending_display_mode_sync: bool,
+    pub pending_fullscreen_restore_until: Option<Instant>,
+    pub last_fullscreen_restore_attempt: Option<Instant>,
+    pub was_window_focused: bool,
     // Smooth animation states
     pub start_time: Instant,
     pub anim_scroll_x: f32,
     pub current_card_scale: Vec<f32>,
+    pub game_transition: crate::ps4_ui::GameTransitionAnim,
+    pub startup_intro: crate::ps4_ui::StartupIntroAnim,
 
     // Top Hub Management & Utility Drawer
     pub top_hub_open: bool,
@@ -279,26 +318,31 @@ impl LauncherHubApp {
         } else {
             0
         };
-        let bg_fade = BgFadeManager::new(selected_index);
+        let startup_intro = crate::ps4_ui::StartupIntroAnim::new(config.startup_intro_enabled);
+        let bg_fade = if startup_intro.full_boot_mode {
+            BgFadeManager::new(0)
+        } else {
+            BgFadeManager::new(selected_index)
+        };
 
-        let mut audio = AudioEngine::new(
+        let mut audio = AudioEngine::new_with_autoplay(
             base_dir.clone(),
             config.sound_effects_enabled,
             config.music_enabled,
             config.sfx_volume,
             config.music_volume,
+            !startup_intro.full_boot_mode,
         );
 
-        // Start with calm menu music
-        if audio.music_enabled {
+        // Ensure menu BGM does NOT play during the black logo/legal boot screens;
+        // when logo/legal intro is disabled, BGM starts right away on the main screen.
+        if audio.music_enabled && !startup_intro.full_boot_mode {
             audio.play_calm_menu();
         }
 
         let total_items = games.len() + 3; // Card 0: Güncelleme, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
-        let mut current_card_scale = vec![0.90; total_items];
-        if selected_index < current_card_scale.len() {
-            current_card_scale[selected_index] = 1.15;
-        }
+        // Start all cards uniform so the startup CardIntro grows all cards equally before popping the selected card!
+        let current_card_scale = vec![0.90; total_items];
 
         let hardware = HardwareProfile::detect();
         let discord_rpc = DiscordRpcService::new();
@@ -405,6 +449,12 @@ impl LauncherHubApp {
             hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             listening_key_target: None,
             initial_display_mode_applied: false,
+            pending_display_mode_sync: false,
+            pending_fullscreen_restore_until: None,
+            last_fullscreen_restore_attempt: None,
+            was_window_focused: false,
+            game_transition: crate::ps4_ui::GameTransitionAnim::new(),
+            startup_intro,
             import_in_progress: false,
             import_source_path: crate::gow3_importer::Gow3Importer::get_best_source(&base_dir).map(|i| i.path),
             import_rx: None,
@@ -465,25 +515,129 @@ impl LauncherHubApp {
         app
     }
 
-    fn handle_keyboard_inputs(&mut self, ctx: &egui::Context) {
-        // Global F11 or Alt+Enter to toggle Fullscreen / Windowed display mode
-        if self.listening_key_target.is_none() {
-            let toggle_fs = ctx.input(|i| i.key_pressed(egui::Key::F11) || (i.modifiers.alt && i.key_pressed(egui::Key::Enter)));
-            if toggle_fs {
-                let want_fs = self.config.display_mode != "Tam Ekran";
-                self.config.display_mode = if want_fs { "Tam Ekran".to_string() } else { "Pencereli".to_string() };
-                let _ = self.config.save(&self.base_dir);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fs));
-                if !want_fs {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
-                }
-                self.audio.play_confirm();
-                self.status_msg = Some((
-                    format!("Görüntüleme modu '{}' olarak değiştirildi.", self.config.display_mode),
-                    false,
-                ));
+    fn apply_display_mode_viewport(&self, ctx: &egui::Context) {
+        let want_fullscreen = self.config.display_mode == "Tam Ekran";
+        if want_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+        }
+    }
+
+    pub fn set_display_mode(&mut self, mode: &str, ctx: Option<&egui::Context>) {
+        let want_fullscreen = mode == "Tam Ekran";
+        self.config.display_mode = if want_fullscreen {
+            "Tam Ekran".to_string()
+        } else {
+            "Pencereli".to_string()
+        };
+        let _ = self.config.save(&self.base_dir);
+        self.pending_display_mode_sync = true;
+        if want_fullscreen {
+            self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(800));
+            self.last_fullscreen_restore_attempt = None;
+        } else {
+            self.pending_fullscreen_restore_until = None;
+            self.last_fullscreen_restore_attempt = None;
+        }
+        if let Some(c) = ctx {
+            self.apply_display_mode_viewport(c);
+            self.pending_display_mode_sync = false;
+            if want_fullscreen {
+                self.last_fullscreen_restore_attempt = Some(Instant::now());
             }
         }
+    }
+
+    fn arm_fullscreen_restore_after_game(&mut self, ctx: &egui::Context) {
+        if self.config.display_mode == "Tam Ekran" {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            self.last_fullscreen_restore_attempt = Some(Instant::now());
+            crate::log_info!("Oyun kapandı: Launcher tam ekran modu geri yükleniyor.");
+        }
+    }
+
+    /// Enforces that when "Tam Ekran" is configured, the launcher NEVER drops into windowed mode.
+    /// - When another app/game/folder/browser is in front (unfocused), we NEVER steal focus or cover it,
+    ///   while still keeping our background window borderless & full-monitor-sized if the WM shrank it.
+    /// - Whenever the launcher has focus (or regains focus), we ensure true WM Fullscreen stays active.
+    fn enforce_fullscreen_policy(&mut self, ctx: &egui::Context, allow_wm_fullscreen: bool) {
+        if self.config.display_mode != "Tam Ekran" {
+            self.pending_fullscreen_restore_until = None;
+            self.was_window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+            return;
+        }
+
+        let (is_focused, is_fullscreen, monitor_size, inner_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.focused.unwrap_or(false),
+                vp.fullscreen,
+                vp.monitor_size,
+                vp.inner_rect,
+            )
+        });
+
+        let focus_just_returned = !self.was_window_focused && is_focused;
+
+        if is_fullscreen == Some(true) {
+            self.pending_fullscreen_restore_until = None;
+        } else if is_focused && allow_wm_fullscreen {
+            let cooldown_ready = self
+                .last_fullscreen_restore_attempt
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+                .unwrap_or(true);
+            if focus_just_returned || cooldown_ready {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.last_fullscreen_restore_attempt = Some(Instant::now());
+                self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(800));
+            }
+        } else if !is_focused || !allow_wm_fullscreen {
+            // Another window (game, folder, browser, file dialog) is in front or active:
+            // DO NOT steal focus, just prevent the window from shrinking into a windowed box.
+            let shrank_below_monitor = match (monitor_size, inner_rect) {
+                (Some(mon), Some(rect)) => {
+                    rect.width() < mon.x * 0.95 || rect.height() < mon.y * 0.92
+                }
+                _ => false,
+            };
+            let cooldown_ready = self
+                .last_fullscreen_restore_attempt
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                .unwrap_or(true);
+            if shrank_below_monitor && cooldown_ready {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                if let Some(mon) = monitor_size {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(mon));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                self.last_fullscreen_restore_attempt = Some(Instant::now());
+            }
+        }
+
+        if let Some(until) = self.pending_fullscreen_restore_until {
+            if Instant::now() >= until {
+                self.pending_fullscreen_restore_until = None;
+            }
+        }
+
+        self.was_window_focused = is_focused;
+    }
+
+    fn handle_keyboard_inputs(&mut self, ctx: &egui::Context) {
+        // Note: Display mode only changes when explicitly selected from Top Hub settings
+        // so accidental hotkeys never drop the launcher out of Fullscreen.
 
         // If listening for a key rebind target
         if let Some(target) = self.listening_key_target.clone() {
@@ -735,9 +889,13 @@ impl LauncherHubApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
-                if self.top_hub_focus_idx + 1 <= 9 {
+                if self.top_hub_focus_idx + 1 <= 10 {
                     self.top_hub_focus_idx += 1;
-                    self.top_hub_focus_col = 0;
+                    self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
+                        if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
+                    } else {
+                        0
+                    };
                     self.audio.play_nav();
                 }
                 return;
@@ -745,7 +903,11 @@ impl LauncherHubApp {
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
                 if self.top_hub_focus_idx > 0 {
                     self.top_hub_focus_idx -= 1;
-                    self.top_hub_focus_col = 0;
+                    self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
+                        if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
+                    } else {
+                        0
+                    };
                     self.audio.play_nav();
                 } else {
                     self.top_hub_open = false;
@@ -996,7 +1158,16 @@ impl LauncherHubApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn handle_gamepad_inputs(&mut self, actions: &[crate::gamepad::GamepadNavAction]) {
+        self.handle_gamepad_inputs_with_ctx(actions, None);
+    }
+
+    pub fn handle_gamepad_inputs_with_ctx(
+        &mut self,
+        actions: &[crate::gamepad::GamepadNavAction],
+        ctx: Option<&egui::Context>,
+    ) {
         for action in actions {
             match action {
                 crate::gamepad::GamepadNavAction::Cancel => {
@@ -1253,7 +1424,11 @@ impl LauncherHubApp {
                     if self.top_hub_open {
                         if self.top_hub_focus_idx > 0 {
                             self.top_hub_focus_idx -= 1;
-                            self.top_hub_focus_col = 0;
+                            self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
+                                if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
+                            } else {
+                                0
+                            };
                             self.audio.play_nav();
                         }
                     } else if self.bios_hub_open {
@@ -1307,9 +1482,13 @@ impl LauncherHubApp {
                 }
                 crate::gamepad::GamepadNavAction::Down => {
                     if self.top_hub_open {
-                        if self.top_hub_focus_idx + 1 < 10 {
+                        if self.top_hub_focus_idx + 1 < 11 {
                             self.top_hub_focus_idx += 1;
-                            self.top_hub_focus_col = 0;
+                            self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
+                                if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
+                            } else {
+                                0
+                            };
                             self.audio.play_nav();
                         }
                     } else if self.bios_hub_open {
@@ -1371,7 +1550,7 @@ impl LauncherHubApp {
                 }
                 crate::gamepad::GamepadNavAction::Confirm => {
                     if self.top_hub_open {
-                        self.activate_current_top_hub_item(None);
+                        self.activate_current_top_hub_item(ctx);
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::LeftTabs {
                             self.bios_focus_pane = HubFocusPane::RightContent;
@@ -1663,11 +1842,15 @@ impl LauncherHubApp {
     }
 
     pub fn launch_selected(&mut self) {
+        if self.game_transition.is_launching_or_running() || self.running_game.is_some() {
+            return;
+        }
+
         if self.selected_index == 0 {
             // Check for Updates action
             self.audio.play_confirm();
             self.status_msg = Some((
-                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.3 — God of War Collection)".to_string(),
+                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.4 — God of War Collection)".to_string(),
                 false,
             ));
             return;
@@ -1702,15 +1885,18 @@ impl LauncherHubApp {
                 return;
             }
 
-            if game.id == "gow3" {
-                // Launch through Shader compilation splash screen!
-                self.audio.play_launch();
-                self.shader_splash.start(1920);
-                self.pending_launch_game = Some(game_idx);
-                return;
-            }
+            // Close any open drawers/modals so the card launch animation plays cleanly on the carousel
+            self.hub_open = false;
+            self.top_hub_open = false;
+            self.bios_hub_open = false;
+            self.requirements_hub_open = false;
+            self.open_settings = false;
+            self.open_story = false;
+            self.open_trophies = false;
+            self.open_bios_firmware_modal = false;
 
-            self.execute_game_launch(game_idx);
+            self.audio.play_launch();
+            self.game_transition.start_launch(game_idx);
         }
     }
 
@@ -1720,11 +1906,20 @@ impl LauncherHubApp {
                 crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
             }
             let cfg = self.config.games.entry(game.id.to_string()).or_default();
-            self.audio.play_launch();
+            if !self.game_transition.is_launching() {
+                self.audio.play_launch();
+            }
             match game.launch(cfg, &self.base_dir) {
                 Ok(child) => {
                     self.audio.pause_bgm();
-                    let gamemode_active = cfg.gamemode_enabled && crate::platform::is_gamemode_available();
+                    self.pending_fullscreen_restore_until = None;
+                    self.last_fullscreen_restore_attempt = None;
+                    let gamemode_guard = crate::platform::LinuxGameModeGuard::acquire(cfg.gamemode_enabled);
+                    let gamemode_active = if crate::platform::is_windows() {
+                        cfg.gamemode_enabled
+                    } else {
+                        cfg.gamemode_enabled && (gamemode_guard.is_active() || crate::platform::is_gamemode_available())
+                    };
                     let gm_note = if gamemode_active {
                         if crate::platform::is_windows() {
                             " (⚡ Windows Yüksek Performans Modu aktif)"
@@ -1734,7 +1929,7 @@ impl LauncherHubApp {
                     } else {
                         ""
                     };
-                    self.status_msg = Some((format!("{} başlatıldı! Arka plan performansı için döngüler donduruldu (%0 Tasarruf).{}", game.title, gm_note), false));
+                    self.status_msg = Some((format!("{} başlatıldı!{}", game.title, gm_note), false));
                     let engine_name = match game.id {
                         "gow1" | "gow2" => "PCSX2 Emülatörü",
                         "gow_coo" | "gow_gos" => "PPSSPP Emülatörü",
@@ -1748,9 +1943,19 @@ impl LauncherHubApp {
                         game_title: game.title.to_string(),
                         game_id: game.id.to_string(),
                         start_time: Instant::now(),
+                        gamemode_guard,
                     });
+                    if self.game_transition.is_launching() {
+                        self.game_transition.process_spawned = true;
+                    } else {
+                        self.game_transition.enter_running();
+                    }
                 }
                 Err(e) => {
+                    if self.game_transition.is_launching() {
+                        self.game_transition.start_return();
+                    }
+                    self.audio.play_back();
                     self.status_msg = Some((e, true));
                 }
             }
@@ -3428,18 +3633,22 @@ impl LauncherHubApp {
                 self.bios_hub_open = true;
             }
             8 => {
-                let want_fullscreen = self.top_hub_focus_col == 1;
-                self.config.display_mode = if want_fullscreen { "Tam Ekran".to_string() } else { "Pencereli".to_string() };
-                let _ = self.config.save(&self.base_dir);
-                if let Some(c) = ctx {
-                    c.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fullscreen));
-                    if !want_fullscreen {
-                        c.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
-                    }
-                }
+                let mode = if self.top_hub_focus_col == 1 { "Tam Ekran" } else { "Pencereli" };
+                self.set_display_mode(mode, ctx);
                 self.status_msg = Some((format!("Görüntüleme modu '{}' olarak ayarlandı.", self.config.display_mode), false));
             }
             9 => {
+                self.config.startup_intro_enabled = !self.config.startup_intro_enabled;
+                let _ = self.config.save(&self.base_dir);
+                self.status_msg = Some((
+                    format!(
+                        "Açılış animasyonu {}.",
+                        if self.config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
+                    ),
+                    false,
+                ));
+            }
+            10 => {
                 self.top_hub_open = false;
             }
             _ => {}
@@ -3718,63 +3927,105 @@ impl LauncherHubApp {
         self.fw_task_msg = "Sony CDN sunucusuna bağlanılıyor...".to_string();
 
         let tx = self.fw_task_tx.clone();
+        let rpcs3_bin_override = self
+            .config
+            .games
+            .get("gow_a")
+            .map(|g| g.emulator_bin.clone())
+            .filter(|s| !s.trim().is_empty());
+
         std::thread::spawn(move || {
             let cache_dir = crate::platform::locate_rpcs3_cache_dir();
             let _ = std::fs::create_dir_all(&cache_dir);
             let dest_file = cache_dir.join("PS3UPDAT.PUP");
+            let part_file = cache_dir.join("PS3UPDAT.PUP.part");
 
             let url = crate::bios_firmware_manager::BiosFirmwareManager::get_official_firmware_url();
             let total_bytes: u64 = 206_197_916; // ~196.6 MB
 
-            crate::log_info!("PS3 Firmware indiriliyor: {} -> {}", url, dest_file.display());
+            // Reuse existing valid PS3UPDAT.PUP if already downloaded cleanly
+            let has_valid_cached = dest_file.is_file()
+                && std::fs::metadata(&dest_file).map(|m| m.len() > 150_000_000).unwrap_or(false)
+                && std::fs::File::open(&dest_file)
+                    .ok()
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut magic = [0u8; 5];
+                        f.read_exact(&mut magic).ok().map(|_| &magic == b"SCEUF")
+                    })
+                    .unwrap_or(false);
 
-            let mut curl_cmd = std::process::Command::new("curl");
-            crate::platform::hide_console_window(&mut curl_cmd);
-            let mut child = match curl_cmd
-                .args(["-L", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), url])
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
-                    return;
-                }
-            };
+            if !has_valid_cached {
+                let _ = std::fs::remove_file(&part_file);
+                crate::log_info!("PS3 Firmware indiriliyor: {} -> {}", url, part_file.display());
 
-            // Monitor download progress
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                let cur_size = std::fs::metadata(&dest_file).map(|m| m.len()).unwrap_or(0);
-                let pct = (cur_size as f32 / total_bytes as f32 * 100.0).clamp(0.0, 99.0);
-                let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
-                let total_mb = total_bytes as f32 / (1024.0 * 1024.0);
-
-                let _ = tx.send(HubTaskProgress::Progress {
-                    percent: pct,
-                    msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
-                });
-
-                if let Ok(Some(status)) = child.try_wait() {
-                    if status.success() && dest_file.is_file() {
-                        let _ = tx.send(HubTaskProgress::Progress {
-                            percent: 100.0,
-                            msg: "İndirme tamamlandı! RPCS3'e kuruluyor (rpcs3 --installfw)...".into(),
-                        });
-
-                        match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup(&dest_file) {
-                            Ok(_) => {
-                                let _ = tx.send(HubTaskProgress::Complete(
-                                    "PlayStation 3 Firmware 4.91 başarıyla kuruldu ve RPCS3'e entegre edildi!".into(),
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(HubTaskProgress::Error(format!("Firmware RPCS3'e kurulamadı: {}", e)));
-                            }
-                        }
-                    } else {
-                        let _ = tx.send(HubTaskProgress::Error("Firmware indirme işlemi başarısız oldu.".into()));
+                let mut curl_cmd = std::process::Command::new("curl");
+                crate::platform::hide_console_window(&mut curl_cmd);
+                let mut child = match curl_cmd
+                    .args(["-L", "-f", "-s", "-o", part_file.to_str().unwrap_or(""), url])
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
+                        return;
                     }
-                    break;
+                };
+
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let cur_size = std::fs::metadata(&part_file).map(|m| m.len()).unwrap_or(0);
+                    let pct = (cur_size as f32 / total_bytes as f32 * 100.0).clamp(0.0, 99.0);
+                    let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
+                    let total_mb = total_bytes as f32 / (1024.0 * 1024.0);
+
+                    let _ = tx.send(HubTaskProgress::Progress {
+                        percent: pct,
+                        msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
+                    });
+
+                    if let Ok(Some(status)) = child.try_wait() {
+                        if status.success() && part_file.is_file() {
+                            if let Err(e) = std::fs::rename(&part_file, &dest_file) {
+                                let _ = std::fs::copy(&part_file, &dest_file);
+                                let _ = std::fs::remove_file(&part_file);
+                                crate::log_info!("PUP rename fallback ({}): {}", dest_file.display(), e);
+                            }
+                            break;
+                        } else {
+                            let _ = std::fs::remove_file(&part_file);
+                            let _ = tx.send(HubTaskProgress::Error("Firmware indirme işlemi başarısız oldu.".into()));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                crate::log_info!("Önbellekteki geçerli PS3UPDAT.PUP yeniden kullanılıyor: {}", dest_file.display());
+            }
+
+            let _ = tx.send(HubTaskProgress::Progress {
+                percent: 100.0,
+                msg: "İndirme tamamlandı! RPCS3'e kuruluyor (rpcs3 --installfw)...".into(),
+            });
+
+            match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup_with_bin(
+                &dest_file,
+                rpcs3_bin_override.as_deref(),
+            ) {
+                Ok(_) => {
+                    let fw_info = crate::bios_firmware_manager::BiosFirmwareManager::detect_ps3_firmware();
+                    let ver_label = if fw_info.is_installed {
+                        fw_info.version_str
+                    } else {
+                        "resmi sürüm".to_string()
+                    };
+                    let _ = tx.send(HubTaskProgress::Complete(format!(
+                        "PlayStation 3 Firmware ({}) başarıyla kuruldu ve RPCS3'e entegre edildi!",
+                        ver_label
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(HubTaskProgress::Error(format!("Firmware RPCS3'e kurulamadı: {}", e)));
                 }
             }
         });
@@ -3791,8 +4042,18 @@ impl LauncherHubApp {
         self.fw_task_msg = format!("RPCS3'e enjekte ediliyor: {}", pup_path.file_name().unwrap_or_default().to_string_lossy());
 
         let tx = self.fw_task_tx.clone();
+        let rpcs3_bin_override = self
+            .config
+            .games
+            .get("gow_a")
+            .map(|g| g.emulator_bin.clone())
+            .filter(|s| !s.trim().is_empty());
+
         std::thread::spawn(move || {
-            match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup(&pup_path) {
+            match crate::bios_firmware_manager::BiosFirmwareManager::install_firmware_pup_with_bin(
+                &pup_path,
+                rpcs3_bin_override.as_deref(),
+            ) {
                 Ok(_) => {
                     let _ = tx.send(HubTaskProgress::Complete("Yerel PlayStation 3 Firmware başarıyla kuruldu!".into()));
                 }
@@ -3834,63 +4095,116 @@ impl LauncherHubApp {
 
         let tx = self.pkg_task_tx.clone();
         let title_id = self.ascension_sfo.as_ref().map(|s| s.title_id.clone()).unwrap_or_else(|| "BCES01741".into());
+        let rpcs3_bin_override = self
+            .config
+            .games
+            .get("gow_a")
+            .map(|g| g.emulator_bin.clone())
+            .filter(|s| !s.trim().is_empty());
 
         std::thread::spawn(move || {
             let cache_dir = crate::platform::locate_rpcs3_cache_dir().join("updates");
             let _ = std::fs::create_dir_all(&cache_dir);
             let dest_file = cache_dir.join(format!("{}_{}.pkg", title_id, pkg_ver));
+            let part_file = cache_dir.join(format!("{}_{}.pkg.part", title_id, pkg_ver));
 
             let total_size = if total_bytes > 0 { total_bytes } else { 50_000_000 };
 
-            crate::log_info!("PKG güncellemesi indiriliyor: {} -> {}", pkg_url, dest_file.display());
+            // Check if exact, valid PKG is already cached on disk (avoids re-downloading 655-950 MB!)
+            let is_cached_valid = dest_file.is_file()
+                && (total_bytes == 0 || std::fs::metadata(&dest_file).map(|m| m.len() == total_bytes).unwrap_or(false))
+                && std::fs::File::open(&dest_file)
+                    .ok()
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut magic = [0u8; 4];
+                        f.read_exact(&mut magic).ok().map(|_| &magic == b"\x7fPKG")
+                    })
+                    .unwrap_or(false);
 
-            let mut curl_cmd = std::process::Command::new("curl");
-            crate::platform::hide_console_window(&mut curl_cmd);
-            let mut child = match curl_cmd
-                .args(["-L", "-k", "-f", "-s", "-o", dest_file.to_str().unwrap_or(""), &pkg_url])
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
-                    return;
-                }
-            };
+            if !is_cached_valid {
+                let _ = std::fs::remove_file(&part_file);
+                crate::log_info!("PKG güncellemesi indiriliyor: {} -> {}", pkg_url, part_file.display());
 
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                let cur_size = std::fs::metadata(&dest_file).map(|m| m.len()).unwrap_or(0);
-                let pct = (cur_size as f32 / total_size as f32 * 100.0).clamp(0.0, 99.0);
-                let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
-                let total_mb = total_size as f32 / (1024.0 * 1024.0);
-
-                let _ = tx.send(HubTaskProgress::Progress {
-                    percent: pct,
-                    msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
-                });
-
-                if let Ok(Some(status)) = child.try_wait() {
-                    if status.success() && dest_file.is_file() {
-                        let _ = tx.send(HubTaskProgress::Progress {
-                            percent: 100.0,
-                            msg: "PKG indirildi! RPCS3'e kuruluyor (rpcs3 --installpkg)...".into(),
-                        });
-
-                        match crate::rpcs3_config::Ps3UpdateEngine::install_pkg(&dest_file) {
-                            Ok(_) => {
-                                let _ = tx.send(HubTaskProgress::Complete(format!(
-                                    "God of War: Ascension v{} güncellemesi başarıyla kuruldu!",
-                                    pkg_ver
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(HubTaskProgress::Error(format!("PKG RPCS3'e kurulamadı: {}", e)));
-                            }
-                        }
-                    } else {
-                        let _ = tx.send(HubTaskProgress::Error("PKG indirme işlemi başarısız oldu.".into()));
+                let mut curl_cmd = std::process::Command::new("curl");
+                crate::platform::hide_console_window(&mut curl_cmd);
+                let mut child = match curl_cmd
+                    .args(["-L", "-k", "-f", "-s", "-o", part_file.to_str().unwrap_or(""), &pkg_url])
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(HubTaskProgress::Error(format!("curl başlatılamadı: {}", e)));
+                        return;
                     }
-                    break;
+                };
+
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let cur_size = std::fs::metadata(&part_file).map(|m| m.len()).unwrap_or(0);
+                    let pct = (cur_size as f32 / total_size as f32 * 100.0).clamp(0.0, 99.0);
+                    let cur_mb = cur_size as f32 / (1024.0 * 1024.0);
+                    let total_mb = total_size as f32 / (1024.0 * 1024.0);
+
+                    let _ = tx.send(HubTaskProgress::Progress {
+                        percent: pct,
+                        msg: format!("{:.1} MB / {:.1} MB (%{:.0})", cur_mb, total_mb, pct),
+                    });
+
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let final_size = std::fs::metadata(&part_file).map(|m| m.len()).unwrap_or(0);
+                        let size_ok = total_bytes == 0 || final_size == total_bytes;
+                        if status.success() && part_file.is_file() && final_size > 1024 && size_ok {
+                            if let Err(e) = std::fs::rename(&part_file, &dest_file) {
+                                let _ = std::fs::copy(&part_file, &dest_file);
+                                let _ = std::fs::remove_file(&part_file);
+                                crate::log_info!("PKG rename fallback ({}): {}", dest_file.display(), e);
+                            }
+                            break;
+                        } else {
+                            let _ = std::fs::remove_file(&part_file);
+                            let msg = if !size_ok {
+                                format!(
+                                    "PKG eksik indirildi ({} / {} bayt). Lütfen tekrar deneyin.",
+                                    final_size, total_bytes
+                                )
+                            } else {
+                                format!("PKG indirme işlemi başarısız oldu (curl çıkış kodu: {}).", status)
+                            };
+                            let _ = tx.send(HubTaskProgress::Error(msg));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                crate::log_info!(
+                    "Önbellekteki doğrulanmış PKG yeniden kullanılıyor: {} ({} bayt)",
+                    dest_file.display(),
+                    total_bytes
+                );
+            }
+
+            let _ = tx.send(HubTaskProgress::Progress {
+                percent: 100.0,
+                msg: format!(
+                    "PKG v{} hazır! RPCS3'e kuruluyor (büyük paketlerde 1-3 dk sürebilir)...",
+                    pkg_ver
+                ),
+            });
+
+            match crate::rpcs3_config::Ps3UpdateEngine::install_pkg_with_options(
+                &dest_file,
+                rpcs3_bin_override.as_deref(),
+                Some(&pkg_ver),
+            ) {
+                Ok(_) => {
+                    let _ = tx.send(HubTaskProgress::Complete(format!(
+                        "God of War: Ascension v{} güncellemesi başarıyla kuruldu!",
+                        pkg_ver
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(HubTaskProgress::Error(format!("PKG RPCS3'e kurulamadı: {}", e)));
                 }
             }
         });
@@ -3937,11 +4251,16 @@ impl eframe::App for LauncherHubApp {
 
         if !self.initial_display_mode_applied {
             self.initial_display_mode_applied = true;
-            let want_fullscreen = self.config.display_mode == "Tam Ekran";
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fullscreen));
-            if !want_fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+            self.apply_display_mode_viewport(&ctx);
+            if self.config.display_mode == "Tam Ekran" {
+                self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(800));
+                self.last_fullscreen_restore_attempt = Some(Instant::now());
             }
+        }
+
+        if self.pending_display_mode_sync && self.running_game.is_none() {
+            self.pending_display_mode_sync = false;
+            self.apply_display_mode_viewport(&ctx);
         }
 
         if self.should_exit {
@@ -4113,8 +4432,12 @@ impl eframe::App for LauncherHubApp {
         }
 
         // ----------------------------------------------------
-        // PROCESS LIFECYCLE & RESOURCE FREEZE
+        // PROCESS LIFECYCLE & MINIMALIST RUNNING OVERLAY
         // ----------------------------------------------------
+        let frame_dt = ui.input(|i| i.stable_dt).min(0.05).max(0.001);
+        let frame_elapsed_sec = self.start_time.elapsed().as_secs_f32();
+        let mut transition_updated_this_frame = false;
+
         if let Some(ref mut proc) = self.running_game {
             match proc.child.try_wait() {
                 Ok(Some(status)) => {
@@ -4127,6 +4450,8 @@ impl eframe::App for LauncherHubApp {
                     self.running_game = None;
                     self.audio.resume_bgm();
                     self.update_discord_rpc();
+                    self.arm_fullscreen_restore_after_game(&ctx);
+                    self.game_transition.start_return();
                     self.status_msg = Some((format!("{} süreci kapandı. Launcher aktifleşti.", title), false));
                     ui.ctx().request_repaint();
                 }
@@ -4139,72 +4464,48 @@ impl eframe::App for LauncherHubApp {
                     self.running_game = None;
                     self.audio.resume_bgm();
                     self.update_discord_rpc();
+                    self.arm_fullscreen_restore_after_game(&ctx);
+                    self.game_transition.start_return();
                     ui.ctx().request_repaint();
                 }
                 Ok(None) => {
-                    // Game is currently RUNNING! Freeze all UI rendering and continuous loops.
-                    let screen_rect = ui.max_rect();
-                    let painter = ui.painter();
+                    self.game_transition.update(frame_dt);
+                    transition_updated_this_frame = true;
 
-                    painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::from_rgb(10, 12, 16));
+                    if self.game_transition.phase == crate::ps4_ui::GameTransitionPhase::Running {
+                        // Cards are completely invisible; show ONLY clean backdrop + animated "Zorla Kapat" button.
+                        let screen_rect = ui.max_rect();
+                        let bg_key = format!("{}_bg", proc.game_id);
+                        let bg_tex = self.textures.get(&bg_key);
 
-                    let center = screen_rect.center();
-                    let card_w = 520.0;
-                    let card_h = 220.0;
-                    let card_rect = Rect::from_center_size(center, Vec2::new(card_w, card_h));
+                        let (clicked_kill, hovered) = Ps4Dashboard::render_running_game_overlay(
+                            ui,
+                            screen_rect,
+                            bg_tex,
+                            frame_elapsed_sec,
+                            &self.game_transition,
+                        );
 
-                    painter.rect_filled(card_rect, CornerRadius::same(12), Color32::from_rgb(18, 21, 28));
-                    painter.rect_stroke(
-                        card_rect,
-                        CornerRadius::same(12),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                        egui::StrokeKind::Outside,
-                    );
+                        if clicked_kill {
+                            let _ = proc.child.kill();
+                            crate::log_info!("Oyun kullanıcı komutuyla zorla kapatıldı.");
+                        }
 
-                    painter.text(
-                        Pos2::new(center.x, center.y - 55.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("🎮 {} ÇALIŞIYOR", proc.game_title.to_uppercase()),
-                        egui::FontId::new(22.0, egui::FontFamily::Name("GodOfWar".into())),
-                        Color32::WHITE,
-                    );
+                        // Keep background window full-size borderless without stealing focus from the running game.
+                        self.enforce_fullscreen_policy(&ctx, false);
+                        self.was_window_focused = false;
 
-                    painter.text(
-                        Pos2::new(center.x, center.y - 18.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Oyun performansı için launcher render ve animasyon döngüsü donduruldu (%0 CPU/GPU).",
-                        egui::FontId::proportional(12.0),
-                        Color32::from_rgb(150, 160, 180),
-                    );
-
-                    let elapsed_mins = proc.start_time.elapsed().as_secs() / 60;
-                    let elapsed_secs = proc.start_time.elapsed().as_secs() % 60;
-                    painter.text(
-                        Pos2::new(center.x, center.y + 12.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("Oynama Süresi: {:02}:{:02}", elapsed_mins, elapsed_secs),
-                        egui::FontId::proportional(12.5),
-                        self.theme.ps_cyan,
-                    );
-
-                    let kill_rect = Rect::from_center_size(Pos2::new(center.x, center.y + 60.0), Vec2::new(220.0, 38.0));
-                    let kill_btn = egui::Button::new(
-                        egui::RichText::new(" ⏹  Oyunu Sonlandır  ")
-                            .color(Color32::WHITE)
-                            .font(egui::FontId::proportional(13.5))
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(190, 45, 45))
-                    .corner_radius(CornerRadius::same(6));
-
-                    if ui.put(kill_rect, kill_btn).clicked() {
-                        let _ = proc.child.kill();
-                        crate::log_info!("Oyun kullanıcı komutuyla sonlandırıldı.");
+                        if self.game_transition.timer < crate::ps4_ui::GameTransitionAnim::BUTTON_ENTER_SEC + 0.12
+                            || hovered
+                            || clicked_kill
+                        {
+                            ui.ctx().request_repaint();
+                        } else {
+                            // Low-power poll once the entrance animation settles (~0% CPU/GPU)
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                        }
+                        return;
                     }
-
-                    // Poll every 500ms without GPU strain
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                    return;
                 }
             }
         }
@@ -4236,17 +4537,92 @@ impl eframe::App for LauncherHubApp {
             self.gamepad.on_keyboard_used();
         }
 
-        // Poll gamepad discrete navigation actions
-        let pad_actions = self.gamepad.poll_actions();
-        if !pad_actions.is_empty() {
-            self.handle_gamepad_inputs(&pad_actions);
+        // Enforce Fullscreen policy whenever "Tam Ekran" is configured (without stealing focus from foreground apps)
+        self.enforce_fullscreen_policy(&ctx, true);
+
+        // ----------------------------------------------------
+        // OPTIONAL PS4-STYLE COLD-BOOT STARTUP INTRO (Stages 1–4)
+        // ----------------------------------------------------
+        if self.startup_intro.is_active() {
+            self.startup_intro.update(frame_dt);
+
+            // Allow advancing past BrandSplash / LegalNotice via Enter, Space, Mouse click, or Gamepad Confirm
+            if matches!(
+                self.startup_intro.phase,
+                crate::ps4_ui::StartupIntroPhase::BrandSplash
+                    | crate::ps4_ui::StartupIntroPhase::LegalNotice
+            ) {
+                let key_skip = ctx.input(|i| {
+                    i.key_pressed(egui::Key::Enter)
+                        || i.key_pressed(egui::Key::Space)
+                        || i.pointer.any_click()
+                });
+                let pad_skip = self
+                    .gamepad
+                    .poll_actions()
+                    .iter()
+                    .any(|a| matches!(a, crate::gamepad::GamepadNavAction::Confirm));
+                if key_skip || pad_skip {
+                    self.startup_intro.skip_notice_stage();
+                }
+            }
+
+            // Smoothly fade in calm menu BGM right when the PS4 blue screen awakens!
+            if !self.startup_intro.bgm_released
+                && !matches!(
+                    self.startup_intro.phase,
+                    crate::ps4_ui::StartupIntroPhase::BrandSplash
+                        | crate::ps4_ui::StartupIntroPhase::LegalNotice
+                )
+            {
+                self.startup_intro.bgm_released = true;
+                if self.audio.music_enabled {
+                    self.audio.play_calm_menu();
+                }
+            }
+
+            // Trigger our royalty-free crystalline console boot chime right when cards enter after the waves!
+            if !self.startup_intro.chime_played
+                && self.startup_intro.phase == crate::ps4_ui::StartupIntroPhase::CardIntro
+            {
+                self.startup_intro.chime_played = true;
+                self.audio.play_system_boot_chime();
+            }
+
+            if self.startup_intro.is_fullscreen_boot_stage() {
+                self.audio.update(frame_dt);
+                let screen_rect = ui.max_rect();
+                Ps4Dashboard::render_startup_boot_stage(
+                    ui,
+                    screen_rect,
+                    frame_elapsed_sec,
+                    &self.startup_intro,
+                );
+                ctx.request_repaint();
+                return;
+            }
         }
 
-        // Keyboard navigation
-        self.handle_keyboard_inputs(&ctx);
+        // Poll gamepad & keyboard navigation (paused while startup intro or launch transition plays)
+        if !self.game_transition.is_launching() && !self.startup_intro.is_active() {
+            let pad_actions = self.gamepad.poll_actions();
+            if !pad_actions.is_empty() {
+                self.handle_gamepad_inputs_with_ctx(&pad_actions, Some(&ctx));
+            }
+            self.handle_keyboard_inputs(&ctx);
+        }
 
-        let dt = ui.input(|i| i.stable_dt).min(0.05).max(0.001);
-        let elapsed_sec = self.start_time.elapsed().as_secs_f32();
+        let dt = frame_dt;
+        let elapsed_sec = frame_elapsed_sec;
+
+        if !transition_updated_this_frame {
+            self.game_transition.update(dt);
+        }
+        if self.game_transition.should_spawn_now() {
+            if let Some(g_idx) = self.game_transition.launched_game_idx {
+                self.execute_game_launch(g_idx);
+            }
+        }
 
         // Poll completed in-RAM game music extractions & handle debounced track switching
         let decoded_tracks = self.game_music.poll_completed();
@@ -4304,9 +4680,19 @@ impl eframe::App for LauncherHubApp {
         let card_h = base_h;
         let card_gap = 26.0;
 
-        // Smooth scale for cards
+        // Smooth scale for cards (stays uniform during CardIntro until all cards grow to normal size,
+        // then smoothly blooms the selected card to focal 1.15x right as the blue frame appears!)
+        let sel_reveal = self.startup_intro.card_intro_selection_reveal();
+        if !self.startup_intro.target_bg_synced && sel_reveal > 0.01 {
+            self.startup_intro.target_bg_synced = true;
+            self.bg_fade.set_target(self.selected_index);
+        }
         for i in 0..self.current_card_scale.len() {
-            let target_scale = if i == self.selected_index { 1.15 } else { 0.90 };
+            let target_scale = if i == self.selected_index {
+                0.90 + 0.25 * sel_reveal
+            } else {
+                0.90
+            };
             self.current_card_scale[i] += (target_scale - self.current_card_scale[i]) * (dt * 14.0).min(1.0);
         }
 
@@ -4347,24 +4733,12 @@ impl eframe::App for LauncherHubApp {
             &self.theme,
         );
 
-        // 2. PS4 Top Function Bar (No PlayStation Network text, No PS logo)
+        // 2. PS4 Top Function Bar + 3. Hero Focus Carousel + 4. Minimalist Details HUD
+        // All fade cleanly to invisible during launch and grow smoothly back in on game exit.
         let top_height = 56.0;
         let top_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), top_height));
         let unlocked_trophies_count = self.trophy_manager.lock().map(|m| m.db.unlocked_count()).unwrap_or(0);
-        Ps4Dashboard::render_ps4_top_bar(
-            ui,
-            top_rect,
-            &self.config,
-            &mut self.audio,
-            &self.textures,
-            &self.theme,
-            &mut self.top_hub_open,
-            &mut self.open_bios_firmware_modal,
-            &mut self.should_exit,
-            unlocked_trophies_count,
-        );
 
-        // 3. Hero Focus Carousel Shelf
         let carousel_top = top_height + 6.0;
         let carousel_h = card_h * 1.15 + 60.0;
         let carousel_rect = Rect::from_min_size(
@@ -4372,36 +4746,6 @@ impl eframe::App for LauncherHubApp {
             Vec2::new(screen_rect.width(), carousel_h),
         );
 
-        let mut clicked_start = false;
-        let mut out_browse_game: Option<String> = None;
-        let prev_idx = self.selected_index;
-        Ps4Dashboard::render_ps4_carousel(
-            ui,
-            carousel_rect,
-            &self.games,
-            self.selected_index,
-            &mut self.selected_index,
-            self.anim_scroll_x,
-            &self.current_card_scale,
-            &self.textures,
-            &self.audio,
-            &self.theme,
-            &self.gamepad.glyphs(),
-            &mut clicked_start,
-            &self.config,
-            &self.base_dir,
-            &mut out_browse_game,
-        );
-
-        if let Some(gid) = out_browse_game {
-            self.trigger_file_picker(&gid);
-        }
-
-        if prev_idx != self.selected_index {
-            self.on_selection_changed();
-        }
-
-        // 4. Minimalist HUD & Progressive Disclosure Information
         let info_y = carousel_rect.max.y + 10.0;
         let footer_h = 32.0;
         let info_rect = Rect::from_min_max(
@@ -4418,8 +4762,108 @@ impl eframe::App for LauncherHubApp {
                 .clone()
         });
 
+        let dashboard_alpha = self.game_transition.dashboard_alpha();
+        let chrome_alpha = dashboard_alpha * self.startup_intro.chrome_alpha();
+        let carousel_alpha = dashboard_alpha * self.startup_intro.card_intro_alpha();
+        let details_alpha = dashboard_alpha * self.startup_intro.card_intro_selection_reveal();
+        let mut clicked_start = false;
+        let mut out_browse_game: Option<String> = None;
+        let mut launched_card_rect: Option<Rect> = None;
+        let prev_idx = self.selected_index;
+
+        if chrome_alpha > 0.005 {
+            ui.scope(|ui| {
+                if chrome_alpha < 0.999 {
+                    ui.multiply_opacity(chrome_alpha);
+                }
+                Ps4Dashboard::render_ps4_top_bar(
+                    ui,
+                    top_rect,
+                    &self.config,
+                    &mut self.audio,
+                    &self.textures,
+                    &self.theme,
+                    &mut self.top_hub_open,
+                    &mut self.open_bios_firmware_modal,
+                    &mut self.should_exit,
+                    unlocked_trophies_count,
+                );
+            });
+        }
+
+        if carousel_alpha > 0.005 {
+            ui.scope(|ui| {
+                if carousel_alpha < 0.999 {
+                    ui.multiply_opacity(carousel_alpha);
+                }
+                Ps4Dashboard::render_ps4_carousel(
+                    ui,
+                    carousel_rect,
+                    &self.games,
+                    self.selected_index,
+                    &mut self.selected_index,
+                    self.anim_scroll_x,
+                    &self.current_card_scale,
+                    elapsed_sec,
+                    &self.game_transition,
+                    &self.startup_intro,
+                    &self.textures,
+                    &self.audio,
+                    &self.theme,
+                    &self.gamepad.glyphs(),
+                    &mut clicked_start,
+                    &self.config,
+                    &self.base_dir,
+                    &mut out_browse_game,
+                    &mut launched_card_rect,
+                );
+            });
+        }
+
+        if details_alpha > 0.005 {
+            ui.scope(|ui| {
+                if details_alpha < 0.999 {
+                    ui.multiply_opacity(details_alpha);
+                }
+                Ps4Dashboard::render_ps4_details(
+                    ui,
+                    info_rect,
+                    self.selected_index,
+                    current_game_item.as_ref(),
+                    game_cfg_opt.as_ref(),
+                    &self.base_dir,
+                    &mut self.audio,
+                    &self.theme,
+                    &self.gamepad.glyphs(),
+                    &mut self.top_hub_open,
+                    &mut self.hub_open,
+                    &mut self.requirements_hub_open,
+                    &mut self.bios_hub_open,
+                    &mut self.status_msg,
+                );
+            });
+        }
+
+        // Paint luminous cyan shockwave ripples at full opacity even while cards fade to transparent!
+        if let Some(card_rect) = launched_card_rect {
+            let fx_painter = ui.painter_at(screen_rect);
+            Ps4Dashboard::paint_launch_shockwaves(&fx_painter, card_rect, &self.game_transition);
+        }
+
+        if let Some(gid) = out_browse_game {
+            self.trigger_file_picker(&gid);
+        }
+
+        if prev_idx != self.selected_index {
+            self.on_selection_changed();
+        }
+
         // Mouse Scroll wheel detection for Drawers (Debounced 300ms)
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        let scroll_y = if self.game_transition.is_launching() || self.startup_intro.is_active() {
+            0.0
+        } else {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        };
         if scroll_y.abs() > 15.0 && self.last_scroll_time.elapsed().as_millis() > 300 {
             if scroll_y > 15.0 {
                 // Scroll UP gesture
@@ -4491,23 +4935,6 @@ impl eframe::App for LauncherHubApp {
         // Animate Top Hub Progress
         let target_top = if self.top_hub_open { 1.0 } else { 0.0 };
         self.anim_top_hub_progress += (target_top - self.anim_top_hub_progress) * (dt * 14.0).min(1.0);
-
-        Ps4Dashboard::render_ps4_details(
-            ui,
-            info_rect,
-            self.selected_index,
-            current_game_item.as_ref(),
-            game_cfg_opt.as_ref(),
-            &self.base_dir,
-            &mut self.audio,
-            &self.theme,
-            &self.gamepad.glyphs(),
-            &mut self.top_hub_open,
-            &mut self.hub_open,
-            &mut self.requirements_hub_open,
-            &mut self.bios_hub_open,
-            &mut self.status_msg,
-        );
 
         if clicked_start {
             self.launch_selected();
@@ -4768,12 +5195,19 @@ impl eframe::App for LauncherHubApp {
             self.launch_selected();
         }
 
-        // 8. PS4 Bottom Controller Footer
-        let footer_rect = Rect::from_min_size(
-            Pos2::new(screen_rect.min.x, screen_rect.max.y - footer_h),
-            Vec2::new(screen_rect.width(), footer_h),
-        );
-        Ps4Dashboard::render_footer(ui, footer_rect, &self.theme, &self.gamepad.glyphs());
+        // 8. PS4 Bottom Controller Footer (fades seamlessly with dashboard & startup intro)
+        if chrome_alpha > 0.005 {
+            let footer_rect = Rect::from_min_size(
+                Pos2::new(screen_rect.min.x, screen_rect.max.y - footer_h),
+                Vec2::new(screen_rect.width(), footer_h),
+            );
+            ui.scope(|ui| {
+                if chrome_alpha < 0.999 {
+                    ui.multiply_opacity(chrome_alpha);
+                }
+                Ps4Dashboard::render_footer(ui, footer_rect, &self.theme, &self.gamepad.glyphs());
+            });
+        }
 
         // 9. Visual Shader Compilation Splash Overlay (GOW3)
         if self.shader_splash.is_active {
@@ -4953,7 +5387,9 @@ impl eframe::App for LauncherHubApp {
                             game_title: "PlayStation 3 XMB / VSH".into(),
                             game_id: "ps3_vsh".into(),
                             start_time: Instant::now(),
+                            gamemode_guard: crate::platform::LinuxGameModeGuard::acquire(false),
                         });
+                        self.game_transition.enter_running();
                     }
                     Err(e) => {
                         self.status_msg = Some((format!("Sanal PS3 başlatılamadı: {}", e), true));
@@ -5350,6 +5786,12 @@ mod tests {
             hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             listening_key_target: None,
             initial_display_mode_applied: false,
+            pending_display_mode_sync: false,
+            pending_fullscreen_restore_until: None,
+            last_fullscreen_restore_attempt: None,
+            was_window_focused: false,
+            game_transition: crate::ps4_ui::GameTransitionAnim::new(),
+            startup_intro: crate::ps4_ui::StartupIntroAnim::done(),
             import_in_progress: false,
             import_source_path: None,
             import_rx: None,
@@ -5601,6 +6043,12 @@ mod tests {
             hub_content_focus_col: std::env::var("HUB_COL").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             listening_key_target: None,
             initial_display_mode_applied: false,
+            pending_display_mode_sync: false,
+            pending_fullscreen_restore_until: None,
+            last_fullscreen_restore_attempt: None,
+            was_window_focused: false,
+            game_transition: crate::ps4_ui::GameTransitionAnim::new(),
+            startup_intro: crate::ps4_ui::StartupIntroAnim::done(),
             import_in_progress: false,
             import_source_path: None,
             import_rx: None,
@@ -5906,19 +6354,19 @@ mod tests {
         let _ = std::fs::create_dir_all(&temp_dir);
 
         let mut config = LauncherConfig::default();
-        assert_eq!(config.display_mode, "Pencereli");
+        assert_eq!(config.display_mode, "Tam Ekran");
 
-        // Toggle to Tam Ekran
-        config.display_mode = "Tam Ekran".to_string();
-        let _ = config.save(&temp_dir);
-        let loaded = LauncherConfig::load(&temp_dir);
-        assert_eq!(loaded.display_mode, "Tam Ekran");
-
-        // Toggle back to Pencereli
+        // Toggle to Pencereli
         config.display_mode = "Pencereli".to_string();
         let _ = config.save(&temp_dir);
+        let loaded = LauncherConfig::load(&temp_dir);
+        assert_eq!(loaded.display_mode, "Pencereli");
+
+        // Toggle back to Tam Ekran
+        config.display_mode = "Tam Ekran".to_string();
+        let _ = config.save(&temp_dir);
         let loaded2 = LauncherConfig::load(&temp_dir);
-        assert_eq!(loaded2.display_mode, "Pencereli");
+        assert_eq!(loaded2.display_mode, "Tam Ekran");
 
         // Verify audio file calm_menu.ogg exists and is playable
         let audio_path = PathBuf::from("assets/audio/calm_menu.ogg");
@@ -5981,6 +6429,267 @@ mod tests {
         assert!(!app.config.games.get("gow_a").unwrap().gamemode_enabled);
         app.activate_current_hub_item();
         assert!(app.config.games.get("gow_a").unwrap().gamemode_enabled);
+    }
+
+    #[test]
+    fn test_gamepad_top_hub_display_mode_switch_applies_viewport_sync() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = true;
+        app.config.display_mode = "Pencereli".to_string();
+        app.top_hub_focus_idx = 7;
+        app.top_hub_focus_col = 0;
+
+        // Move Down to Row 8 (Display Mode): should default focus to current mode ("Pencereli" => col 0)
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Down], Some(&ctx));
+        assert_eq!(app.top_hub_focus_idx, 8);
+        assert_eq!(app.top_hub_focus_col, 0);
+
+        // Move Right to "Tam Ekran" (col 1) and Confirm
+        app.handle_gamepad_inputs_with_ctx(
+            &[
+                crate::gamepad::GamepadNavAction::Right,
+                crate::gamepad::GamepadNavAction::Confirm,
+            ],
+            Some(&ctx),
+        );
+        assert_eq!(app.top_hub_focus_col, 1);
+        assert_eq!(app.config.display_mode, "Tam Ekran");
+        assert!(!app.pending_display_mode_sync, "With ctx provided, viewport command is sent immediately");
+        assert!(app.pending_fullscreen_restore_until.is_some());
+
+        // Move Left back to "Pencereli" (col 0) and Confirm without ctx (fallback sync flag)
+        app.handle_gamepad_inputs_with_ctx(
+            &[
+                crate::gamepad::GamepadNavAction::Left,
+                crate::gamepad::GamepadNavAction::Confirm,
+            ],
+            None,
+        );
+        assert_eq!(app.top_hub_focus_col, 0);
+        assert_eq!(app.config.display_mode, "Pencereli");
+        assert!(app.pending_display_mode_sync, "Without ctx, pending_display_mode_sync must be armed for next frame");
+        assert!(app.pending_fullscreen_restore_until.is_none());
+    }
+
+    #[test]
+    fn test_bg_fade_skips_transition_between_updates_and_bios_cards() {
+        let mut fade = BgFadeManager::new(0);
+        // Switching between index 0 (Güncellemeleri Denetle) and index 1 (BIOS & Firmware)
+        // must NOT trigger any fade because they share the same PS4 procedural background.
+        fade.set_target(1);
+        assert!(!fade.is_fading);
+        assert_eq!(fade.displayed_index, 1);
+        assert_eq!(fade.black_opacity(), 0.0);
+
+        fade.set_target(0);
+        assert!(!fade.is_fading);
+        assert_eq!(fade.displayed_index, 0);
+        assert_eq!(fade.black_opacity(), 0.0);
+
+        // Switching to index 2 (Gereksinimler) MUST trigger fade (different background).
+        fade.set_target(2);
+        assert!(fade.is_fading);
+        fade.update(0.19);
+        assert!(fade.black_opacity() > 0.5);
+        fade.update(0.30);
+        assert!(!fade.is_fading);
+        assert_eq!(fade.displayed_index, 2);
+
+        // Switching from index 2 to 1 and quickly to 0 mid-fade keeps fading smoothly without restarting
+        fade.set_target(1);
+        assert!(fade.is_fading);
+        fade.update(0.10);
+        let progress_before = fade.progress;
+        fade.set_target(0);
+        assert!(fade.is_fading);
+        assert_eq!(fade.progress, progress_before);
+        fade.update(0.40);
+        assert!(!fade.is_fading);
+        assert_eq!(fade.displayed_index, 0);
+    }
+
+    #[test]
+    fn test_smooth_cover_zoom_uv_stays_within_bounds_and_subpixel_continuous() {
+        let tex = Vec2::new(1920.0, 1080.0);
+        let screen = Vec2::new(1920.0, 1080.0);
+        let uv1 = Ps4Dashboard::compute_cover_zoom_uv(tex, screen, 1.0);
+        let uv2 = Ps4Dashboard::compute_cover_zoom_uv(tex, screen, 1.0005);
+        let uv3 = Ps4Dashboard::compute_cover_zoom_uv(tex, screen, 1.045);
+
+        assert_eq!(uv1, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)));
+        assert!(uv2.width() < uv1.width(), "Sub-pixel zoom step must produce distinct continuous UV");
+        assert!(uv3.min.x >= 0.0 && uv3.min.y >= 0.0 && uv3.max.x <= 1.0 && uv3.max.y <= 1.0);
+
+        // Ultrawide screen crops vertically while staying inside [0, 1]
+        let uv_wide = Ps4Dashboard::compute_cover_zoom_uv(tex, Vec2::new(2560.0, 1080.0), 1.02);
+        assert!(uv_wide.min.x >= 0.0 && uv_wide.max.x <= 1.0);
+        assert!(uv_wide.min.y > 0.0 && uv_wide.max.y < 1.0);
+    }
+
+    #[test]
+    fn test_game_transition_launch_running_and_return_choreography() {
+        let mut anim = crate::ps4_ui::GameTransitionAnim::new();
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Idle);
+        assert_eq!(anim.dashboard_alpha(), 1.0);
+        assert_eq!(anim.card_scale_multiplier(4, 4), 1.0);
+
+        // Start launch for game_idx 1 (card_index 4)
+        anim.start_launch(1);
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Launching);
+        assert_eq!(anim.launched_card_index, 4);
+
+        // 1. Shrink phase (~0.10s): selected card shrinks below 1.0
+        anim.update(0.10);
+        let shrink_scale = anim.card_scale_multiplier(4, 4);
+        assert!(shrink_scale < 0.96 && shrink_scale >= 0.89, "Expected shrink, got {}", shrink_scale);
+        assert_eq!(anim.dashboard_alpha(), 1.0);
+        assert!(!anim.should_spawn_now());
+
+        // 2. Growth peak (~0.42s): selected card expands > 1.08, cyan border flashes brightly, shockwaves emit
+        anim.update(0.32);
+        let peak_scale = anim.card_scale_multiplier(4, 4);
+        assert!(peak_scale > 1.08, "Expected hero pop growth, got {}", peak_scale);
+        assert!(anim.launch_flash_intensity() > 0.7, "Expected bright cyan peak flash");
+        let waves = anim.launch_shockwaves();
+        assert!(waves[0].0 > 0.0 && waves[0].1 > 0.0, "Expected expanding launch shockwave");
+
+        // 3. Card fade-out completes by ~0.85s, then pure wallpaper holds for ~2.26s BEFORE triggering game!
+        anim.update(0.45);
+        assert_eq!(anim.dashboard_alpha(), 0.0, "Cards must be invisible during pure wallpaper hold");
+        assert!(!anim.should_spawn_now(), "Game must NOT spawn yet during the 2-3s wallpaper pause");
+
+        // Still pure wallpaper at ~2.0s (no Force Close button yet)
+        anim.update(1.15);
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Launching);
+        assert!(!anim.should_spawn_now());
+        assert_eq!(anim.force_close_button_progress(), 0.0);
+
+        // 4. At ~3.10s, game process triggers and transitions into Running -> Force Close button glides in!
+        anim.update(1.15);
+        assert!(anim.should_spawn_now());
+        anim.process_spawned = true;
+        anim.update(0.05);
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Running);
+        assert_eq!(anim.dashboard_alpha(), 0.0, "All cards must be completely invisible while running");
+        assert_eq!(anim.force_close_button_progress(), 0.0);
+
+        // 5. Force Close button glides into view
+        anim.update(0.22);
+        let mid_btn = anim.force_close_button_progress();
+        assert!(mid_btn > 0.5 && mid_btn < 1.0);
+        anim.update(0.30);
+        assert_eq!(anim.force_close_button_progress(), 1.0);
+
+        // 6. Game exits -> Returning phase: cards appear smaller (~0.74x) and grow back to 1.0x
+        anim.start_return();
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Returning);
+        let start_return_scale = anim.card_scale_multiplier(4, 4);
+        assert!(start_return_scale < 0.80, "Cards must start smaller on return, got {}", start_return_scale);
+        anim.update(0.22);
+        let mid_return_scale = anim.card_scale_multiplier(4, 4);
+        assert!(mid_return_scale > start_return_scale && mid_return_scale < 1.0);
+        assert!(anim.dashboard_alpha() > 0.5);
+
+        // 7. Return completes -> Idle at full size
+        anim.update(0.45);
+        assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Idle);
+        assert_eq!(anim.card_scale_multiplier(4, 4), 1.0);
+        assert_eq!(anim.dashboard_alpha(), 1.0);
+    }
+
+    #[test]
+    fn test_ps4_startup_intro_full_and_fast_card_intro_choreography() {
+        // 1. Full boot mode (startup_intro_enabled = true):
+        //    BrandSplash -> LegalNotice -> FadeToBlue -> WavesReveal -> CardIntro -> Done
+        let mut intro = crate::ps4_ui::StartupIntroAnim::new(true);
+        assert_eq!(intro.phase, crate::ps4_ui::StartupIntroPhase::BrandSplash);
+        assert!(intro.is_fullscreen_boot_stage());
+        assert_eq!(intro.blue_bg_alpha(), 0.0);
+
+        intro.update(1.2);
+        assert!(intro.notice_alpha() > 0.9);
+        intro.update(1.6);
+        assert_eq!(intro.phase, crate::ps4_ui::StartupIntroPhase::LegalNotice);
+        intro.update(2.0);
+        assert!(intro.notice_alpha() > 0.9);
+        intro.update(3.1);
+        assert_eq!(intro.phase, crate::ps4_ui::StartupIntroPhase::FadeToBlue);
+        intro.update(0.5);
+        assert!(intro.blue_bg_alpha() > 0.2 && intro.blue_bg_alpha() < 0.9);
+        assert_eq!(intro.waves_alpha(), 0.0, "Waves must stay hidden until blue background finishes fading in");
+        intro.update(0.7);
+        assert_eq!(intro.phase, crate::ps4_ui::StartupIntroPhase::WavesReveal);
+        intro.update(0.5);
+        assert_eq!(intro.blue_bg_alpha(), 1.0);
+        assert!(intro.waves_alpha() > 0.2 && intro.waves_alpha() < 0.9);
+        intro.update(0.6);
+        assert_eq!(intro.phase, crate::ps4_ui::StartupIntroPhase::CardIntro);
+        assert!(!intro.is_fullscreen_boot_stage());
+
+        // 2. Fast mode (startup_intro_enabled = false): skips logo/legal straight into CardIntro!
+        let mut fast = crate::ps4_ui::StartupIntroAnim::new(false);
+        assert_eq!(fast.phase, crate::ps4_ui::StartupIntroPhase::CardIntro);
+        assert!(!fast.is_fullscreen_boot_stage());
+
+        // Sub-phase A: Small cards slide right-to-left & proportion themselves, NO blue frame yet
+        fast.update(0.20);
+        assert!(fast.card_intro_slide_offset_x(3) > fast.card_intro_slide_offset_x(0));
+        assert!((fast.card_intro_scale_mult() - 0.62).abs() < 0.01);
+        assert_eq!(fast.card_intro_selection_reveal(), 0.0, "Blue frame must NOT appear while sliding small");
+
+        // Sub-phase B: Aligned cards grow smoothly from 0.62x -> 1.00x, STILL no blue frame yet
+        fast.update(0.65); // t = 0.85s
+        assert_eq!(fast.card_intro_slide_offset_x(2), 0.0);
+        assert!(fast.card_intro_scale_mult() > 0.70 && fast.card_intro_scale_mult() < 1.0);
+        assert_eq!(fast.card_intro_selection_reveal(), 0.0, "Blue frame appears ONLY after normal size is reached");
+
+        // Sub-phase C: Cards at normal size -> selected card & blue frame illuminate
+        fast.update(0.45); // t = 1.30s
+        assert!((fast.card_intro_scale_mult() - 1.0).abs() < 0.001);
+        assert!(fast.card_intro_selection_reveal() > 0.2 && fast.card_intro_selection_reveal() < 1.0);
+
+        // Complete -> Done
+        fast.update(0.35);
+        assert_eq!(fast.phase, crate::ps4_ui::StartupIntroPhase::Done);
+        assert_eq!(fast.card_intro_selection_reveal(), 1.0);
+    }
+
+    #[test]
+    fn test_top_hub_startup_intro_one_click_toggle() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = true;
+        app.config.startup_intro_enabled = true;
+        app.top_hub_focus_idx = 9;
+        app.top_hub_focus_col = 0;
+
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Confirm], Some(&ctx));
+        assert!(!app.config.startup_intro_enabled);
+
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Confirm], Some(&ctx));
+        assert!(app.config.startup_intro_enabled);
+    }
+
+    #[test]
+    fn test_boot_chime_wav_is_valid_stereo_pcm_and_silent_during_black_intro() {
+        // 1. Verify synthesized royalty-free boot chime WAV decodes cleanly with rodio
+        let wav = AudioEngine::synthesize_boot_chime_wav();
+        assert!(wav.len() > 100_000, "Boot chime WAV should be >100 KB");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let decoder = rodio::Decoder::new(std::io::Cursor::new(wav));
+        assert!(decoder.is_ok(), "Synthesized boot chime WAV must decode cleanly in rodio");
+
+        // 2. Verify AudioEngine::new_with_autoplay(..., false) stays silent until explicitly started
+        let base_dir = PathBuf::from(".");
+        let engine = AudioEngine::new_with_autoplay(base_dir, false, true, 0.5, 0.5, false);
+        assert!(
+            engine.current_track.is_none(),
+            "BGM must remain silent during black BrandSplash/LegalNotice boot screens"
+        );
     }
 }
 

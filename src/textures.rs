@@ -1,4 +1,4 @@
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -86,7 +86,13 @@ impl TextureStore {
             let size = [img.width() as usize, img.height() as usize];
             let rgba = img.to_rgba8();
             let color_image = ColorImage::from_rgba_unmultiplied(size, &rgba);
-            Some(ctx.load_texture(key, color_image, TextureOptions::LINEAR))
+            let options = TextureOptions {
+                magnification: TextureFilter::Linear,
+                minification: TextureFilter::Linear,
+                wrap_mode: TextureWrapMode::ClampToEdge,
+                mipmap_mode: Some(TextureFilter::Linear),
+            };
+            Some(ctx.load_texture(key, color_image, options))
         } else {
             None
         }

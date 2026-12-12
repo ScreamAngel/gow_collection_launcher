@@ -57,11 +57,540 @@ pub enum AscensionHubAction {
     SaveConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameTransitionPhase {
+    Idle,
+    /// Selected card shrinks slightly, grows to peak with a glowing cyan flash + expanding shockwave ripples,
+    /// then all cards & HUD fade out to completely invisible before spawning the game.
+    Launching,
+    /// Game is actively running: all cards are invisible; only the clean game backdrop and an animated
+    /// "Zorla Kapat" button remain on screen.
+    Running,
+    /// Game exited: cards reappear slightly smaller and smoothly grow back to their normal sizes.
+    Returning,
+}
+
+#[derive(Debug, Clone)]
+pub struct GameTransitionAnim {
+    pub phase: GameTransitionPhase,
+    pub timer: f32,
+    pub launched_game_idx: Option<usize>,
+    pub launched_card_index: usize,
+    pub process_spawned: bool,
+}
+
+impl Default for GameTransitionAnim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GameTransitionAnim {
+    /// Cards finish fading out at 0.84s, leaving ~2.26s of pure game wallpaper before spawning
+    /// the emulator process and gliding in the "Zorla Kapat" button.
+    pub const SPAWN_TRIGGER_SEC: f32 = 3.10;
+    pub const LAUNCH_TOTAL_SEC: f32 = 3.12;
+    pub const BUTTON_ENTER_SEC: f32 = 0.44;
+    pub const RETURN_TOTAL_SEC: f32 = 0.58;
+
+    pub fn new() -> Self {
+        Self {
+            phase: GameTransitionPhase::Idle,
+            timer: 0.0,
+            launched_game_idx: None,
+            launched_card_index: 3,
+            process_spawned: false,
+        }
+    }
+
+    pub fn start_launch(&mut self, game_idx: usize) {
+        self.phase = GameTransitionPhase::Launching;
+        self.timer = 0.0;
+        self.launched_game_idx = Some(game_idx);
+        self.launched_card_index = game_idx + 3;
+        self.process_spawned = false;
+    }
+
+    pub fn enter_running(&mut self) {
+        self.phase = GameTransitionPhase::Running;
+        self.timer = 0.0;
+        self.process_spawned = true;
+    }
+
+    pub fn start_return(&mut self) {
+        self.phase = GameTransitionPhase::Returning;
+        self.timer = 0.0;
+        self.launched_game_idx = None;
+        self.process_spawned = false;
+    }
+
+    pub fn is_launching(&self) -> bool {
+        self.phase == GameTransitionPhase::Launching
+    }
+
+    pub fn is_launching_or_running(&self) -> bool {
+        matches!(self.phase, GameTransitionPhase::Launching | GameTransitionPhase::Running)
+    }
+
+    pub fn should_spawn_now(&self) -> bool {
+        self.phase == GameTransitionPhase::Launching
+            && !self.process_spawned
+            && self.timer >= Self::SPAWN_TRIGGER_SEC
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        match self.phase {
+            GameTransitionPhase::Idle => {}
+            GameTransitionPhase::Launching => {
+                self.timer += dt;
+                if self.process_spawned && self.timer >= Self::LAUNCH_TOTAL_SEC {
+                    self.phase = GameTransitionPhase::Running;
+                    self.timer = 0.0;
+                }
+            }
+            GameTransitionPhase::Running => {
+                self.timer = (self.timer + dt).min(10.0);
+            }
+            GameTransitionPhase::Returning => {
+                self.timer += dt;
+                if self.timer >= Self::RETURN_TOTAL_SEC {
+                    self.phase = GameTransitionPhase::Idle;
+                    self.timer = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Per-card scale multiplier applied around each card's own center.
+    pub fn card_scale_multiplier(&self, card_idx: usize, selected_index: usize) -> f32 {
+        match self.phase {
+            GameTransitionPhase::Idle => 1.0,
+            GameTransitionPhase::Launching => {
+                let t = self.timer;
+                if card_idx == self.launched_card_index {
+                    if t < 0.16 {
+                        // Phase 1: subtle press / shrink (1.00 -> 0.90)
+                        let u = (t / 0.16).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - u).powi(2);
+                        1.0 - 0.10 * eased
+                    } else if t < 0.46 {
+                        // Phase 2: smooth hero expansion to peak (0.90 -> 1.13)
+                        let u = ((t - 0.16) / 0.30).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - u).powi(3);
+                        0.90 + 0.23 * eased
+                    } else {
+                        // Phase 3: hold softly near peak while fading out
+                        let u = ((t - 0.46) / 0.40).clamp(0.0, 1.0);
+                        1.13 + 0.02 * u
+                    }
+                } else if t >= 0.42 {
+                    let u = ((t - 0.42) / 0.42).clamp(0.0, 1.0);
+                    1.0 - 0.06 * u
+                } else {
+                    1.0
+                }
+            }
+            GameTransitionPhase::Running => 0.0,
+            GameTransitionPhase::Returning => {
+                // Reappear slightly small (0.74x) and smoothly grow back to 1.00x with subtle ripple stagger
+                let dist = (card_idx as isize - selected_index as isize).unsigned_abs().min(4) as f32;
+                let delay = dist * 0.028;
+                let dur = 0.44;
+                let u = ((self.timer - delay) / dur).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - u).powi(3);
+                0.74 + 0.26 * eased
+            }
+        }
+    }
+
+    /// Global opacity of all dashboard cards, top bar, details HUD, and footer.
+    pub fn dashboard_alpha(&self) -> f32 {
+        match self.phase {
+            GameTransitionPhase::Idle => 1.0,
+            GameTransitionPhase::Launching => {
+                if self.timer < 0.48 {
+                    1.0
+                } else {
+                    let u = ((self.timer - 0.48) / 0.36).clamp(0.0, 1.0);
+                    1.0 - (u * u * (3.0 - 2.0 * u))
+                }
+            }
+            GameTransitionPhase::Running => 0.0,
+            GameTransitionPhase::Returning => {
+                let u = (self.timer / 0.36).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            }
+        }
+    }
+
+    /// Peak glow flash intensity (0.0 .. 1.0) on the launched card's blue frame right as growth peaks.
+    pub fn launch_flash_intensity(&self) -> f32 {
+        if self.phase != GameTransitionPhase::Launching {
+            return 0.0;
+        }
+        let t = self.timer;
+        if t < 0.30 || t > 0.78 {
+            0.0
+        } else if t < 0.43 {
+            let u = (t - 0.30) / 0.13;
+            u * u
+        } else {
+            let u = (t - 0.43) / 0.35;
+            (1.0 - u).powi(2)
+        }
+    }
+
+    /// Returns up to 3 staggered launch shockwave rings: (expand_px, alpha_0_to_1, stroke_width).
+    pub fn launch_shockwaves(&self) -> [(f32, f32, f32); 3] {
+        if self.phase != GameTransitionPhase::Launching {
+            return [(0.0, 0.0, 0.0); 3];
+        }
+        let specs = [
+            (0.36_f32, 0.48_f32, 78.0_f32, 0.92_f32, 4.2_f32),
+            (0.43_f32, 0.44_f32, 62.0_f32, 0.74_f32, 3.2_f32),
+            (0.50_f32, 0.38_f32, 46.0_f32, 0.56_f32, 2.4_f32),
+        ];
+        let mut out = [(0.0, 0.0, 0.0); 3];
+        for (idx, (start, dur, max_expand, max_alpha, max_stroke)) in specs.iter().enumerate() {
+            if self.timer >= *start && self.timer <= *start + *dur {
+                let u = ((self.timer - *start) / *dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(3);
+                let expand = max_expand * ease;
+                let alpha = max_alpha * (1.0 - u).powi(2);
+                let stroke = (max_stroke * (1.0 - 0.65 * ease)).max(1.0);
+                out[idx] = (expand, alpha, stroke);
+            }
+        }
+        out
+    }
+
+    /// Entrance progress (0.0 -> 1.0) of the minimalist "Zorla Kapat" button once in Running phase.
+    pub fn force_close_button_progress(&self) -> f32 {
+        if self.phase != GameTransitionPhase::Running {
+            return 0.0;
+        }
+        let u = (self.timer / Self::BUTTON_ENTER_SEC).clamp(0.0, 1.0);
+        1.0 - (1.0 - u).powi(3)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupIntroPhase {
+    /// Pitch-black screen with centered SCREAMANGEL brand reveal
+    BrandSplash,
+    /// Pitch-black screen with PS4-style open-source, MIT license & Sony/Santa Monica copyright notice
+    LegalNotice,
+    /// Smooth crossfade from pitch black into our PS4 Royal Blue gradient
+    FadeToBlue,
+    /// Flowing silk ribbons & PlayStation symbols smoothly emerge over the blue gradient
+    WavesReveal,
+    /// PS4 Home Screen card entrance (runs on every cold launch, even when logo/legal intro is disabled):
+    /// small cards slide right-to-left and proportion themselves, then grow to normal size,
+    /// then the selected card focus & blue frame appear.
+    CardIntro,
+    /// Normal interactive launcher
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub struct StartupIntroAnim {
+    pub phase: StartupIntroPhase,
+    pub timer: f32,
+    pub full_boot_mode: bool,
+    pub bgm_released: bool,
+    pub chime_played: bool,
+    pub target_bg_synced: bool,
+}
+
+impl StartupIntroAnim {
+    pub const BRAND_DURATION_SEC: f32 = 2.70;
+    pub const LEGAL_DURATION_SEC: f32 = 5.00;
+    pub const FADE_TO_BLUE_SEC: f32 = 1.15;
+    pub const WAVES_REVEAL_SEC: f32 = 1.05;
+    pub const CARD_SLIDE_END_SEC: f32 = 0.64;
+    pub const CARD_GROW_END_SEC: f32 = 1.10;
+    pub const CARD_INTRO_TOTAL_SEC: f32 = 1.56;
+
+    pub fn new(full_boot_enabled: bool) -> Self {
+        if full_boot_enabled {
+            Self {
+                phase: StartupIntroPhase::BrandSplash,
+                timer: 0.0,
+                full_boot_mode: true,
+                bgm_released: false,
+                chime_played: false,
+                target_bg_synced: false,
+            }
+        } else {
+            Self {
+                phase: StartupIntroPhase::CardIntro,
+                timer: 0.0,
+                full_boot_mode: false,
+                bgm_released: true,
+                chime_played: false,
+                target_bg_synced: true,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn done() -> Self {
+        Self {
+            phase: StartupIntroPhase::Done,
+            timer: 0.0,
+            full_boot_mode: false,
+            bgm_released: true,
+            chime_played: true,
+            target_bg_synced: true,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase != StartupIntroPhase::Done
+    }
+
+    pub fn is_fullscreen_boot_stage(&self) -> bool {
+        matches!(
+            self.phase,
+            StartupIntroPhase::BrandSplash
+                | StartupIntroPhase::LegalNotice
+                | StartupIntroPhase::FadeToBlue
+                | StartupIntroPhase::WavesReveal
+        )
+    }
+
+    /// Allows the user to advance past the BrandSplash or LegalNotice cleanly with Enter/Space/Confirm.
+    pub fn skip_notice_stage(&mut self) {
+        match self.phase {
+            StartupIntroPhase::BrandSplash if self.timer >= 0.45 => {
+                self.phase = StartupIntroPhase::LegalNotice;
+                self.timer = 0.0;
+            }
+            StartupIntroPhase::LegalNotice if self.timer >= 0.45 => {
+                self.phase = StartupIntroPhase::FadeToBlue;
+                self.timer = 0.0;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if self.phase == StartupIntroPhase::Done {
+            return;
+        }
+        self.timer += dt;
+        match self.phase {
+            StartupIntroPhase::BrandSplash => {
+                if self.timer >= Self::BRAND_DURATION_SEC {
+                    self.phase = StartupIntroPhase::LegalNotice;
+                    self.timer = 0.0;
+                }
+            }
+            StartupIntroPhase::LegalNotice => {
+                if self.timer >= Self::LEGAL_DURATION_SEC {
+                    self.phase = StartupIntroPhase::FadeToBlue;
+                    self.timer = 0.0;
+                }
+            }
+            StartupIntroPhase::FadeToBlue => {
+                if self.timer >= Self::FADE_TO_BLUE_SEC {
+                    self.phase = StartupIntroPhase::WavesReveal;
+                    self.timer = 0.0;
+                }
+            }
+            StartupIntroPhase::WavesReveal => {
+                if self.timer >= Self::WAVES_REVEAL_SEC {
+                    self.phase = StartupIntroPhase::CardIntro;
+                    self.timer = 0.0;
+                }
+            }
+            StartupIntroPhase::CardIntro => {
+                if self.timer >= Self::CARD_INTRO_TOTAL_SEC {
+                    self.phase = StartupIntroPhase::Done;
+                    self.timer = 0.0;
+                }
+            }
+            StartupIntroPhase::Done => {}
+        }
+    }
+
+    /// Smooth fade-in/hold/fade-out envelope for BrandSplash and LegalNotice stages.
+    pub fn notice_alpha(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::BrandSplash => {
+                let fade_in = 0.65_f32;
+                let fade_out_start = Self::BRAND_DURATION_SEC - 0.65;
+                if self.timer < fade_in {
+                    let u = (self.timer / fade_in).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                } else if self.timer > fade_out_start {
+                    let u = ((self.timer - fade_out_start) / 0.65).clamp(0.0, 1.0);
+                    1.0 - (u * u * (3.0 - 2.0 * u))
+                } else {
+                    1.0
+                }
+            }
+            StartupIntroPhase::LegalNotice => {
+                let fade_in = 0.70_f32;
+                let fade_out_start = Self::LEGAL_DURATION_SEC - 0.75;
+                if self.timer < fade_in {
+                    let u = (self.timer / fade_in).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                } else if self.timer > fade_out_start {
+                    let u = ((self.timer - fade_out_start) / 0.75).clamp(0.0, 1.0);
+                    1.0 - (u * u * (3.0 - 2.0 * u))
+                } else {
+                    1.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Smooth black -> PS4 blue gradient alpha during FadeToBlue / WavesReveal.
+    pub fn blue_bg_alpha(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::BrandSplash | StartupIntroPhase::LegalNotice => 0.0,
+            StartupIntroPhase::FadeToBlue => {
+                let u = (self.timer / Self::FADE_TO_BLUE_SEC).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            }
+            StartupIntroPhase::WavesReveal | StartupIntroPhase::CardIntro | StartupIntroPhase::Done => 1.0,
+        }
+    }
+
+    /// Smooth wave ribbons & PS symbols alpha during WavesReveal.
+    pub fn waves_alpha(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::BrandSplash
+            | StartupIntroPhase::LegalNotice
+            | StartupIntroPhase::FadeToBlue => 0.0,
+            StartupIntroPhase::WavesReveal => {
+                let u = (self.timer / Self::WAVES_REVEAL_SEC).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            }
+            StartupIntroPhase::CardIntro | StartupIntroPhase::Done => 1.0,
+        }
+    }
+
+    /// Opacity of the carousel cards during CardIntro.
+    pub fn card_intro_alpha(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::Done => 1.0,
+            StartupIntroPhase::CardIntro => {
+                let u = (self.timer / 0.30).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Right-to-left horizontal slide offset (in px) while cards enter small and proportion themselves.
+    pub fn card_intro_slide_offset_x(&self, card_idx: usize) -> f32 {
+        if self.phase != StartupIntroPhase::CardIntro {
+            return 0.0;
+        }
+        let u = (self.timer / Self::CARD_SLIDE_END_SEC).clamp(0.0, 1.0);
+        let remain = (1.0 - u).powi(4); // Quintic-like silky deceleration
+        // Base rightward start + subtle per-card spacing expansion so cards proportion themselves as they glide left
+        let per_card_spread = (card_idx as f32).min(9.0) * 38.0;
+        (340.0 + per_card_spread) * remain
+    }
+
+    /// Uniform scale multiplier during CardIntro: starts small (0.62x) while sliding right-to-left,
+    /// then smoothly grows to full resting size (1.00x).
+    pub fn card_intro_scale_mult(&self) -> f32 {
+        if self.phase != StartupIntroPhase::CardIntro {
+            return 1.0;
+        }
+        if self.timer < Self::CARD_SLIDE_END_SEC {
+            0.62
+        } else {
+            let u = ((self.timer - Self::CARD_SLIDE_END_SEC)
+                / (Self::CARD_GROW_END_SEC - Self::CARD_SLIDE_END_SEC))
+                .clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - u).powi(3);
+            0.62 + 0.38 * eased
+        }
+    }
+
+    /// Reveal factor (0.0 -> 1.0) for the selected card's focal boost, blue border, cyan ripples,
+    /// Start bar, and details HUD — stays 0.0 until ALL cards have finished growing to normal size!
+    pub fn card_intro_selection_reveal(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::Done => 1.0,
+            StartupIntroPhase::CardIntro => {
+                if self.timer <= Self::CARD_GROW_END_SEC {
+                    0.0
+                } else {
+                    let u = ((self.timer - Self::CARD_GROW_END_SEC)
+                        / (Self::CARD_INTRO_TOTAL_SEC - Self::CARD_GROW_END_SEC))
+                        .clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Top bar & footer reveal alpha during CardIntro.
+    pub fn chrome_alpha(&self) -> f32 {
+        match self.phase {
+            StartupIntroPhase::Done => 1.0,
+            StartupIntroPhase::CardIntro => {
+                let u = ((self.timer - 0.78) / 0.40).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
 pub struct Ps4Dashboard;
 
 impl Ps4Dashboard {
+    /// Computes an aspect-preserving ("cover") floating-point UV rectangle with smooth sub-pixel zoom.
+    /// Painting a fixed `screen_rect` mesh with animated UVs bypasses egui's integer-pixel rect rounding,
+    /// eliminating the 1px stair-step stutter during slow Ken Burns background breathing animations.
+    pub fn compute_cover_zoom_uv(tex_size: Vec2, screen_size: Vec2, zoom: f32) -> Rect {
+        let safe_zoom = zoom.max(1.0);
+        let (base_uv_w, base_uv_h) = if tex_size.x > 0.0
+            && tex_size.y > 0.0
+            && screen_size.x > 0.0
+            && screen_size.y > 0.0
+        {
+            let tex_aspect = tex_size.x / tex_size.y;
+            let screen_aspect = screen_size.x / screen_size.y;
+            if tex_aspect > screen_aspect {
+                (screen_aspect / tex_aspect, 1.0)
+            } else {
+                (1.0, tex_aspect / screen_aspect)
+            }
+        } else {
+            (1.0, 1.0)
+        };
+
+        let uv_w = (base_uv_w / safe_zoom).clamp(0.01, 1.0);
+        let uv_h = (base_uv_h / safe_zoom).clamp(0.01, 1.0);
+        Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(uv_w, uv_h))
+    }
+
+    /// Paints a texture over `screen_rect` using GPU sub-pixel UV interpolation (zero pixel-snapping jitter).
+    pub fn paint_smooth_zoomed_background(
+        painter: &egui::Painter,
+        screen_rect: Rect,
+        tex: &egui::TextureHandle,
+        zoom: f32,
+        tint: Color32,
+    ) {
+        let uv = Self::compute_cover_zoom_uv(tex.size_vec2(), screen_rect.size(), zoom);
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        mesh.add_rect_with_uv(screen_rect, uv, tint);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
     /// Render dynamic background:
-    /// - If on Güncellemeleri Denetle: 100% Procedural real-time PlayStation 4 dynamic background!
+    /// - If on Güncellemeleri Denetle or BIOS & Firmware: 100% Procedural real-time PlayStation 4 dynamic background!
     /// - If on a game: That game's picture FULLY covers the background with ambient PS4 particle overlay!
     /// - Smooth Fade Through Black: Controlled via black_overlay_opacity (cubic ease-in-out dual layer)
     pub fn render_dynamic_background(
@@ -80,19 +609,18 @@ impl Ps4Dashboard {
             // GAME IS SELECTED: Game photo FULLY covers background!
             let bg_key = format!("{}_bg", game.id);
             if let Some(tex) = textures.get(&bg_key) {
-                // 4. Ken Burns Ambient Breathing FX (Smooth, subtle depth zoom 1.000 -> 1.035)
-                let period = 18.0;
-                let norm = (elapsed_sec * (2.0 * std::f32::consts::PI / period)).sin() * 0.5 + 0.5;
-                let smooth_t = norm * norm * (3.0 - 2.0 * norm); // Cubic ease-in-out
-                let breathing_scale = 1.000 + 0.035 * smooth_t;
+                // Smooth sub-pixel Ken Burns breathing zoom via GPU UV interpolation (1.000 -> 1.045)
+                let period = 20.0_f32;
+                let phase = (elapsed_sec % period) * (std::f32::consts::TAU / period);
+                let breathing_scale = 1.000 + 0.045 * (0.5 - 0.5 * phase.cos());
 
-                let draw_size = screen_rect.size() * breathing_scale;
-                let draw_rect = Rect::from_center_size(screen_rect.center(), draw_size);
-
-                egui::Image::new(tex)
-                    .fit_to_exact_size(draw_size)
-                    .tint(Color32::WHITE) // 100% full vibrant image
-                    .paint_at(ui, draw_rect);
+                Self::paint_smooth_zoomed_background(
+                    &painter,
+                    screen_rect,
+                    tex,
+                    breathing_scale,
+                    Color32::WHITE,
+                );
 
                 // Subtle dynamic PS4 atmospheric overlay over wallpaper
                 Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.40);
@@ -103,7 +631,7 @@ impl Ps4Dashboard {
             // "KEŞFET & GEREKSİNİMLER" IS SELECTED:
             Self::render_discovery_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
         } else {
-            // "GÜNCELLEMELERİ DENETLE" IS SELECTED:
+            // "GÜNCELLEMELERİ DENETLE" / "BİOS & FİRMWARE" IS SELECTED:
             Self::render_ps4_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
         }
 
@@ -203,7 +731,36 @@ impl Ps4Dashboard {
         elapsed_sec: f32,
         alpha_factor: f32,
     ) {
+        Self::render_ps4_procedural_background_layered(
+            ui,
+            screen_rect,
+            elapsed_sec,
+            alpha_factor,
+            alpha_factor,
+        );
+    }
+
+    /// Layered PS4 background renderer supporting independent blue-gradient fade and waves/symbols fade
+    /// for the PlayStation cold-boot startup sequence.
+    pub fn render_ps4_procedural_background_layered(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        bg_alpha: f32,
+        waves_alpha: f32,
+    ) {
         let painter = ui.painter_at(screen_rect);
+        let bg_alpha = bg_alpha.clamp(0.0, 1.0);
+        let waves_alpha = waves_alpha.clamp(0.0, 1.0);
+
+        if bg_alpha < 0.999 {
+            painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::BLACK);
+        }
+
+        if bg_alpha <= 0.002 {
+            return;
+        }
+
         let w = screen_rect.width();
         let h = screen_rect.height();
         let t = elapsed_sec;
@@ -234,7 +791,7 @@ impl Ps4Dashboard {
                 let r = (2.0 + intensity_sq * 18.0) as u8;
                 let g = (8.0 + intensity_sq * 52.0) as u8;
                 let b = (26.0 + intensity_sq * 145.0) as u8;
-                let a = (255.0 * alpha_factor).clamp(0.0, 255.0) as u8;
+                let a = (255.0 * bg_alpha).clamp(0.0, 255.0) as u8;
 
                 mesh.colored_vertex(Pos2::new(x, y), Color32::from_rgba_unmultiplied(r, g, b, a));
             }
@@ -253,12 +810,16 @@ impl Ps4Dashboard {
         }
         painter.add(mesh);
 
+        if waves_alpha <= 0.002 {
+            return;
+        }
+
         // 2. Layer 3 (Deep Broad Background Ribbon)
         Self::draw_flowing_ribbon(
             &painter,
             screen_rect,
             t,
-            alpha_factor,
+            waves_alpha,
             0.58,
             38.0,
             2.4,
@@ -267,9 +828,9 @@ impl Ps4Dashboard {
             5.2,
             0.22,
             120.0,
-            Color32::from_rgba_unmultiplied(0, 140, 220, (50.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(2, 12, 45, (6.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(40, 160, 255, (65.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(0, 140, 220, (50.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(2, 12, 45, (6.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(40, 160, 255, (65.0 * waves_alpha) as u8),
             1.4,
         );
 
@@ -278,7 +839,7 @@ impl Ps4Dashboard {
             &painter,
             screen_rect,
             t,
-            alpha_factor,
+            waves_alpha,
             0.36,
             42.0,
             3.2,
@@ -287,9 +848,9 @@ impl Ps4Dashboard {
             6.5,
             0.50,
             80.0,
-            Color32::from_rgba_unmultiplied(30, 140, 255, (75.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(4, 25, 80, (10.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(120, 215, 255, (130.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(30, 140, 255, (75.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(4, 25, 80, (10.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(120, 215, 255, (130.0 * waves_alpha) as u8),
             1.8,
         );
 
@@ -298,7 +859,7 @@ impl Ps4Dashboard {
             &painter,
             screen_rect,
             t,
-            alpha_factor,
+            waves_alpha,
             0.46,
             48.0,
             3.8,
@@ -307,14 +868,173 @@ impl Ps4Dashboard {
             7.2,
             -0.38,
             65.0,
-            Color32::from_rgba_unmultiplied(0, 220, 255, (100.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(0, 45, 130, (15.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(180, 245, 255, (180.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(0, 220, 255, (100.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(0, 45, 130, (15.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(180, 245, 255, (180.0 * waves_alpha) as u8),
             2.2,
         );
 
         // 5. Floating PlayStation Geometric Shapes & Ambient Bokeh Orbs
-        Self::draw_floating_ps_particles(&painter, screen_rect, t, alpha_factor);
+        Self::draw_floating_ps_particles(&painter, screen_rect, t, waves_alpha);
+    }
+
+    /// Renders Stages 1–4 of the optional PS4-style cold-boot sequence:
+    /// BrandSplash (SCREAMANGEL) -> LegalNotice (MIT & Sony/Santa Monica) -> FadeToBlue -> WavesReveal.
+    pub fn render_startup_boot_stage(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        intro: &StartupIntroAnim,
+    ) {
+        let painter = ui.painter_at(screen_rect);
+
+        match intro.phase {
+            StartupIntroPhase::BrandSplash => {
+                painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::BLACK);
+                let alpha = intro.notice_alpha();
+                if alpha <= 0.005 {
+                    return;
+                }
+
+                let progress = (intro.timer / StartupIntroAnim::BRAND_DURATION_SEC).clamp(0.0, 1.0);
+                let scale = 0.94 + 0.07 * progress;
+                let center = screen_rect.center();
+
+                // Soft subtle cyan-blue backglow behind the brand wordmark
+                let halo_a = (28.0 * alpha).clamp(0.0, 255.0) as u8;
+                painter.circle_filled(
+                    Pos2::new(center.x, center.y - 6.0),
+                    (screen_rect.width() * 0.16).clamp(150.0, 260.0),
+                    Color32::from_rgba_unmultiplied(0, 165, 255, halo_a),
+                );
+
+                // Outer luminous cyan shadow behind SCREAMANGEL
+                let glow_a = (115.0 * alpha).clamp(0.0, 255.0) as u8;
+                painter.text(
+                    Pos2::new(center.x, center.y - 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    "S C R E A M A N G E L",
+                    egui::FontId::new(46.0 * scale, egui::FontFamily::Name("GodOfWar".into())),
+                    Color32::from_rgba_unmultiplied(0, 215, 255, glow_a),
+                );
+
+                // Crisp main white wordmark
+                let text_a = (255.0 * alpha).clamp(0.0, 255.0) as u8;
+                painter.text(
+                    Pos2::new(center.x, center.y - 16.0),
+                    egui::Align2::CENTER_CENTER,
+                    "S C R E A M A N G E L",
+                    egui::FontId::new(45.5 * scale, egui::FontFamily::Name("GodOfWar".into())),
+                    Color32::from_rgba_unmultiplied(245, 250, 255, text_a),
+                );
+
+                // Expanding minimalist hairline rule
+                let line_eased = 1.0 - (1.0 - (intro.timer / 0.95).clamp(0.0, 1.0)).powi(3);
+                let half_line = 145.0 * line_eased;
+                let line_a = (145.0 * alpha).clamp(0.0, 255.0) as u8;
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - half_line, center.y + 24.0),
+                        Pos2::new(center.x + half_line, center.y + 24.0),
+                    ],
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(0, 220, 255, line_a)),
+                );
+
+                let sub_a = (180.0 * alpha).clamp(0.0, 255.0) as u8;
+                painter.text(
+                    Pos2::new(center.x, center.y + 46.0),
+                    egui::Align2::CENTER_CENTER,
+                    "github.com/ScreamAngel",
+                    egui::FontId::proportional(13.5),
+                    Color32::from_rgba_unmultiplied(175, 195, 220, sub_a),
+                );
+            }
+            StartupIntroPhase::LegalNotice => {
+                painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::BLACK);
+                let alpha = intro.notice_alpha();
+                if alpha <= 0.005 {
+                    return;
+                }
+
+                let box_w = (screen_rect.width() * 0.62).clamp(520.0, 780.0);
+                let box_h = 370.0;
+                let box_rect = Rect::from_center_size(screen_rect.center(), Vec2::new(box_w, box_h));
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(box_rect), |ui| {
+                    ui.multiply_opacity(alpha);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("BİLGİLENDİRME VE LİSANS")
+                                .font(egui::FontId::proportional(17.0))
+                                .color(Color32::from_rgb(0, 220, 255))
+                                .strong(),
+                        );
+                        ui.add_space(12.0);
+                        let sep_rect = ui.allocate_exact_size(Vec2::new(box_w * 0.72, 1.0), egui::Sense::hover()).0;
+                        ui.painter().line_segment(
+                            [sep_rect.left_center(), sep_rect.right_center()],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+                        );
+                        ui.add_space(22.0);
+
+                        ui.label(
+                            egui::RichText::new(
+                                "Bu proje tamamen açık kaynaklıdır ve hiçbir ticari kazanç amacı gütmemektedir. \
+                                 Bu kaynak kodu üzerinden veya benzer yapıda kendi projesini geliştiren geliştiricilerin, \
+                                 çalışmalarında geliştirici kullanıcı adını (ScreamAngel) belirtmeleri rica olunur.",
+                            )
+                            .font(egui::FontId::proportional(14.5))
+                            .color(Color32::from_rgb(232, 238, 248)),
+                        );
+
+                        ui.add_space(18.0);
+
+                        ui.label(
+                            egui::RichText::new("Bu yazılım MIT Lisansı ile korunmakta ve dağıtılmaktadır.")
+                                .font(egui::FontId::proportional(14.5))
+                                .color(Color32::from_rgb(210, 228, 248))
+                                .strong(),
+                        );
+
+                        ui.add_space(18.0);
+
+                        ui.label(
+                            egui::RichText::new(
+                                "Uygulama içerisinde yer alan tüm oyun adları, kapak görselleri, arkaplan fotoğrafları, \
+                                 oyun dosyaları ve oyun içi müziklerin tüm telif ve fikri mülkiyet hakları \
+                                 Sony Interactive Entertainment ve Santa Monica Studio'ya aittir.",
+                            )
+                            .font(egui::FontId::proportional(13.5))
+                            .color(Color32::from_rgb(175, 188, 208)),
+                        );
+
+                        ui.add_space(26.0);
+                        let bot_sep = ui.allocate_exact_size(Vec2::new(box_w * 0.45, 1.0), egui::Sense::hover()).0;
+                        ui.painter().line_segment(
+                            [bot_sep.left_center(), bot_sep.right_center()],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                        );
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("Üst menü ayarlarından tek tuşla kapatılabilir  •  Geçmek için Enter / ✕")
+                                .font(egui::FontId::proportional(11.5))
+                                .color(Color32::from_rgb(120, 136, 160)),
+                        );
+                    });
+                });
+            }
+            StartupIntroPhase::FadeToBlue | StartupIntroPhase::WavesReveal => {
+                Self::render_ps4_procedural_background_layered(
+                    ui,
+                    screen_rect,
+                    elapsed_sec,
+                    intro.blue_bg_alpha(),
+                    intro.waves_alpha(),
+                );
+            }
+            StartupIntroPhase::CardIntro | StartupIntroPhase::Done => {}
+        }
     }
 
     fn draw_flowing_ribbon(
@@ -502,7 +1222,7 @@ impl Ps4Dashboard {
 
                 // Collection Header in Spartan Font (No PS logo)
                 ui.label(
-                    egui::RichText::new("GOD OF WAR COLLECTION  v0.3")
+                    egui::RichText::new("GOD OF WAR COLLECTION  v0.4")
                         .font(egui::FontId::new(16.0, egui::FontFamily::Name("GodOfWar".into())))
                         .color(theme.gold),
                 );
@@ -575,7 +1295,7 @@ impl Ps4Dashboard {
 
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("v0.3")
+                    egui::RichText::new("v0.4")
                         .font(egui::FontId::proportional(11.0))
                         .color(theme.ps_cyan)
                         .strong(),
@@ -625,6 +1345,126 @@ impl Ps4Dashboard {
         });
     }
 
+    /// Paints expanding full-opacity cyan shockwave ripples emitted at the peak of the card launch pop.
+    pub fn paint_launch_shockwaves(
+        painter: &egui::Painter,
+        card_rect: Rect,
+        transition: &GameTransitionAnim,
+    ) {
+        let waves = transition.launch_shockwaves();
+        for (idx, (expand, alpha, stroke_w)) in waves.iter().enumerate() {
+            if *alpha <= 0.01 {
+                continue;
+            }
+            let wave_rect = card_rect.expand(*expand);
+            let corner_r = (16.0 + expand * 0.42).round().min(48.0) as u8;
+            let a = (*alpha * 255.0).clamp(0.0, 255.0) as u8;
+            let color = if idx == 0 {
+                Color32::from_rgba_unmultiplied(190, 248, 255, a)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 225, 255, a)
+            };
+            painter.rect_stroke(
+                wave_rect,
+                CornerRadius::same(corner_r),
+                Stroke::new(*stroke_w, color),
+                StrokeKind::Outside,
+            );
+        }
+    }
+
+    /// Minimalist running-game view: clean game artwork backdrop + ONLY the animated "Zorla Kapat" button.
+    /// Returns `(clicked_force_close, is_hovered)`.
+    pub fn render_running_game_overlay(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        bg_tex: Option<&egui::TextureHandle>,
+        elapsed_sec: f32,
+        transition: &GameTransitionAnim,
+    ) -> (bool, bool) {
+        let painter = ui.painter_at(screen_rect);
+
+        if let Some(tex) = bg_tex {
+            Self::paint_smooth_zoomed_background(
+                &painter,
+                screen_rect,
+                tex,
+                1.025,
+                Color32::WHITE,
+            );
+        } else {
+            Self::render_ps4_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
+        }
+
+        // Subtle dark atmospheric tint so the Force Close button pops cleanly
+        painter.rect_filled(
+            screen_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(6, 10, 18, 125),
+        );
+
+        let p = transition.force_close_button_progress();
+        if p <= 0.005 {
+            return (false, false);
+        }
+
+        let scale = 0.84 + 0.16 * p;
+        let offset_y = 34.0 * (1.0 - p);
+        let btn_size = Vec2::new(236.0 * scale, 52.0 * scale);
+        let btn_center = Pos2::new(screen_rect.center().x, screen_rect.center().y + offset_y);
+        let btn_rect = Rect::from_center_size(btn_center, btn_size);
+
+        let response = ui.allocate_rect(btn_rect, egui::Sense::click());
+        let hovered = response.hovered();
+        let active_rect = if hovered {
+            Rect::from_center_size(Pos2::new(btn_center.x, btn_center.y - 1.5), btn_size * 1.03)
+        } else {
+            btn_rect
+        };
+        let corner_r = (active_rect.height() * 0.5).round().min(32.0) as u8;
+
+        // Soft crimson glow halo
+        let glow_alpha = ((if hovered { 95.0 } else { 48.0 }) * p).clamp(0.0, 255.0) as u8;
+        painter.rect_filled(
+            active_rect.expand(if hovered { 9.0 } else { 5.0 }),
+            CornerRadius::same(corner_r.saturating_add(6)),
+            Color32::from_rgba_unmultiplied(230, 42, 56, glow_alpha),
+        );
+
+        // Glassmorphic crimson pill body
+        let fill_alpha = ((if hovered { 242.0 } else { 215.0 }) * p).clamp(0.0, 255.0) as u8;
+        let fill_col = if hovered {
+            Color32::from_rgba_unmultiplied(212, 38, 52, fill_alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(168, 28, 40, fill_alpha)
+        };
+        painter.rect_filled(active_rect, CornerRadius::same(corner_r), fill_col);
+
+        // Crisp rim border
+        let stroke_alpha = ((if hovered { 245.0 } else { 185.0 }) * p).clamp(0.0, 255.0) as u8;
+        painter.rect_stroke(
+            active_rect,
+            CornerRadius::same(corner_r),
+            Stroke::new(
+                if hovered { 2.0 } else { 1.4 },
+                Color32::from_rgba_unmultiplied(255, 135, 145, stroke_alpha),
+            ),
+            StrokeKind::Inside,
+        );
+
+        // Crisp label
+        let text_alpha = (255.0 * p).clamp(0.0, 255.0) as u8;
+        painter.text(
+            active_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "⏹  Zorla Kapat",
+            egui::FontId::proportional(15.5 * scale),
+            Color32::from_rgba_unmultiplied(255, 255, 255, text_alpha),
+        );
+
+        (response.clicked(), hovered)
+    }
+
     /// Render Hero Focus Carousel (Large Console 10-Foot Format with Focal Zoom)
     pub fn render_ps4_carousel(
         ui: &mut egui::Ui,
@@ -634,6 +1474,9 @@ impl Ps4Dashboard {
         out_selected_index: &mut usize,
         anim_scroll_x: f32,
         scales: &[f32],
+        elapsed_sec: f32,
+        transition: &GameTransitionAnim,
+        startup_intro: &StartupIntroAnim,
         textures: &TextureStore,
         audio: &AudioEngine,
         theme: &Ps4Theme,
@@ -642,6 +1485,7 @@ impl Ps4Dashboard {
         config: &LauncherConfig,
         base_dir: &Path,
         out_browse_game: &mut Option<String>,
+        out_launched_card_rect: &mut Option<Rect>,
     ) {
         let total_items = games.len() + 3; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
         // Dynamic Hero Card sizing (Square 1:1.04 format as requested)
@@ -661,46 +1505,129 @@ impl Ps4Dashboard {
             cur_x += w + card_gap;
         }
 
+        // Draw selected card last so its cyan waves & launch growth pop cleanly above neighbors
+        let mut draw_order: Vec<usize> = (0..total_items).filter(|&idx| idx != selected_index).collect();
+        if selected_index < total_items {
+            draw_order.push(selected_index);
+        }
+
+        let interactive = !transition.is_launching_or_running() && !startup_intro.is_active();
+        let ui_alpha = transition.dashboard_alpha() * startup_intro.card_intro_alpha();
+        let selection_reveal = startup_intro.card_intro_selection_reveal();
+        let intro_scale_mult = startup_intro.card_intro_scale_mult();
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(carousel_rect), |ui| {
-            for i in 0..total_items {
+            for i in draw_order {
                 let is_selected = i == selected_index;
-                let scale = scales.get(i).copied().unwrap_or(1.0);
-                let w = base_card_w * scale;
-                let h = base_card_h * scale;
+                let base_scale = scales.get(i).copied().unwrap_or(1.0);
+                let base_w = base_card_w * base_scale;
+                let base_h = base_card_h * base_scale;
 
-                let card_x = card_xs[i];
+                let card_x = card_xs[i] + startup_intro.card_intro_slide_offset_x(i);
                 // Center vertically within the carousel shelf
-                let card_y = carousel_rect.min.y + 12.0 + (base_card_h * 1.15 - h) * 0.5;
-                let item_rect = Rect::from_min_size(Pos2::new(card_x, card_y), Vec2::new(w, h));
+                let card_y = carousel_rect.min.y + 12.0 + (base_card_h * 1.15 - base_h) * 0.5;
+                let rest_rect = Rect::from_min_size(Pos2::new(card_x, card_y), Vec2::new(base_w, base_h));
 
-                if item_rect.max.x < carousel_rect.min.x - 120.0 || item_rect.min.x > carousel_rect.max.x + 120.0 {
+                let scale_mult = transition.card_scale_multiplier(i, selected_index) * intro_scale_mult;
+                if scale_mult <= 0.01 {
+                    continue;
+                }
+                let item_rect = Rect::from_center_size(rest_rect.center(), rest_rect.size() * scale_mult);
+                let w = item_rect.width();
+                let h = item_rect.height();
+
+                if item_rect.max.x < carousel_rect.min.x - 120.0 || item_rect.min.x > carousel_rect.max.x + 260.0 {
                     continue;
                 }
 
-                let painter = ui.painter_at(item_rect.expand(24.0));
+                if transition.is_launching() && i == transition.launched_card_index {
+                    *out_launched_card_rect = Some(item_rect);
+                }
 
-                let response = ui.allocate_rect(item_rect, egui::Sense::click());
-                if response.clicked() && !is_selected {
+                let painter = ui.painter_at(item_rect.expand(44.0));
+
+                let response = ui.allocate_rect(
+                    item_rect,
+                    if interactive { egui::Sense::click() } else { egui::Sense::hover() },
+                );
+                if interactive && response.clicked() && !is_selected {
                     *out_selected_index = i;
                     audio.play_nav();
                 }
 
-                // Selected Card: Hero Glow & Electric Cyan Accent Border
-                if is_selected {
-                    let glow_rect = item_rect.expand(7.0);
+                // Selected Card: Continuous Ambient Cyan Wave Ripples + Glowing Accent Border
+                // (During startup CardIntro, only appears AFTER all cards finish growing to normal size!)
+                if is_selected && selection_reveal > 0.01 {
+                    let sel_alpha = ui_alpha * selection_reveal;
+                    let is_launch_target = transition.is_launching() && i == transition.launched_card_index;
+                    let flash = if is_launch_target {
+                        transition.launch_flash_intensity()
+                    } else {
+                        0.0
+                    };
+
+                    // Gentle continuous outward cyan ripple rings on the selected card's blue frame
+                    if !is_launch_target {
+                        let ripple_period = 2.4_f32;
+                        for wave_i in 0..2 {
+                            let p = ((elapsed_sec / ripple_period) + wave_i as f32 * 0.5) % 1.0;
+                            let ease = 1.0 - (1.0 - p).powi(2);
+                            let expand = 3.0 + 24.0 * ease;
+                            let wave_alpha = ((1.0 - p).powi(2) * 0.52 * sel_alpha * 255.0).clamp(0.0, 255.0) as u8;
+                            if wave_alpha > 2 {
+                                let wave_rect = item_rect.expand(expand);
+                                let wave_r = (16.0 + expand * 0.45).round().min(36.0) as u8;
+                                let wave_w = 2.2 - 1.2 * ease;
+                                painter.rect_stroke(
+                                    wave_rect,
+                                    CornerRadius::same(wave_r),
+                                    Stroke::new(wave_w, Color32::from_rgba_unmultiplied(0, 222, 255, wave_alpha)),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                        }
+                    }
+
+                    // Breathing aura + launch peak flash halo
+                    let breath = 0.5 + 0.5 * (elapsed_sec * 2.4).sin();
+                    let glow_expand = 7.0 + 2.0 * breath + 12.0 * flash;
+                    let glow_rect = item_rect.expand(glow_expand);
+                    let glow_alpha = ((56.0 + 18.0 * breath + 145.0 * flash) * sel_alpha).clamp(0.0, 255.0) as u8;
+                    let glow_col = if flash > 0.05 {
+                        Self::lerp_color(
+                            Color32::from_rgba_unmultiplied(0, 215, 255, glow_alpha),
+                            Color32::from_rgba_unmultiplied(210, 250, 255, glow_alpha),
+                            flash * 0.75,
+                        )
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 215, 255, glow_alpha)
+                    };
                     painter.rect_filled(
                         glow_rect,
-                        CornerRadius::same(20),
-                        Color32::from_rgba_unmultiplied(0, 215, 255, 60),
+                        CornerRadius::same((20.0 + 6.0 * flash).round() as u8),
+                        glow_col,
                     );
 
+                    // Crisp blue border (flashes white-cyan at launch peak)
+                    let base_border_col = if flash > 0.02 {
+                        Self::lerp_color(theme.ps_cyan, Color32::from_rgb(235, 252, 255), flash)
+                    } else {
+                        Self::lerp_color(theme.ps_cyan, Color32::from_rgb(95, 240, 255), breath * 0.25)
+                    };
+                    let border_col = Color32::from_rgba_unmultiplied(
+                        base_border_col.r(),
+                        base_border_col.g(),
+                        base_border_col.b(),
+                        (255.0 * selection_reveal).clamp(0.0, 255.0) as u8,
+                    );
+                    let border_width = 2.8 + 2.4 * flash;
                     painter.rect_stroke(
                         item_rect,
                         CornerRadius::same(16),
-                        Stroke::new(2.8, theme.ps_cyan),
+                        Stroke::new(border_width, border_col),
                         StrokeKind::Outside,
                     );
-                } else if response.hovered() {
+                } else if interactive && response.hovered() {
                     painter.rect_stroke(
                         item_rect,
                         CornerRadius::same(16),
@@ -867,8 +1794,12 @@ impl Ps4Dashboard {
                     );
                 }
 
-                // EXACT PS4 START BAR (Right below selected card)
-                if is_selected {
+                // EXACT PS4 START BAR (Right below selected card — appears only once selection reveals!)
+                if is_selected && selection_reveal > 0.02 {
+                    ui.scope(|ui| {
+                    if selection_reveal < 0.999 {
+                        ui.multiply_opacity(selection_reveal);
+                    }
                     let start_bar_h = 36.0;
                     let start_bar_rect = Rect::from_min_size(
                         Pos2::new(item_rect.min.x + 6.0, item_rect.max.y + 10.0),
@@ -1153,6 +2084,7 @@ impl Ps4Dashboard {
                             );
                         }
                     }
+                    });
                 }
             }
         });
@@ -1457,7 +2389,7 @@ impl Ps4Dashboard {
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.3")
+                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.4")
                                 .color(theme.ps_cyan)
                                 .font(egui::FontId::proportional(13.5)),
                         );
@@ -1497,7 +2429,7 @@ impl Ps4Dashboard {
                             {
                                 audio.play_confirm();
                                 *status_msg = Some((
-                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.3)".to_string(),
+                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.4)".to_string(),
                                     false,
                                 ));
                             }
@@ -7719,7 +8651,7 @@ impl Ps4Dashboard {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.3")
+                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.4")
                             .font(egui::FontId::proportional(11.5))
                             .color(theme.ps_cyan)
                             .strong(),
@@ -7907,7 +8839,7 @@ impl Ps4Dashboard {
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.3", player_level, player_rank)).color(theme.gold).strong());
+                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.4", player_level, player_rank)).color(theme.gold).strong());
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
                                                     ui.label(egui::RichText::new("🟢 Çevrim İçi").color(Color32::from_rgb(0, 230, 140)));
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
@@ -8096,8 +9028,14 @@ impl Ps4Dashboard {
                                                     let _ = config.save(base_dir);
 
                                                     let want_fullscreen = *mode == "Tam Ekran";
-                                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(want_fullscreen));
-                                                    if !want_fullscreen {
+                                                    if want_fullscreen {
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                                                    } else {
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                                                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
                                                     }
 
@@ -8109,12 +9047,31 @@ impl Ps4Dashboard {
                                             }
                                         });
 
+                                        ui.add_space(6.0);
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "Açılış Animasyonu (PS4 Giriş)",
+                                            "Başlangıçta SCREAMANGEL logosu ve lisans ekranını gösterir. Kapatıldığında doğrudan ana ekrana girer.",
+                                            &mut config.startup_intro_enabled,
+                                            focus_idx == 9,
+                                        ) {
+                                            audio.play_confirm();
+                                            let _ = config.save(base_dir);
+                                            *status_msg = Some((
+                                                format!(
+                                                    "Açılış animasyonu {}.",
+                                                    if config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
+                                                ),
+                                                false,
+                                            ));
+                                        }
+
                                         ui.add_space(8.0);
                                         ui.separator();
                                         ui.add_space(8.0);
 
                                         ui.horizontal(|ui| {
-                                            let exit_focused = focus_idx == 9;
+                                            let exit_focused = focus_idx == 10;
                                             let exit_btn = egui::Button::new(
                                                 egui::RichText::new(if exit_focused { "▶  ⏻  Masaüstüne Dön / Çıkış (Esc)" } else { "  ⏻  Masaüstüne Dön / Çıkış (Esc)  " })
                                                     .font(egui::FontId::proportional(14.0))
@@ -8133,7 +9090,7 @@ impl Ps4Dashboard {
 
                                             ui.add_space(16.0);
                                             ui.label(
-                                                egui::RichText::new(format!("God of War Collection • v0.3 • {} Native", crate::platform::os_display_name()))
+                                                egui::RichText::new(format!("God of War Collection • v0.4 • {} Native", crate::platform::os_display_name()))
                                                     .color(theme.text_muted)
                                                     .font(egui::FontId::proportional(11.0)),
                                             );

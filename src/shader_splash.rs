@@ -19,6 +19,7 @@ impl ShaderSplashState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn start(&mut self, _ignored: u32) {
         self.is_active = true;
         self.start_time = Instant::now();
@@ -68,15 +69,16 @@ impl ShaderSplashOverlay {
         // 1. Pure dark backdrop
         painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::from_rgb(10, 8, 12));
 
-        // 2. Full cinematic artwork of God of War 3 (No load bar)
+        // 2. Full cinematic artwork of God of War 3 (Smooth GPU UV zoom, zero pixel-snapping)
         if let Some(tex) = textures.get("gow3_bg") {
-            let zoom = 1.0 + (elapsed * 0.005).min(0.03);
-            let zoomed_size = screen_rect.size() * zoom;
-            let zoomed_rect = Rect::from_center_size(screen_rect.center(), zoomed_size);
-            egui::Image::new(tex)
-                .fit_to_exact_size(zoomed_size)
-                .tint(Color32::from_rgba_unmultiplied(255, 255, 255, 220))
-                .paint_at(ui, zoomed_rect);
+            let zoom = 1.0 + (elapsed * 0.006).min(0.035);
+            crate::ps4_ui::Ps4Dashboard::paint_smooth_zoomed_background(
+                painter,
+                screen_rect,
+                tex,
+                zoom,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            );
         }
 
         // 3. Dark cinematic gradient overlay for high contrast
