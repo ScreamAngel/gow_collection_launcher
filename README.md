@@ -25,12 +25,12 @@
 
 | Game Title | Release Year | Original Platform | Target Engine / Emulator |
 | :--- | :---: | :---: | :--- |
-| **God of War** | 2005 | PlayStation 2 | PCSX2 |
-| **God of War II** | 2007 | PlayStation 2 | PCSX2 |
-| **God of War: Chains of Olympus** | 2008 | PlayStation Portable | PPSSPP |
+| **God of War** | 2005 | PlayStation 2 | [**PCSX2**](https://pcsx2.net/) |
+| **God of War II** | 2007 | PlayStation 2 | [**PCSX2**](https://pcsx2.net/) |
+| **God of War: Chains of Olympus** | 2008 | PlayStation Portable | [**PPSSPP**](https://www.ppsspp.org/) |
 | **God of War III Remastered** | 2010/2015 | PlayStation 4 / PC | [**GOW3 PC Launcher**](https://github.com/ScreamAngel/gow3_launcher/releases) |
-| **God of War: Ghost of Sparta** | 2010 | PlayStation Portable | PPSSPP |
-| **God of War: Ascension** | 2013 | PlayStation 3 | RPCS3 |
+| **God of War: Ghost of Sparta** | 2010 | PlayStation Portable | [**PPSSPP**](https://www.ppsspp.org/) |
+| **God of War: Ascension** | 2013 | PlayStation 3 | [**RPCS3**](https://rpcs3.net/) |
 
 ---
 
