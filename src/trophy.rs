@@ -508,6 +508,7 @@ impl TrophyStateDatabase {
 
     pub fn load(base_dir: &Path) -> Self {
         let mut db = Self::default();
+        db.last_updated = 0;
 
         let mut candidates = vec![
             base_dir.join("trophies_state.json"),
@@ -725,8 +726,8 @@ pub fn play_trophy_sound(_base_dir: &Path) {
         let path_to_play = if sound_path.is_file() {
             sound_path
         } else {
-            let tmp = std::env::temp_dir().join("gow3_trophy_pop.wav");
-            if !tmp.is_file() {
+            let tmp = std::env::temp_dir().join(format!("gow3_trophy_pop_{}.wav", std::process::id()));
+            if fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) == 0 {
                 let _ = fs::write(&tmp, TROPHY_SOUND_WAV);
             }
             tmp
@@ -741,8 +742,9 @@ pub fn play_trophy_sound(_base_dir: &Path) {
                     .stderr(std::process::Stdio::null())
                     .spawn()
                 {
-                    let _ = child.wait();
-                    return;
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return;
+                    }
                 }
             }
         });
@@ -1051,6 +1053,8 @@ impl TrophyWatcherService {
                     base_dir.join("../gow3-linux/user/trophy/NPWR08268_00.xml"),
                 ];
 
+                let mut last_xml_mtimes: HashMap<PathBuf, SystemTime> = HashMap::new();
+
                 let mut last_log_sizes: HashMap<PathBuf, u64> = HashMap::new();
                 for p in &log_candidates {
                     if let Ok(meta) = fs::metadata(p) {
@@ -1074,11 +1078,12 @@ impl TrophyWatcherService {
                         "tr".to_string()
                     };
 
-                    // 1. Log Tailer: Inspect all log candidates for newly appended lines
+                    // 1. Log Tailer: Inspect all log candidates for newly appended lines (lossy UTF-8 safe)
                     for p in &log_candidates {
                         if let Ok(meta) = fs::metadata(p) {
                             let curr_len = meta.len();
-                            let last_size = last_log_sizes.entry(p.clone()).or_insert(curr_len);
+                            // If file didn't exist at thread startup, start from offset 0 so early unlocks aren't skipped!
+                            let last_size = last_log_sizes.entry(p.clone()).or_insert(0);
 
                             if curr_len < *last_size {
                                 *last_size = 0;
@@ -1087,11 +1092,13 @@ impl TrophyWatcherService {
                             if curr_len > *last_size {
                                 if let Ok(mut f) = fs::File::open(p) {
                                     use std::io::{Read, Seek, SeekFrom};
-                                    let _ = f.seek(SeekFrom::Start(*last_size));
-                                    let mut buf = String::new();
-                                    if f.read_to_string(&mut buf).is_ok() {
-                                        *last_size = curr_len;
-                                        parse_log_for_trophies(&buf, &shared_manager, &active_lang);
+                                    if f.seek(SeekFrom::Start(*last_size)).is_ok() {
+                                        let mut raw_buf = Vec::new();
+                                        if let Ok(read_n) = f.read_to_end(&mut raw_buf) {
+                                            *last_size += read_n as u64;
+                                            let text = String::from_utf8_lossy(&raw_buf);
+                                            parse_log_for_trophies(&text, &shared_manager, &active_lang);
+                                        }
                                     }
                                 }
                             }
@@ -1126,11 +1133,17 @@ impl TrophyWatcherService {
                         }
                     }
 
-                    // 3. FileSystem Watcher: Inspect user/home XML files
+                    // 3. FileSystem Watcher: Inspect user/home XML files only when mtime changes
                     for xml_path in &xml_candidates {
-                        if xml_path.is_file() {
-                            if let Ok(content) = fs::read_to_string(xml_path) {
-                                parse_xml_for_trophies(&content, &shared_manager, &active_lang);
+                        if let Ok(meta) = fs::metadata(xml_path) {
+                            if let Ok(mtime) = meta.modified() {
+                                let changed = last_xml_mtimes.get(xml_path).map_or(true, |&prev| mtime > prev);
+                                if changed {
+                                    last_xml_mtimes.insert(xml_path.clone(), mtime);
+                                    if let Ok(content) = fs::read_to_string(xml_path) {
+                                        parse_xml_for_trophies(&content, &shared_manager, &active_lang);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1180,10 +1193,31 @@ fn parse_log_for_trophies(
         if !line_lower.contains("trophy") {
             continue;
         }
+        // Reject negated/init/check lines that are NOT actual trophy unlocks
+        if line_lower.contains("locked") && !line_lower.contains("unlocked") {
+            continue;
+        }
+        let has_unlock_verb = line_lower.contains("unlocked")
+            || line_lower.contains("unlocktrophy")
+            || line_lower.contains("earned")
+            || line_lower.contains("awarded");
+        if !has_unlock_verb {
+            continue;
+        }
+
+        // Strip bracketed/leading timestamps (e.g. [00:01:23]) so timestamp digits never match trophy IDs
+        let stripped: String = line_lower
+            .split_whitespace()
+            .filter(|tok| {
+                let inner = tok.trim_matches(|c| c == '[' || c == ']');
+                !(inner.contains(':') && inner.chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.'))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
 
         let mut found_id = None;
 
-        let words: Vec<&str> = line_lower
+        let words: Vec<&str> = stripped
             .split(|c: char| {
                 c.is_whitespace()
                     || c == ':'
@@ -1853,6 +1887,8 @@ mod tests {
         let log_sample = r#"
 [00:01:23] [Trophy] Runtime: trophy 1 unlocked
 [00:02:45] sceNpTrophyUnlockTrophy called for id 7
+[00:03:00] [Trophy] context init id: 0
+[00:03:05] sceNpTrophyGetTrophyUnlockState: trophy 2 locked
 Random log line without trophy
 Trophy unlocked: 12
 "#;
@@ -1860,6 +1896,7 @@ Trophy unlocked: 12
         parse_log_for_trophies(log_sample, &mgr, "tr");
 
         let m = mgr.lock().unwrap();
+        assert!(!m.db.is_unlocked(0));
         assert!(m.db.is_unlocked(1));
         assert!(m.db.is_unlocked(7));
         assert!(m.db.is_unlocked(12));

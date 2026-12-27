@@ -370,7 +370,7 @@ impl AudioEngine {
                 FadeState::FadingOut { current_vol, .. } => current_vol,
                 FadeState::Idle => self.music_volume,
             };
-            // Smoothly fade out current track first
+            // Smoothly fade out current track first without interrupting active samples
             self.fade_state = FadeState::FadingOut {
                 next_source: source,
                 current_vol: start_vol,
@@ -384,16 +384,23 @@ impl AudioEngine {
             return;
         }
 
-        let fade_speed = 3.0; // Fades out/in over ~0.33 seconds
+        let fade_speed = 2.4; // Smooth click-free ~0.4s ramp
 
         match self.fade_state.clone() {
             FadeState::Idle => {}
             FadeState::FadingOut { next_source, current_vol } => {
                 let new_vol = (current_vol - dt * fade_speed).max(0.0);
-                self.set_active_sink_volume(new_vol);
+                // Perceptual quadratic taper reaches true zero softly
+                let gain = if self.music_volume > 0.001 {
+                    let norm = (new_vol / self.music_volume).clamp(0.0, 1.0);
+                    self.music_volume * norm * norm
+                } else {
+                    0.0
+                };
+                self.set_active_sink_volume(gain);
 
                 if new_vol <= 0.001 {
-                    // Fully faded out, now start next track and fade it in!
+                    // Drain old sink cleanly at zero amplitude before starting new track
                     self.stop_bgm();
                     self.start_source_direct(next_source, 0.0);
                     self.fade_state = FadeState::FadingIn {
@@ -408,15 +415,23 @@ impl AudioEngine {
                 }
             }
             FadeState::FadingIn { target_vol, current_vol } => {
-                let new_vol = (current_vol + dt * fade_speed).min(target_vol);
-                self.set_active_sink_volume(new_vol);
+                let effective_target = self.music_volume;
+                let _ = target_vol;
+                let new_vol = (current_vol + dt * fade_speed).min(effective_target);
+                let gain = if effective_target > 0.001 {
+                    let norm = (new_vol / effective_target).clamp(0.0, 1.0);
+                    effective_target * (norm * (2.0 - norm))
+                } else {
+                    0.0
+                };
+                self.set_active_sink_volume(gain);
 
-                if new_vol >= target_vol - 0.001 {
-                    self.set_active_sink_volume(target_vol);
+                if new_vol >= effective_target - 0.001 {
+                    self.set_active_sink_volume(effective_target);
                     self.fade_state = FadeState::Idle;
                 } else {
                     self.fade_state = FadeState::FadingIn {
-                        target_vol,
+                        target_vol: effective_target,
                         current_vol: new_vol,
                     };
                 }
@@ -435,16 +450,17 @@ impl AudioEngine {
     fn start_source_direct(&mut self, source: TrackSource, initial_vol: f32) {
         self.stop_bgm();
         let key = source.key().to_string();
-        self.current_source = Some(source.clone());
-        self.current_track = Some(key);
+        self.current_source = None;
+        self.current_track = None;
 
         let Some(handle) = &self.stream_handle else {
             return;
         };
 
-        match source {
+        let mut started = false;
+        match &source {
             TrackSource::AssetFile(track_filename) => {
-                let path = self.base_dir.join("assets/audio").join(&track_filename);
+                let path = self.base_dir.join("assets/audio").join(track_filename);
                 if !path.exists() {
                     return;
                 }
@@ -455,20 +471,26 @@ impl AudioEngine {
                             sink.set_volume(initial_vol);
                             sink.append(decoder);
                             self.bgm_sink = Some(Arc::new(Mutex::new(sink)));
+                            started = true;
                         }
                     }
                 }
             }
             TrackSource::MemoryWav { id: _, bytes } => {
-                let cursor = Cursor::new(SharedBytes(bytes));
+                let cursor = Cursor::new(SharedBytes(bytes.clone()));
                 if let Ok(decoder) = rodio::Decoder::new_looped(cursor) {
                     if let Ok(sink) = rodio::Sink::try_new(handle) {
                         sink.set_volume(initial_vol);
                         sink.append(decoder);
                         self.bgm_sink = Some(Arc::new(Mutex::new(sink)));
+                        started = true;
                     }
                 }
             }
+        }
+        if started {
+            self.current_source = Some(source);
+            self.current_track = Some(key);
         }
     }
 
@@ -493,18 +515,26 @@ impl AudioEngine {
     }
 
     pub fn stop_bgm(&mut self) {
-        if let Some(sink_ref) = &self.bgm_sink {
+        if let Some(sink_ref) = self.bgm_sink.take() {
+            // Mute immediately and defer `sink.stop()` briefly so the OS audio thread
+            // renders at zero amplitude before teardown, preventing digital pop/crackle.
             if let Ok(sink) = sink_ref.lock() {
-                sink.stop();
+                sink.set_volume(0.0);
             }
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                if let Ok(sink) = sink_ref.lock() {
+                    sink.stop();
+                }
+            });
         }
-        self.bgm_sink = None;
     }
 
-    /// Pauses background music immediately when game starts
+    /// Pauses background music cleanly when game starts
     pub fn pause_bgm(&mut self) {
         if let Some(sink_ref) = &self.bgm_sink {
             if let Ok(sink) = sink_ref.lock() {
+                sink.set_volume(0.0);
                 sink.pause();
                 crate::log_info!("Arka plan müziği duraklatıldı (Oyun başlatıldı).");
             }

@@ -57,6 +57,169 @@ pub enum AscensionHubAction {
     SaveConfig,
 }
 
+#[derive(Debug, Clone)]
+pub struct BackgroundThemeModalState {
+    pub open: bool,
+    pub draft: crate::config::BackgroundThemeConfig,
+    /// false = Normal (Ana Sistem) Arka Planı önizlemesi, true = Gereksinimler arka planı önizlemesi
+    pub preview_discovery: bool,
+    pub has_unsaved_preview_tex: bool,
+    pub focus_idx: usize,
+    pub focus_col: usize,
+}
+
+impl Default for BackgroundThemeModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            draft: crate::config::BackgroundThemeConfig::default(),
+            preview_discovery: false,
+            has_unsaved_preview_tex: false,
+            focus_idx: 0,
+            focus_col: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundThemeModalAction {
+    None,
+    PickImage,
+    OpenCrop,
+    ClearImage,
+    SaveAndApply,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageCropModalState {
+    pub open: bool,
+    pub image_path: PathBuf,
+    pub crop_zoom: f32,
+    pub crop_offset_x: f32,
+    pub crop_offset_y: f32,
+    /// 0: Zoom, 1: Offset X, 2: Offset Y, 3: Action buttons (0=Confirm, 1=Reset, 2=Cancel)
+    pub focus_idx: usize,
+    pub focus_col: usize,
+    pub reopen_preview_on_cancel: bool,
+}
+
+impl Default for ImageCropModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            image_path: PathBuf::new(),
+            crop_zoom: 1.0,
+            crop_offset_x: 0.0,
+            crop_offset_y: 0.0,
+            focus_idx: 3,
+            focus_col: 0,
+            reopen_preview_on_cancel: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageCropModalAction {
+    None,
+    ConfirmAndOpenPreview,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupModal {
+    pub title: String,
+    pub message: String,
+    pub kind: PopupKind,
+    pub copy_command: Option<String>,
+    pub open_requirements_item: Option<usize>,
+    pub open_url: Option<String>,
+    pub copied_feedback: bool,
+}
+
+impl PopupModal {
+    pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            kind: PopupKind::Info,
+            copy_command: None,
+            open_requirements_item: None,
+            open_url: None,
+            copied_feedback: false,
+        }
+    }
+
+    pub fn success(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            kind: PopupKind::Success,
+            copy_command: None,
+            open_requirements_item: None,
+            open_url: None,
+            copied_feedback: false,
+        }
+    }
+
+    pub fn warning(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            kind: PopupKind::Warning,
+            copy_command: None,
+            open_requirements_item: None,
+            open_url: None,
+            copied_feedback: false,
+        }
+    }
+
+    pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            kind: PopupKind::Error,
+            copy_command: None,
+            open_requirements_item: None,
+            open_url: None,
+            copied_feedback: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementsHubAction {
+    None,
+    InstallOrDownload(usize),
+    PickCustomBinary(usize),
+    ResetCustomBinary(usize),
+    ShowInstallCommands(usize),
+}
+
+#[allow(dead_code)]
+pub fn format_playtime_tr(secs: u64) -> String {
+    if secs == 0 {
+        return "Henüz oynanmadı".to_string();
+    }
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{} sa {} dk", hours, mins)
+    } else if mins > 0 {
+        format!("{} dk", mins)
+    } else {
+        format!("{} sn", secs)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameTransitionPhase {
     Idle,
@@ -98,7 +261,7 @@ impl GameTransitionAnim {
             phase: GameTransitionPhase::Idle,
             timer: 0.0,
             launched_game_idx: None,
-            launched_card_index: 3,
+            launched_card_index: crate::app::SYSTEM_CARD_COUNT,
             process_spawned: false,
         }
     }
@@ -107,7 +270,7 @@ impl GameTransitionAnim {
         self.phase = GameTransitionPhase::Launching;
         self.timer = 0.0;
         self.launched_game_idx = Some(game_idx);
-        self.launched_card_index = game_idx + 3;
+        self.launched_card_index = game_idx + crate::app::SYSTEM_CARD_COUNT;
         self.process_spawned = false;
     }
 
@@ -549,11 +712,16 @@ impl StartupIntroAnim {
 pub struct Ps4Dashboard;
 
 impl Ps4Dashboard {
-    /// Computes an aspect-preserving ("cover") floating-point UV rectangle with smooth sub-pixel zoom.
-    /// Painting a fixed `screen_rect` mesh with animated UVs bypasses egui's integer-pixel rect rounding,
-    /// eliminating the 1px stair-step stutter during slow Ken Burns background breathing animations.
-    pub fn compute_cover_zoom_uv(tex_size: Vec2, screen_size: Vec2, zoom: f32) -> Rect {
-        let safe_zoom = zoom.max(1.0);
+    /// Computes an aspect-preserving ("cover") floating-point UV rectangle with smooth sub-pixel zoom and optional crop panning.
+    /// `offset_x` and `offset_y` in `-1.0..=1.0` pan across any excess texture dimension and zoomed viewport.
+    pub fn compute_cover_crop_uv(
+        tex_size: Vec2,
+        screen_size: Vec2,
+        zoom: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Rect {
+        let safe_zoom = zoom.clamp(1.0, 4.0);
         let (base_uv_w, base_uv_h) = if tex_size.x > 0.0
             && tex_size.y > 0.0
             && screen_size.x > 0.0
@@ -572,7 +740,36 @@ impl Ps4Dashboard {
 
         let uv_w = (base_uv_w / safe_zoom).clamp(0.01, 1.0);
         let uv_h = (base_uv_h / safe_zoom).clamp(0.01, 1.0);
-        Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(uv_w, uv_h))
+        let max_shift_x = ((1.0 - uv_w) * 0.5).max(0.0);
+        let max_shift_y = ((1.0 - uv_h) * 0.5).max(0.0);
+        let cx = (0.5 + offset_x.clamp(-1.0, 1.0) * max_shift_x)
+            .clamp(uv_w * 0.5, 1.0 - uv_w * 0.5);
+        let cy = (0.5 + offset_y.clamp(-1.0, 1.0) * max_shift_y)
+            .clamp(uv_h * 0.5, 1.0 - uv_h * 0.5);
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(uv_w, uv_h))
+    }
+
+    /// Computes a centered aspect-preserving ("cover") floating-point UV rectangle with smooth sub-pixel zoom.
+    /// Painting a fixed `screen_rect` mesh with animated UVs bypasses egui's integer-pixel rect rounding,
+    /// eliminating the 1px stair-step stutter during slow Ken Burns background breathing animations.
+    pub fn compute_cover_zoom_uv(tex_size: Vec2, screen_size: Vec2, zoom: f32) -> Rect {
+        Self::compute_cover_crop_uv(tex_size, screen_size, zoom, 0.0, 0.0)
+    }
+
+    /// Paints a cropped & zoomed texture over `screen_rect` using GPU sub-pixel UV interpolation.
+    pub fn paint_smooth_cropped_background(
+        painter: &egui::Painter,
+        screen_rect: Rect,
+        tex: &egui::TextureHandle,
+        zoom: f32,
+        offset_x: f32,
+        offset_y: f32,
+        tint: Color32,
+    ) {
+        let uv = Self::compute_cover_crop_uv(tex.size_vec2(), screen_rect.size(), zoom, offset_x, offset_y);
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        mesh.add_rect_with_uv(screen_rect, uv, tint);
+        painter.add(egui::Shape::mesh(mesh));
     }
 
     /// Paints a texture over `screen_rect` using GPU sub-pixel UV interpolation (zero pixel-snapping jitter).
@@ -583,10 +780,7 @@ impl Ps4Dashboard {
         zoom: f32,
         tint: Color32,
     ) {
-        let uv = Self::compute_cover_zoom_uv(tex.size_vec2(), screen_rect.size(), zoom);
-        let mut mesh = egui::Mesh::with_texture(tex.id());
-        mesh.add_rect_with_uv(screen_rect, uv, tint);
-        painter.add(egui::Shape::mesh(mesh));
+        Self::paint_smooth_cropped_background(painter, screen_rect, tex, zoom, 0.0, 0.0, tint);
     }
 
     /// Render dynamic background:
@@ -602,6 +796,7 @@ impl Ps4Dashboard {
         black_overlay_opacity: f32,
         textures: &TextureStore,
         _theme: &Ps4Theme,
+        bg_cfg: &crate::config::BackgroundThemeConfig,
     ) {
         let painter = ui.painter_at(screen_rect);
 
@@ -623,16 +818,32 @@ impl Ps4Dashboard {
                 );
 
                 // Subtle dynamic PS4 atmospheric overlay over wallpaper
-                Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.40);
+                if bg_cfg.normal_ps_symbols_enabled {
+                    Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.40);
+                }
             } else {
-                Self::render_ps4_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
+                Self::render_themed_system_background(
+                    ui,
+                    screen_rect,
+                    elapsed_sec,
+                    false,
+                    1.0,
+                    textures,
+                    bg_cfg,
+                    "custom_user_bg",
+                );
             }
-        } else if is_discovery {
-            // "KEŞFET & GEREKSİNİMLER" IS SELECTED:
-            Self::render_discovery_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
         } else {
-            // "GÜNCELLEMELERİ DENETLE" / "BİOS & FİRMWARE" IS SELECTED:
-            Self::render_ps4_procedural_background(ui, screen_rect, elapsed_sec, 1.0);
+            Self::render_themed_system_background(
+                ui,
+                screen_rect,
+                elapsed_sec,
+                is_discovery,
+                1.0,
+                textures,
+                bg_cfg,
+                "custom_user_bg",
+            );
         }
 
         // SMOOTH FADE THROUGH BLACK OVERLAY LAYER (Dual layer opacity transition - zero flicker)
@@ -646,12 +857,178 @@ impl Ps4Dashboard {
         }
     }
 
+    /// Renders either the Normal System background or the Discovery (Gereksinimler) background
+    /// honoring user color presets/custom RGB, optional custom image, wave toggles, and PS symbol toggles.
+    /// Used identically by both the full-screen launcher and the live preview pop-up!
+    pub fn render_themed_system_background(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        is_discovery: bool,
+        alpha_factor: f32,
+        textures: &TextureStore,
+        bg_cfg: &crate::config::BackgroundThemeConfig,
+        custom_bg_key: &str,
+    ) {
+        let painter = ui.painter_at(screen_rect);
+        let alpha_factor = alpha_factor.clamp(0.0, 1.0);
+        let (base_rgb, accent_rgb) = bg_cfg.resolved_base_and_accent();
+
+        if is_discovery {
+            let waves_on = bg_cfg.discovery_waves_enabled;
+            let ps_on = bg_cfg.discovery_ps_symbols_enabled;
+            let use_user_img = bg_cfg.apply_image_to_discovery && !bg_cfg.custom_image_path.trim().is_empty();
+            if use_user_img {
+                if let Some(tex) = textures.get(custom_bg_key) {
+                    let period = 24.0_f32;
+                    let phase = (elapsed_sec % period) * (std::f32::consts::TAU / period);
+                    let crop_zoom = bg_cfg.custom_image_crop_zoom.clamp(1.0, 3.0);
+                    let breathing_scale = crop_zoom * (1.000 + 0.020 * (0.5 - 0.5 * phase.cos()));
+                    Self::paint_smooth_cropped_background(
+                        &painter,
+                        screen_rect,
+                        tex,
+                        breathing_scale,
+                        bg_cfg.custom_image_crop_offset_x,
+                        bg_cfg.custom_image_crop_offset_y,
+                        Color32::WHITE,
+                    );
+                    painter.rect_filled(
+                        screen_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(6, 12, 24, (72.0 * alpha_factor) as u8),
+                    );
+                    if waves_on {
+                        Self::draw_discovery_ribbons(&painter, screen_rect, elapsed_sec, alpha_factor * 0.72);
+                    }
+                    if ps_on {
+                        Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.55 * alpha_factor);
+                    }
+                    return;
+                }
+            }
+            Self::render_discovery_procedural_background_opts(
+                ui,
+                screen_rect,
+                elapsed_sec,
+                alpha_factor,
+                waves_on,
+                ps_on,
+            );
+        } else {
+            let waves_on = bg_cfg.normal_waves_enabled;
+            let ps_on = bg_cfg.normal_ps_symbols_enabled;
+            let use_user_img = !bg_cfg.custom_image_path.trim().is_empty();
+            if use_user_img {
+                if let Some(tex) = textures.get(custom_bg_key) {
+                    let period = 24.0_f32;
+                    let phase = (elapsed_sec % period) * (std::f32::consts::TAU / period);
+                    let crop_zoom = bg_cfg.custom_image_crop_zoom.clamp(1.0, 3.0);
+                    let breathing_scale = crop_zoom * (1.000 + 0.020 * (0.5 - 0.5 * phase.cos()));
+                    Self::paint_smooth_cropped_background(
+                        &painter,
+                        screen_rect,
+                        tex,
+                        breathing_scale,
+                        bg_cfg.custom_image_crop_offset_x,
+                        bg_cfg.custom_image_crop_offset_y,
+                        Color32::WHITE,
+                    );
+                    painter.rect_filled(
+                        screen_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(6, 10, 20, (56.0 * alpha_factor) as u8),
+                    );
+                    if waves_on {
+                        Self::draw_ps4_ribbons(
+                            &painter,
+                            screen_rect,
+                            elapsed_sec,
+                            alpha_factor * 0.65,
+                            base_rgb,
+                            accent_rgb,
+                        );
+                    }
+                    if ps_on {
+                        Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.55 * alpha_factor);
+                    }
+                    return;
+                }
+            }
+            Self::render_ps4_procedural_background_themed(
+                ui,
+                screen_rect,
+                elapsed_sec,
+                alpha_factor,
+                if waves_on { alpha_factor } else { 0.0 },
+                if ps_on { alpha_factor } else { 0.0 },
+                base_rgb,
+                accent_rgb,
+            );
+        }
+    }
+
+    fn draw_discovery_ribbons(
+        painter: &egui::Painter,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        alpha_factor: f32,
+    ) {
+        Self::draw_flowing_ribbon(
+            painter,
+            screen_rect,
+            elapsed_sec,
+            alpha_factor,
+            0.46,
+            45.0,
+            3.5,
+            0.45,
+            24.0,
+            6.5,
+            -0.35,
+            75.0,
+            Color32::from_rgba_unmultiplied(0, 215, 255, (90.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(10, 30, 80, (12.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(140, 240, 255, (160.0 * alpha_factor) as u8),
+            2.0,
+        );
+        Self::draw_flowing_ribbon(
+            painter,
+            screen_rect,
+            elapsed_sec + 2.5,
+            alpha_factor,
+            0.62,
+            40.0,
+            2.8,
+            -0.32,
+            20.0,
+            5.8,
+            0.28,
+            90.0,
+            Color32::from_rgba_unmultiplied(255, 180, 30, (80.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(80, 40, 5, (10.0 * alpha_factor) as u8),
+            Color32::from_rgba_unmultiplied(255, 220, 120, (150.0 * alpha_factor) as u8),
+            1.8,
+        );
+    }
+
     /// Render 100% Procedural PlayStation Discovery Dynamic Background (Warm Amber + Electric Cyan Accent)
     pub fn render_discovery_procedural_background(
         ui: &mut egui::Ui,
         screen_rect: Rect,
         elapsed_sec: f32,
         alpha_factor: f32,
+    ) {
+        Self::render_discovery_procedural_background_opts(ui, screen_rect, elapsed_sec, alpha_factor, true, true);
+    }
+
+    pub fn render_discovery_procedural_background_opts(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        alpha_factor: f32,
+        show_waves: bool,
+        show_ps_symbols: bool,
     ) {
         let painter = ui.painter_at(screen_rect);
         let alpha_factor = alpha_factor.clamp(0.0, 1.0);
@@ -678,51 +1055,94 @@ impl Ps4Dashboard {
                 let t = (frac - 0.35) / 0.65;
                 Self::lerp_color(Color32::from_rgb(18, 50, 95), bottom_color, t)
             };
-            painter.circle_filled(Pos2::new(center_x, center_y), current_r, col);
+            painter.circle_filled(Pos2::new(screen_rect.min.x + center_x, screen_rect.min.y + center_y), current_r, col);
         }
 
-        // Draw flowing undulating silk ribbons with amber & cyan glow
+        if show_waves {
+            Self::draw_discovery_ribbons(&painter, screen_rect, elapsed_sec, alpha_factor);
+        }
+        if show_ps_symbols {
+            Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.55 * alpha_factor);
+        }
+    }
+
+    fn draw_ps4_ribbons(
+        painter: &egui::Painter,
+        screen_rect: Rect,
+        t: f32,
+        waves_alpha: f32,
+        base_rgb: [u8; 3],
+        accent_rgb: [u8; 3],
+    ) {
+        if waves_alpha <= 0.002 {
+            return;
+        }
+        let accent = Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+        let base = Color32::from_rgb(base_rgb[0], base_rgb[1], base_rgb[2]);
+        let deep_bot = Self::lerp_color(base, Color32::BLACK, 0.68);
+        let mid_col = Self::lerp_color(base, accent, 0.55);
+        let bright_edge = Self::lerp_color(accent, Color32::WHITE, 0.55);
+
         Self::draw_flowing_ribbon(
-            &painter,
+            painter,
             screen_rect,
-            elapsed_sec,
-            alpha_factor,
-            0.46,
-            45.0,
-            3.5,
-            0.45,
-            24.0,
-            6.5,
-            -0.35,
-            75.0,
-            Color32::from_rgba_unmultiplied(0, 215, 255, (90.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(10, 30, 80, (12.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(140, 240, 255, (160.0 * alpha_factor) as u8),
-            2.0,
-        );
-        Self::draw_flowing_ribbon(
-            &painter,
-            screen_rect,
-            elapsed_sec + 2.5,
-            alpha_factor,
-            0.62,
-            40.0,
-            2.8,
-            -0.32,
-            20.0,
-            5.8,
+            t,
+            waves_alpha,
+            0.58,
+            38.0,
+            2.4,
             0.28,
-            90.0,
-            Color32::from_rgba_unmultiplied(255, 180, 30, (80.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(80, 40, 5, (10.0 * alpha_factor) as u8),
-            Color32::from_rgba_unmultiplied(255, 220, 120, (150.0 * alpha_factor) as u8),
+            22.0,
+            5.2,
+            0.22,
+            120.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (46.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(deep_bot.r(), deep_bot.g(), deep_bot.b(), (6.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(mid_col.r(), mid_col.g(), mid_col.b(), (65.0 * waves_alpha) as u8),
+            1.4,
+        );
+
+        Self::draw_flowing_ribbon(
+            painter,
+            screen_rect,
+            t,
+            waves_alpha,
+            0.36,
+            42.0,
+            3.2,
+            -0.42,
+            25.0,
+            6.5,
+            0.50,
+            80.0,
+            Color32::from_rgba_unmultiplied(mid_col.r(), mid_col.g(), mid_col.b(), (75.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(deep_bot.r(), deep_bot.g(), deep_bot.b(), (10.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(bright_edge.r(), bright_edge.g(), bright_edge.b(), (125.0 * waves_alpha) as u8),
             1.8,
         );
-        Self::draw_floating_ps_particles(&painter, screen_rect, elapsed_sec, 0.55);
+
+        Self::draw_flowing_ribbon(
+            painter,
+            screen_rect,
+            t,
+            waves_alpha,
+            0.46,
+            48.0,
+            3.8,
+            0.52,
+            28.0,
+            7.2,
+            -0.38,
+            65.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (100.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (18.0 * waves_alpha) as u8),
+            Color32::from_rgba_unmultiplied(bright_edge.r(), bright_edge.g(), bright_edge.b(), (175.0 * waves_alpha) as u8),
+            2.2,
+        );
     }
 
     /// Render 100% Procedural PlayStation 4 Dynamic Background:
-    /// - Dynamic breathing royal-to-midnight blue radial mesh gradient
+    /// - Dynamic breathing mesh gradient
     /// - Multi-layered harmonic undulating silk ribbons
     /// - Floating PlayStation symbols (✕, ○, △, □) and glowing ambient particles
     pub fn render_ps4_procedural_background(
@@ -731,12 +1151,15 @@ impl Ps4Dashboard {
         elapsed_sec: f32,
         alpha_factor: f32,
     ) {
-        Self::render_ps4_procedural_background_layered(
+        Self::render_ps4_procedural_background_themed(
             ui,
             screen_rect,
             elapsed_sec,
             alpha_factor,
             alpha_factor,
+            alpha_factor,
+            [10, 48, 130],
+            [0, 220, 255],
         );
     }
 
@@ -749,9 +1172,32 @@ impl Ps4Dashboard {
         bg_alpha: f32,
         waves_alpha: f32,
     ) {
+        Self::render_ps4_procedural_background_themed(
+            ui,
+            screen_rect,
+            elapsed_sec,
+            bg_alpha,
+            waves_alpha,
+            waves_alpha,
+            [10, 48, 130],
+            [0, 220, 255],
+        );
+    }
+
+    pub fn render_ps4_procedural_background_themed(
+        ui: &mut egui::Ui,
+        screen_rect: Rect,
+        elapsed_sec: f32,
+        bg_alpha: f32,
+        waves_alpha: f32,
+        ps_symbols_alpha: f32,
+        base_rgb: [u8; 3],
+        accent_rgb: [u8; 3],
+    ) {
         let painter = ui.painter_at(screen_rect);
         let bg_alpha = bg_alpha.clamp(0.0, 1.0);
         let waves_alpha = waves_alpha.clamp(0.0, 1.0);
+        let ps_symbols_alpha = ps_symbols_alpha.clamp(0.0, 1.0);
 
         if bg_alpha < 0.999 {
             painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::BLACK);
@@ -765,7 +1211,7 @@ impl Ps4Dashboard {
         let h = screen_rect.height();
         let t = elapsed_sec;
 
-        // 1. Dynamic Breathing PlayStation Royal Blue Mesh Gradient
+        // 1. Dynamic Breathing Theme Mesh Gradient
         let nx = 20;
         let ny = 12;
         let mut mesh = egui::Mesh::default();
@@ -774,6 +1220,13 @@ impl Ps4Dashboard {
 
         let cx = screen_rect.min.x + w * (0.42 + 0.08 * (t * 0.28).sin());
         let cy = screen_rect.min.y + h * (0.35 + 0.05 * (t * 0.22).cos());
+
+        let dark_r = (base_rgb[0] as f32 * 0.16).clamp(1.0, 255.0);
+        let dark_g = (base_rgb[1] as f32 * 0.16).clamp(2.0, 255.0);
+        let dark_b = (base_rgb[2] as f32 * 0.18).clamp(4.0, 255.0);
+        let peak_r = (base_rgb[0] as f32 * 1.45).clamp(18.0, 245.0);
+        let peak_g = (base_rgb[1] as f32 * 1.45).clamp(18.0, 245.0);
+        let peak_b = (base_rgb[2] as f32 * 1.45).clamp(26.0, 245.0);
 
         for j in 0..=ny {
             let y_pct = j as f32 / ny as f32;
@@ -788,9 +1241,9 @@ impl Ps4Dashboard {
                 let intensity = (1.0 - dist * 1.12).clamp(0.0, 1.0);
                 let intensity_sq = intensity * intensity;
 
-                let r = (2.0 + intensity_sq * 18.0) as u8;
-                let g = (8.0 + intensity_sq * 52.0) as u8;
-                let b = (26.0 + intensity_sq * 145.0) as u8;
+                let r = (dark_r + intensity_sq * (peak_r - dark_r)).clamp(0.0, 255.0) as u8;
+                let g = (dark_g + intensity_sq * (peak_g - dark_g)).clamp(0.0, 255.0) as u8;
+                let b = (dark_b + intensity_sq * (peak_b - dark_b)).clamp(0.0, 255.0) as u8;
                 let a = (255.0 * bg_alpha).clamp(0.0, 255.0) as u8;
 
                 mesh.colored_vertex(Pos2::new(x, y), Color32::from_rgba_unmultiplied(r, g, b, a));
@@ -810,72 +1263,13 @@ impl Ps4Dashboard {
         }
         painter.add(mesh);
 
-        if waves_alpha <= 0.002 {
-            return;
-        }
-
-        // 2. Layer 3 (Deep Broad Background Ribbon)
-        Self::draw_flowing_ribbon(
-            &painter,
-            screen_rect,
-            t,
-            waves_alpha,
-            0.58,
-            38.0,
-            2.4,
-            0.28,
-            22.0,
-            5.2,
-            0.22,
-            120.0,
-            Color32::from_rgba_unmultiplied(0, 140, 220, (50.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(2, 12, 45, (6.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(40, 160, 255, (65.0 * waves_alpha) as u8),
-            1.4,
-        );
-
-        // 3. Layer 2 (Cobalt Upper Flowing Ribbon)
-        Self::draw_flowing_ribbon(
-            &painter,
-            screen_rect,
-            t,
-            waves_alpha,
-            0.36,
-            42.0,
-            3.2,
-            -0.42,
-            25.0,
-            6.5,
-            0.50,
-            80.0,
-            Color32::from_rgba_unmultiplied(30, 140, 255, (75.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(4, 25, 80, (10.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(120, 215, 255, (130.0 * waves_alpha) as u8),
-            1.8,
-        );
-
-        // 4. Layer 1 (Main Vibrant Cyan Ribbon)
-        Self::draw_flowing_ribbon(
-            &painter,
-            screen_rect,
-            t,
-            waves_alpha,
-            0.46,
-            48.0,
-            3.8,
-            0.52,
-            28.0,
-            7.2,
-            -0.38,
-            65.0,
-            Color32::from_rgba_unmultiplied(0, 220, 255, (100.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(0, 45, 130, (15.0 * waves_alpha) as u8),
-            Color32::from_rgba_unmultiplied(180, 245, 255, (180.0 * waves_alpha) as u8),
-            2.2,
-        );
+        // 2-4. Harmonic silk ribbons
+        Self::draw_ps4_ribbons(&painter, screen_rect, t, waves_alpha, base_rgb, accent_rgb);
 
         // 5. Floating PlayStation Geometric Shapes & Ambient Bokeh Orbs
-        Self::draw_floating_ps_particles(&painter, screen_rect, t, waves_alpha);
+        if ps_symbols_alpha > 0.002 {
+            Self::draw_floating_ps_particles(&painter, screen_rect, t, ps_symbols_alpha);
+        }
     }
 
     /// Renders Stages 1–4 of the optional PS4-style cold-boot sequence:
@@ -885,6 +1279,7 @@ impl Ps4Dashboard {
         screen_rect: Rect,
         elapsed_sec: f32,
         intro: &StartupIntroAnim,
+        bg_cfg: &crate::config::BackgroundThemeConfig,
     ) {
         let painter = ui.painter_at(screen_rect);
 
@@ -1017,7 +1412,7 @@ impl Ps4Dashboard {
                         );
                         ui.add_space(14.0);
                         ui.label(
-                            egui::RichText::new("Üst menü ayarlarından tek tuşla kapatılabilir  •  Geçmek için Enter / ✕")
+                            egui::RichText::new("Launcher Ayarlarından tek tuşla kapatılabilir  •  Geçmek için Enter / ✕")
                                 .font(egui::FontId::proportional(11.5))
                                 .color(Color32::from_rgb(120, 136, 160)),
                         );
@@ -1025,12 +1420,18 @@ impl Ps4Dashboard {
                 });
             }
             StartupIntroPhase::FadeToBlue | StartupIntroPhase::WavesReveal => {
-                Self::render_ps4_procedural_background_layered(
+                let (base_rgb, accent_rgb) = bg_cfg.resolved_base_and_accent();
+                let w_alpha = if bg_cfg.normal_waves_enabled { intro.waves_alpha() } else { 0.0 };
+                let ps_alpha = if bg_cfg.normal_ps_symbols_enabled { intro.waves_alpha() } else { 0.0 };
+                Self::render_ps4_procedural_background_themed(
                     ui,
                     screen_rect,
                     elapsed_sec,
                     intro.blue_bg_alpha(),
-                    intro.waves_alpha(),
+                    w_alpha,
+                    ps_alpha,
+                    base_rgb,
+                    accent_rgb,
                 );
             }
             StartupIntroPhase::CardIntro | StartupIntroPhase::Done => {}
@@ -1202,7 +1603,7 @@ impl Ps4Dashboard {
         }
     }
 
-    /// Render Exact PS4 Top Function Bar (No PlayStation Network text)
+    /// Render Exact PS4 Top Function Bar (Responsive across 1024px+ windowed & Fullscreen)
     pub fn render_ps4_top_bar(
         ui: &mut egui::Ui,
         top_rect: Rect,
@@ -1212,135 +1613,162 @@ impl Ps4Dashboard {
         theme: &Ps4Theme,
         top_hub_open: &mut bool,
         open_bios_firmware: &mut bool,
-        should_exit: &mut bool,
+        request_exit: &mut bool,
+        cycle_sort: &mut bool,
         trophy_count: usize,
     ) {
+        let compact = top_rect.width() < 1260.0;
+        let very_compact = top_rect.width() < 1080.0;
+        let pad_x = if compact { 14.0 } else { 32.0 };
+        let gap = if compact { 6.0 } else { 12.0 };
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
-            ui.add_space(14.0);
+            ui.set_clip_rect(ui.clip_rect().intersect(top_rect));
+            ui.add_space(10.0);
             ui.horizontal_centered(|ui| {
-                ui.add_space(38.0);
+                ui.add_space(pad_x);
 
                 // Collection Header in Spartan Font (No PS logo)
+                let title_text = if very_compact {
+                    "GOW COLLECTION v0.5"
+                } else {
+                    "GOD OF WAR COLLECTION  v0.5"
+                };
                 ui.label(
-                    egui::RichText::new("GOD OF WAR COLLECTION  v0.4")
-                        .font(egui::FontId::new(16.0, egui::FontFamily::Name("GodOfWar".into())))
+                    egui::RichText::new(title_text)
+                        .font(egui::FontId::new(if compact { 14.0 } else { 16.0 }, egui::FontFamily::Name("GodOfWar".into())))
                         .color(theme.gold),
                 );
 
-                // Push right side
-                let right_reserved_w = 640.0;
-                let avail = ui.available_width() - right_reserved_w;
-                if avail > 0.0 {
-                    ui.add_space(avail);
-                }
+                // Right-aligned responsive utility strip (never overflows screen!)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad_x);
 
-                // Firmware & BIOS quick prompt button: "⚡ Firmware & BIOS"
-                let fw_btn = egui::Button::new(
-                    egui::RichText::new(" ⚡ Firmware & BIOS ")
-                        .font(egui::FontId::proportional(12.5))
-                        .color(Color32::from_rgb(0, 240, 180)),
-                )
-                .fill(Color32::from_rgba_unmultiplied(16, 36, 38, 190))
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 240, 180, 100)))
-                .corner_radius(CornerRadius::same(5));
-
-                if ui.add(fw_btn).clicked() {
-                    audio.play_confirm();
-                    *open_bios_firmware = true;
-                }
-                ui.add_space(10.0);
-
-                // Top Hub quick prompt button: "↑ Profil & Ayarlar"
-                let hub_btn = egui::Button::new(
-                    egui::RichText::new(" ↑ Profil & Ayarlar ")
-                        .font(egui::FontId::proportional(12.5))
-                        .color(theme.ps_cyan),
-                )
-                .fill(Color32::from_rgba_unmultiplied(20, 25, 40, 180))
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 215, 255, 90)))
-                .corner_radius(CornerRadius::same(5));
-
-                if ui.add(hub_btn).clicked() {
-                    audio.play_confirm();
-                    *top_hub_open = !*top_hub_open;
-                }
-                ui.add_space(14.0);
-
-                // Square Profile Avatar (Clickable -> opens Top Hub)
-                if let Some(avatar_tex) = textures.get("kratos_avatar") {
-                    let (avatar_rect, avatar_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
-                    egui::Image::new(avatar_tex)
-                        .corner_radius(CornerRadius::same(4))
-                        .paint_at(ui, avatar_rect);
-                    if avatar_resp.clicked() {
-                        audio.play_confirm();
-                        *top_hub_open = true;
+                    // Power Exit (respects Exit Confirmation setting)
+                    if ui.button(egui::RichText::new("✕ Çıkış").font(egui::FontId::proportional(12.0)).color(theme.crimson)).clicked() {
+                        audio.play_back();
+                        *request_exit = true;
                     }
-                    ui.add_space(6.0);
-                }
 
-                // Profile Name (Clickable -> opens Top Hub)
-                let name_label = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&config.user_profile_name)
+                    ui.add_space(gap);
+
+                    // Music Toggle
+                    let bgm_label = if audio.music_enabled {
+                        if compact { "🔊" } else { "🔊 Müzik" }
+                    } else {
+                        if compact { "🔇" } else { "🔇 Sessiz" }
+                    };
+                    if ui.button(egui::RichText::new(bgm_label).font(egui::FontId::proportional(12.0))).on_hover_text("Müziği Aç / Kapat").clicked() {
+                        audio.toggle_music();
+                    }
+
+                    if !very_compact {
+                        ui.add_space(gap);
+                        let now = chrono::Local::now();
+                        let time_str = now.format("%I:%M %p").to_string();
+                        ui.label(
+                            egui::RichText::new(&time_str)
+                                .font(egui::FontId::proportional(13.0))
+                                .color(theme.white),
+                        );
+                    }
+
+                    ui.add_space(gap);
+
+                    // Global Trophy Icon & Real-time Count
+                    ui.label(
+                        egui::RichText::new(format!("★{}", trophy_count))
+                            .font(egui::FontId::proportional(12.5))
+                            .color(theme.gold),
+                    );
+                    ui.label(
+                        egui::RichText::new("🏆")
                             .font(egui::FontId::proportional(14.0))
-                            .color(theme.white),
+                            .color(theme.gold),
+                    );
+
+                    ui.add_space(gap);
+
+                    // Profile Name & Avatar (Clickable -> opens Top Hub)
+                    if !compact {
+                        let name_label = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&config.user_profile_name)
+                                    .font(egui::FontId::proportional(13.0))
+                                    .color(theme.white),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if name_label.clicked() {
+                            audio.play_confirm();
+                            *top_hub_open = true;
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if let Some(avatar_tex) = textures.get("kratos_avatar") {
+                        let (avatar_rect, avatar_resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::click());
+                        egui::Image::new(avatar_tex)
+                            .corner_radius(CornerRadius::same(4))
+                            .paint_at(ui, avatar_rect);
+                        if avatar_resp.clicked() {
+                            audio.play_confirm();
+                            *top_hub_open = true;
+                        }
+                    }
+
+                    ui.add_space(gap);
+
+                    // Top Hub quick button
+                    let hub_btn = egui::Button::new(
+                        egui::RichText::new(if compact { "↑ Profil" } else { " ↑ Profil & Ayarlar " })
+                            .font(egui::FontId::proportional(12.0))
+                            .color(theme.ps_cyan),
                     )
-                    .sense(egui::Sense::click()),
-                );
-                if name_label.clicked() {
-                    audio.play_confirm();
-                    *top_hub_open = true;
-                }
+                    .fill(Color32::from_rgba_unmultiplied(20, 25, 40, 180))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 215, 255, 90)))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(hub_btn).clicked() {
+                        audio.play_confirm();
+                        *top_hub_open = !*top_hub_open;
+                    }
 
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("v0.4")
-                        .font(egui::FontId::proportional(11.0))
-                        .color(theme.ps_cyan)
-                        .strong(),
-                );
+                    ui.add_space(gap * 0.7);
 
-                ui.add_space(18.0);
+                    // Firmware & BIOS quick button
+                    let fw_btn = egui::Button::new(
+                        egui::RichText::new(if compact { "⚡ BIOS" } else { " ⚡ Firmware & BIOS " })
+                            .font(egui::FontId::proportional(12.0))
+                            .color(Color32::from_rgb(0, 240, 180)),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(16, 36, 38, 190))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 240, 180, 100)))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(fw_btn).clicked() {
+                        audio.play_confirm();
+                        *open_bios_firmware = true;
+                    }
 
-                // Global Trophy Icon & Real-time Count
-                ui.label(
-                    egui::RichText::new("🏆")
-                        .font(egui::FontId::proportional(15.0))
+                    ui.add_space(gap * 0.7);
+
+                    // Sort Mode Cycle Button right in top bar for instant visibility
+                    let sort_btn = egui::Button::new(
+                        egui::RichText::new(if compact {
+                            format!("🔀 {}", config.game_sort_mode.label())
+                        } else {
+                            format!(" 🔀 Sırala: {} ", config.game_sort_mode.label())
+                        })
+                        .font(egui::FontId::proportional(12.0))
                         .color(theme.gold),
-                );
-                ui.label(
-                    egui::RichText::new(format!("★{}", trophy_count))
-                        .font(egui::FontId::proportional(13.0))
-                        .color(theme.gold),
-                );
-
-                ui.add_space(18.0);
-
-                // Live Clock (12-hour AM/PM format)
-                let now = chrono::Local::now();
-                let time_str = now.format("%I:%M %p").to_string();
-                ui.label(
-                    egui::RichText::new(&time_str)
-                        .font(egui::FontId::proportional(14.0))
-                        .color(theme.white),
-                );
-
-                ui.add_space(18.0);
-
-                // Music Toggle
-                let bgm_label = if audio.music_enabled { "🔊 Müzik" } else { "🔇 Sessiz" };
-                if ui.button(egui::RichText::new(bgm_label).font(egui::FontId::proportional(12.5))).clicked() {
-                    audio.toggle_music();
-                }
-
-                // Power Exit
-                if ui.button(egui::RichText::new("✕ Çıkış").font(egui::FontId::proportional(12.5)).color(theme.crimson)).clicked() {
-                    audio.play_back();
-                    *should_exit = true;
-                }
-
-                ui.add_space(20.0);
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(30, 24, 14, 190))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 195, 75, 105)))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(sort_btn).on_hover_text("Oyun sıralamasını değiştir (Çıkış Yılı / Hikaye Yolu / Son Oynanan)").clicked() {
+                        audio.play_nav();
+                        *cycle_sort = true;
+                    }
+                });
             });
         });
     }
@@ -1465,10 +1893,27 @@ impl Ps4Dashboard {
         (response.clicked(), hovered)
     }
 
-    /// Render Hero Focus Carousel (Large Console 10-Foot Format with Focal Zoom)
+    /// Shared responsive hero card dimensions matching both 1024x576 windowed and 1080p/4K fullscreen.
+    pub fn compute_hero_card_size(screen_rect: Rect) -> (f32, f32, f32) {
+        let top_h = 54.0;
+        let footer_h = 30.0;
+        let avail_h = (screen_rect.height() - top_h - footer_h - 18.0).max(240.0);
+        // Reserve ~43% of vertical body height for carousel + selected bloom so Details HUD always breathes cleanly
+        let max_card_h_from_height = ((avail_h * 0.43) - 46.0) / 1.15;
+        let base_w = (screen_rect.width() * 0.215)
+            .min(max_card_h_from_height / 1.04)
+            .clamp(155.0, 280.0);
+        let base_h = base_w * 1.04;
+        let gap = (base_w * 0.095).clamp(16.0, 26.0);
+        (base_w, base_h, gap)
+    }
+
+    /// Render Hero Focus Carousel (Responsive 10-Foot Format with Focal Zoom)
     pub fn render_ps4_carousel(
         ui: &mut egui::Ui,
         carousel_rect: Rect,
+        base_card_w: f32,
+        card_gap: f32,
         games: &[GameItem],
         selected_index: usize,
         out_selected_index: &mut usize,
@@ -1487,13 +1932,10 @@ impl Ps4Dashboard {
         out_browse_game: &mut Option<String>,
         out_launched_card_rect: &mut Option<Rect>,
     ) {
-        let total_items = games.len() + 3; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
-        // Dynamic Hero Card sizing (Square 1:1.04 format as requested)
-        let base_card_w = (carousel_rect.width() * 0.215).clamp(260.0, 280.0);
+        let total_items = games.len() + crate::app::SYSTEM_CARD_COUNT; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Launcher Ayarları, Card 3: Gereksinimler + Games
         let base_card_h = base_card_w * 1.04;
-        let card_gap = 26.0;
 
-        let focus_screen_x = carousel_rect.min.x + 85.0;
+        let focus_screen_x = carousel_rect.min.x + (carousel_rect.width() * 0.055).clamp(32.0, 85.0);
 
         // Cumulative horizontal positions so cards never collide!
         let mut card_xs = Vec::with_capacity(total_items);
@@ -1700,6 +2142,56 @@ impl Ps4Dashboard {
                         Color32::WHITE,
                     );
                 } else if i == 2 {
+                    // "LAUNCHER AYARLARI" HERO CARD
+                    let tint = if is_selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(165, 175, 195, 165)
+                    };
+
+                    if let Some(tex) = textures.get("settings_card") {
+                        egui::Image::new(tex)
+                            .fit_to_exact_size(Vec2::new(w, h))
+                            .corner_radius(CornerRadius::same(16))
+                            .tint(tint)
+                            .paint_at(ui, item_rect);
+                    } else {
+                        let card_bg = if is_selected {
+                            Color32::from_rgb(18, 42, 82)
+                        } else {
+                            Color32::from_rgb(14, 28, 52)
+                        };
+                        painter.rect_filled(item_rect, CornerRadius::same(16), card_bg);
+                        painter.text(
+                            Pos2::new(item_rect.center().x, item_rect.center().y - 8.0),
+                            egui::Align2::CENTER_CENTER,
+                            "⚙",
+                            egui::FontId::proportional((h * 0.28).clamp(32.0, 62.0)),
+                            if is_selected { theme.ps_cyan } else { Color32::from_rgba_unmultiplied(150, 210, 255, 175) },
+                        );
+                        painter.text(
+                            Pos2::new(item_rect.center().x, item_rect.max.y - 26.0),
+                            egui::Align2::CENTER_CENTER,
+                            "LAUNCHER AYARLARI",
+                            egui::FontId::proportional((w * 0.068).clamp(11.0, 15.0)),
+                            if is_selected { Color32::WHITE } else { Color32::from_rgb(190, 205, 225) },
+                        );
+                    }
+
+                    // Badge on launcher settings card
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(item_rect.min.x + 10.0, item_rect.min.y + 10.0),
+                        Vec2::new(76.0, 22.0),
+                    );
+                    painter.rect_filled(badge_rect, CornerRadius::same(4), Color32::from_rgb(0, 145, 225));
+                    painter.text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "AYARLAR",
+                        egui::FontId::proportional(11.5),
+                        Color32::WHITE,
+                    );
+                } else if i == 3 {
                     // "GEREKSİNİMLER" HERO CARD
                     let tint = if is_selected {
                         Color32::WHITE
@@ -1732,7 +2224,7 @@ impl Ps4Dashboard {
                     );
                 } else {
                     // God of War Game Hero Poster Card
-                    let game = &games[i - 3];
+                    let game = &games[i - crate::app::SYSTEM_CARD_COUNT];
                     let cover_key = format!("{}_cover", game.id);
                     let tint = if is_selected {
                         Color32::WHITE
@@ -1769,10 +2261,16 @@ impl Ps4Dashboard {
                     let game_cfg = config.games.get(game.id).unwrap_or(&default_cfg);
                     let link_status = game.link_status(game_cfg, base_dir);
 
-                    let status_w = match link_status {
-                        GameLinkStatus::Ready => 68.0,
-                        GameLinkStatus::NeedsLinking => 126.0,
-                        GameLinkStatus::NotFound => 130.0,
+                    let compact_badge = w < 215.0;
+                    let (status_label, status_w) = if compact_badge {
+                        (link_status.icon().to_string(), 26.0)
+                    } else {
+                        let sw = match link_status {
+                            GameLinkStatus::Ready => 68.0,
+                            GameLinkStatus::NeedsLinking => 126.0,
+                            GameLinkStatus::NotFound => 130.0,
+                        };
+                        (format!("{} {}", link_status.icon(), link_status.text()), sw)
                     };
                     let status_rect = Rect::from_min_size(
                         Pos2::new(item_rect.max.x - status_w - 10.0, item_rect.min.y + 10.0),
@@ -1788,7 +2286,7 @@ impl Ps4Dashboard {
                     painter.text(
                         status_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!("{} {}", link_status.icon(), link_status.text()),
+                        status_label,
                         egui::FontId::proportional(11.0),
                         link_status.color(),
                     );
@@ -1903,7 +2401,51 @@ impl Ps4Dashboard {
                             glyph_col,
                         );
                     } else if i == 2 {
-                        // Card 2: Gereksinimler
+                        // Card 2: Launcher Ayarları
+                        let bar_painter = ui.painter_at(start_bar_rect);
+                        bar_painter.rect_filled(
+                            start_bar_rect,
+                            CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(8, 18, 36, 235),
+                        );
+                        bar_painter.rect_stroke(
+                            start_bar_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.2, Color32::from_rgba_unmultiplied(0, 200, 255, 150)),
+                            StrokeKind::Inside,
+                        );
+
+                        let bar_resp = ui.allocate_rect(start_bar_rect, egui::Sense::click());
+                        if bar_resp.clicked() {
+                            *clicked_start = true;
+                        }
+
+                        bar_painter.text(
+                            Pos2::new(start_bar_rect.min.x + 18.0, start_bar_rect.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "⚙",
+                            egui::FontId::proportional(16.0),
+                            theme.ps_cyan,
+                        );
+
+                        bar_painter.text(
+                            start_bar_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Ayarlar",
+                            egui::FontId::proportional(14.5),
+                            Color32::WHITE,
+                        );
+
+                        let btn_glyph_pos = Pos2::new(start_bar_rect.max.x - 22.0, start_bar_rect.center().y);
+                        bar_painter.text(
+                            btn_glyph_pos,
+                            egui::Align2::CENTER_CENTER,
+                            glyphs.confirm_icon,
+                            egui::FontId::proportional(if glyphs.confirm_icon.len() > 1 { 12.0 } else { 15.0 }),
+                            glyph_col,
+                        );
+                    } else if i == 3 {
+                        // Card 3: Gereksinimler
                         let bar_painter = ui.painter_at(start_bar_rect);
                         bar_painter.rect_filled(
                             start_bar_rect,
@@ -1947,8 +2489,8 @@ impl Ps4Dashboard {
                             glyph_col,
                         );
                     } else {
-                        // Game Items (i >= 3)
-                        let game = &games[i - 3];
+                        // Game Items (i >= SYSTEM_CARD_COUNT)
+                        let game = &games[i - crate::app::SYSTEM_CARD_COUNT];
                         let default_cfg = GameConfig::default();
                         let game_cfg = config.games.get(game.id).unwrap_or(&default_cfg);
                         let link_status = game.link_status(game_cfg, base_dir);
@@ -2090,13 +2632,14 @@ impl Ps4Dashboard {
         });
     }
 
-    /// Render Minimalist HUD & Progressive Disclosure Information
+    /// Render Minimalist HUD & Progressive Disclosure Information (Classic Clean Home Layout)
     pub fn render_ps4_details(
         ui: &mut egui::Ui,
         details_rect: Rect,
         selected_index: usize,
         current_game: Option<&GameItem>,
         game_cfg: Option<&GameConfig>,
+        config: &LauncherConfig,
         base_dir: &Path,
         audio: &mut AudioEngine,
         theme: &Ps4Theme,
@@ -2105,13 +2648,27 @@ impl Ps4Dashboard {
         hub_open: &mut bool,
         requirements_hub_open: &mut bool,
         bios_hub_open: &mut bool,
+        launcher_settings_open: &mut bool,
         status_msg: &mut Option<(String, bool)>,
+        cycle_sort: &mut bool,
     ) {
+        if details_rect.height() < 40.0 || details_rect.width() < 200.0 {
+            return;
+        }
+        let compact = details_rect.width() < 1180.0 || details_rect.height() < 185.0;
+        let pad_x = (details_rect.width() * 0.055).clamp(28.0, 85.0);
+        let title_sz = if compact { 22.0 } else { 28.0 };
+        let safe_clip = ui.clip_rect().intersect(details_rect);
+        if !safe_clip.is_positive() {
+            return;
+        }
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(details_rect), |ui| {
-            ui.add_space(8.0);
+            ui.set_clip_rect(safe_clip);
+            ui.add_space(if compact { 4.0 } else { 8.0 });
 
             ui.horizontal(|ui| {
-                ui.add_space(85.0);
+                ui.add_space(pad_x);
 
                 if let Some(game) = current_game {
                     ui.vertical(|ui| {
@@ -2119,13 +2676,13 @@ impl Ps4Dashboard {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(game.title)
-                                    .font(egui::FontId::new(28.0, egui::FontFamily::Name("GodOfWar".into())))
+                                    .font(egui::FontId::new(title_sz, egui::FontFamily::Name("GodOfWar".into())))
                                     .color(theme.white),
                             );
 
                             ui.label(
                                 egui::RichText::new("™")
-                                    .font(egui::FontId::proportional(15.0))
+                                    .font(egui::FontId::proportional(14.0))
                                     .color(theme.text_muted),
                             );
                         });
@@ -2133,7 +2690,7 @@ impl Ps4Dashboard {
                         ui.add_space(2.0);
 
                         // Studio & Platform subtext
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(game.developer)
                                     .font(egui::FontId::proportional(13.5))
@@ -2152,7 +2709,7 @@ impl Ps4Dashboard {
                                     .color(theme.gold),
                             );
 
-                            ui.add_space(14.0);
+                            ui.add_space(12.0);
 
                             if let Some(cfg) = game_cfg {
                                 if game.is_ready(cfg, base_dir) {
@@ -2175,6 +2732,7 @@ impl Ps4Dashboard {
                                             }
                                         }
                                     }
+                                    #[cfg(not(windows))]
                                     if cfg.gamemode_enabled {
                                         ui.add_space(8.0);
                                         ui.label(
@@ -2194,10 +2752,10 @@ impl Ps4Dashboard {
                             }
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(if compact { 6.0 } else { 10.0 });
 
                         // Progressive Disclosure Navigation Hints Bar
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let top_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Profil & Sistem Paneli  ", glyphs.top_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2212,9 +2770,7 @@ impl Ps4Dashboard {
                                 *top_hub_open = true;
                             }
 
-                            ui.add_space(10.0);
                             ui.label(egui::RichText::new("•").color(theme.text_muted));
-                            ui.add_space(10.0);
 
                             let bottom_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Game Hub, Ayarlar & Modlar  ", glyphs.hub_icon))
@@ -2229,10 +2785,26 @@ impl Ps4Dashboard {
                                 audio.play_confirm();
                                 *hub_open = true;
                             }
+
+                            ui.label(egui::RichText::new("•").color(theme.text_muted));
+
+                            let sort_hint = egui::Button::new(
+                                egui::RichText::new(format!("  🔀 Sırala: {}  ", config.game_sort_mode.label()))
+                                    .font(egui::FontId::proportional(12.5))
+                                    .color(Color32::from_rgb(215, 228, 245)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(20, 26, 40, 190))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(140, 175, 230, 80)))
+                            .corner_radius(CornerRadius::same(6));
+
+                            if ui.add(sort_hint).clicked() {
+                                audio.play_nav();
+                                *cycle_sort = true;
+                            }
                         });
 
                         if let Some((msg, is_err)) = status_msg {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             let col = if *is_err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(90, 255, 160) };
                             ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col));
                         }
@@ -2242,7 +2814,7 @@ impl Ps4Dashboard {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("BİOS VE FIRMWARE")
-                                .font(egui::FontId::new(28.0, egui::FontFamily::Name("GodOfWar".into())))
+                                .font(egui::FontId::new(title_sz, egui::FontFamily::Name("GodOfWar".into())))
                                 .color(theme.gold),
                         );
                         ui.add_space(2.0);
@@ -2252,8 +2824,8 @@ impl Ps4Dashboard {
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(if compact { 6.0 } else { 10.0 });
+                        ui.horizontal_wrapped(|ui| {
                             let top_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Profil & Sistem Paneli  ", glyphs.top_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2268,8 +2840,6 @@ impl Ps4Dashboard {
                                 *top_hub_open = true;
                             }
 
-                            ui.add_space(12.0);
-
                             let open_bios_btn = egui::Button::new(
                                 egui::RichText::new(format!(" ⚡ BİOS PANELİNİ AÇ ({}) ", glyphs.confirm_icon))
                                     .color(Color32::WHITE)
@@ -2279,14 +2849,13 @@ impl Ps4Dashboard {
                             .fill(Color32::from_rgb(180, 110, 20))
                             .stroke(Stroke::new(1.0, theme.gold))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(280.0, 32.0));
+                            .min_size(Vec2::new(260.0, 32.0));
 
                             if ui.add(open_bios_btn).clicked() {
                                 audio.play_confirm();
                                 *bios_hub_open = true;
                             }
 
-                            ui.add_space(10.0);
                             let down_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} BİOS & Firmware Paneli  ", glyphs.hub_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2303,28 +2872,28 @@ impl Ps4Dashboard {
                         });
 
                         if let Some((msg, is_err)) = status_msg {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             let col = if *is_err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(90, 255, 160) };
                             ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col));
                         }
                     });
                 } else if selected_index == 2 {
-                    // "GEREKSİNİMLER" Details
+                    // "LAUNCHER AYARLARI" Details
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("GEREKSİNİMLER")
-                                .font(egui::FontId::new(28.0, egui::FontFamily::Name("GodOfWar".into())))
+                            egui::RichText::new("LAUNCHER AYARLARI")
+                                .font(egui::FontId::new(title_sz, egui::FontFamily::Name("GodOfWar".into())))
                                 .color(theme.white),
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            egui::RichText::new("Emülatörler, Oyun Motorları, Bağımlılıklar & Shader Paketleri • İndirme Merkezi")
+                            egui::RichText::new("Ekran Modu, Yenileme Hızı (Hz), Ses, Kontrolcü İkonları & Giriş Animasyonu")
                                 .color(Color32::from_rgb(0, 215, 255))
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(if compact { 6.0 } else { 10.0 });
+                        ui.horizontal_wrapped(|ui| {
                             let top_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Profil & Sistem Paneli  ", glyphs.top_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2339,7 +2908,73 @@ impl Ps4Dashboard {
                                 *top_hub_open = true;
                             }
 
-                            ui.add_space(12.0);
+                            let open_settings_btn = egui::Button::new(
+                                egui::RichText::new(format!(" ⚙ LAUNCHER AYARLARINI AÇ ({}) ", glyphs.confirm_icon))
+                                    .color(Color32::WHITE)
+                                    .strong()
+                                    .font(egui::FontId::proportional(12.5)),
+                            )
+                            .fill(Color32::from_rgb(0, 120, 215))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0, 230, 255)))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(270.0, 32.0));
+
+                            if ui.add(open_settings_btn).clicked() {
+                                audio.play_confirm();
+                                *launcher_settings_open = true;
+                            }
+
+                            let sort_hint = egui::Button::new(
+                                egui::RichText::new(format!("  🔀 Sırala: {}  ", config.game_sort_mode.label()))
+                                    .font(egui::FontId::proportional(12.5))
+                                    .color(Color32::from_rgb(215, 228, 245)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(20, 26, 40, 190))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 185, 235, 90)))
+                            .corner_radius(CornerRadius::same(6));
+
+                            if ui.add(sort_hint).clicked() {
+                                audio.play_confirm();
+                                *cycle_sort = true;
+                            }
+                        });
+
+                        if let Some((msg, is_err)) = status_msg {
+                            ui.add_space(6.0);
+                            let col = if *is_err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(90, 255, 160) };
+                            ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col));
+                        }
+                    });
+                } else if selected_index == 3 {
+                    // "GEREKSİNİMLER" Details
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("GEREKSİNİMLER")
+                                .font(egui::FontId::new(title_sz, egui::FontFamily::Name("GodOfWar".into())))
+                                .color(theme.white),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new("Emülatörler, Oyun Motorları, Bağımlılıklar & Shader Paketleri • İndirme Merkezi")
+                                .color(Color32::from_rgb(0, 215, 255))
+                                .font(egui::FontId::proportional(13.5)),
+                        );
+
+                        ui.add_space(if compact { 6.0 } else { 10.0 });
+                        ui.horizontal_wrapped(|ui| {
+                            let top_hint = egui::Button::new(
+                                egui::RichText::new(format!("  {} Profil & Sistem Paneli  ", glyphs.top_icon))
+                                    .font(egui::FontId::proportional(12.5))
+                                    .color(theme.ps_cyan),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(16, 22, 36, 190))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 215, 255, 90)))
+                            .corner_radius(CornerRadius::same(6));
+
+                            if ui.add(top_hint).clicked() {
+                                audio.play_confirm();
+                                *top_hub_open = true;
+                            }
 
                             let open_hub_btn = egui::Button::new(
                                 egui::RichText::new(format!(" 📦 GEREKSİNİMLER PANELİNİ AÇ ({}) ", glyphs.confirm_icon))
@@ -2350,14 +2985,13 @@ impl Ps4Dashboard {
                             .fill(Color32::from_rgb(0, 140, 200))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(0, 230, 255)))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(280.0, 32.0));
+                            .min_size(Vec2::new(260.0, 32.0));
 
                             if ui.add(open_hub_btn).clicked() {
                                 audio.play_confirm();
                                 *requirements_hub_open = true;
                             }
 
-                            ui.add_space(10.0);
                             let down_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Gereksinimler Paneli  ", glyphs.hub_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2374,7 +3008,7 @@ impl Ps4Dashboard {
                         });
 
                         if let Some((msg, is_err)) = status_msg {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             let col = if *is_err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(90, 255, 160) };
                             ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col));
                         }
@@ -2384,18 +3018,18 @@ impl Ps4Dashboard {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("GÜNCELLEMELERİ DENETLE")
-                                .font(egui::FontId::new(28.0, egui::FontFamily::Name("GodOfWar".into())))
+                                .font(egui::FontId::new(title_sz, egui::FontFamily::Name("GodOfWar".into())))
                                 .color(theme.white),
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.4")
+                            egui::RichText::new("Sistem & Sürüm Denetimi • God of War Collection • v0.5")
                                 .color(theme.ps_cyan)
                                 .font(egui::FontId::proportional(13.5)),
                         );
 
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(if compact { 6.0 } else { 10.0 });
+                        ui.horizontal_wrapped(|ui| {
                             let top_hint = egui::Button::new(
                                 egui::RichText::new(format!("  {} Profil & Sistem Paneli  ", glyphs.top_icon))
                                     .font(egui::FontId::proportional(12.5))
@@ -2410,8 +3044,6 @@ impl Ps4Dashboard {
                                 *top_hub_open = true;
                             }
 
-                            ui.add_space(12.0);
-
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -2423,20 +3055,20 @@ impl Ps4Dashboard {
                                     .fill(Color32::from_rgb(0, 110, 220))
                                     .stroke(Stroke::new(1.0, theme.ps_cyan))
                                     .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(240.0, 32.0)),
+                                    .min_size(Vec2::new(235.0, 32.0)),
                                 )
                                 .clicked()
                             {
                                 audio.play_confirm();
                                 *status_msg = Some((
-                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.4)".to_string(),
+                                    "Tüm God of War oyunları ve launcher en güncel sürümde! (v0.5)".to_string(),
                                     false,
                                 ));
                             }
                         });
 
                         if let Some((msg, is_err)) = status_msg {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             let col = if *is_err { Color32::from_rgb(255, 90, 90) } else { Color32::from_rgb(90, 255, 160) };
                             ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col));
                         }
@@ -2446,14 +3078,19 @@ impl Ps4Dashboard {
         });
     }
 
-    /// Render PS4 Bottom Navigation Guide Footer
+    /// Render PS4 Bottom Navigation Guide Footer (Responsive)
     pub fn render_footer(ui: &mut egui::Ui, footer_rect: Rect, theme: &Ps4Theme, glyphs: &crate::gamepad::PromptGlyphs) {
         let painter = ui.painter_at(footer_rect);
         painter.rect_filled(footer_rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(1, 4, 12, 190));
 
+        let compact = footer_rect.width() < 1180.0;
+        let pad_x = if compact { 16.0 } else { 36.0 };
+        let gap = if compact { 10.0 } else { 18.0 };
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(footer_rect));
             ui.horizontal_centered(|ui| {
-                ui.add_space(40.0);
+                ui.add_space(pad_x);
 
                 let confirm_col = if glyphs.confirm_icon == "A" {
                     Color32::from_rgb(16, 210, 80) // Xbox Green
@@ -2471,7 +3108,7 @@ impl Ps4Dashboard {
                     theme.crimson
                 };
 
-                let settings_col = Color32::from_rgb(0, 230, 140); // Iconic PlayStation Triangle Green
+                let settings_col = Color32::from_rgb(0, 230, 140);
 
                 let guides = [
                     (glyphs.confirm_icon, glyphs.confirm_label, confirm_col),
@@ -2484,31 +3121,323 @@ impl Ps4Dashboard {
                 for (key, desc, col) in guides {
                     ui.label(
                         egui::RichText::new(key)
-                            .font(egui::FontId::proportional(13.0))
+                            .font(egui::FontId::proportional(if compact { 11.5 } else { 13.0 }))
                             .color(col)
                             .strong(),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.label(
                         egui::RichText::new(desc)
-                            .font(egui::FontId::proportional(12.0))
+                            .font(egui::FontId::proportional(if compact { 11.0 } else { 12.0 }))
                             .color(theme.text_muted),
                     );
-                    ui.add_space(20.0);
+                    ui.add_space(gap);
                 }
 
-                let avail = ui.available_width() - 220.0;
-                if avail > 0.0 {
-                    ui.add_space(avail);
-                }
-
-                ui.label(
-                    egui::RichText::new("God of War Collection")
-                        .font(egui::FontId::proportional(11.0))
-                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad_x);
+                    ui.label(
+                        egui::RichText::new("God of War Collection • v0.5")
+                            .font(egui::FontId::proportional(11.0))
+                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
+                    );
+                });
             });
         });
+    }
+
+    /// OS-aware viewport display mode command helper (prevents Windows borderless-vs-fullscreen black/white bottom bar).
+    pub fn apply_window_display_mode(ctx: &egui::Context, want_fullscreen: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            if want_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if want_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+            }
+        }
+    }
+
+    /// Renders a centered PS4-glass notification / warning / error pop-up dialog with optional copyable commands.
+    pub fn render_popup_modal(
+        ctx: &egui::Context,
+        popup_opt: &mut Option<PopupModal>,
+        audio: &mut AudioEngine,
+        theme: &Ps4Theme,
+        glyphs: &crate::gamepad::PromptGlyphs,
+        out_open_requirements_item: &mut Option<usize>,
+    ) {
+        let Some(popup) = popup_opt.as_mut() else {
+            return;
+        };
+
+        let mut close = false;
+        let (icon, accent) = match popup.kind {
+            PopupKind::Info => ("ℹ️", theme.ps_cyan),
+            PopupKind::Success => ("✅", Color32::from_rgb(0, 230, 140)),
+            PopupKind::Warning => ("⚠️", theme.gold),
+            PopupKind::Error => ("⛔", Color32::from_rgb(245, 75, 85)),
+        };
+
+        let content_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::new("gow_popup_backdrop"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    content_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 8, 16, 175),
+                );
+                let _ = ui.allocate_rect(content_rect, egui::Sense::click());
+            });
+
+        egui::Window::new("gow_central_popup")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([(content_rect.width() - 48.0).clamp(280.0, 560.0), 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 20, 32, 250))
+                    .stroke(Stroke::new(1.8, accent))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(icon).font(egui::FontId::proportional(24.0)));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(&popup.title)
+                            .font(egui::FontId::proportional(17.5))
+                            .color(accent)
+                            .strong(),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(&popup.message)
+                        .font(egui::FontId::proportional(13.5))
+                        .color(Color32::from_rgb(235, 240, 248)),
+                );
+
+                if let Some(ref cmds) = popup.copy_command {
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(10, 12, 18))
+                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 35)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(cmds)
+                                    .font(egui::FontId::monospace(12.0))
+                                    .color(Color32::from_rgb(130, 240, 255)),
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let copy_label = if popup.copied_feedback {
+                            "✓ Kopyalandı!"
+                        } else {
+                            "📋 Komutları Kopyala"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(copy_label).color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(24, 90, 160))
+                                    .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            ctx.copy_text(cmds.clone());
+                            popup.copied_feedback = true;
+                            audio.play_confirm();
+                        }
+                    });
+                }
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if let Some(req_idx) = popup.open_requirements_item {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("📦 Gereksinimler Merkezini Aç")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(0, 125, 215))
+                                .stroke(Stroke::new(1.0, theme.ps_cyan))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(210.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            audio.play_confirm();
+                            *out_open_requirements_item = Some(req_idx);
+                            close = true;
+                        }
+                    }
+
+                    if let Some(ref url) = popup.open_url {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("🌐 İndirme Sayfasını Aç").color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(38, 46, 64))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(170.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            let _ = crate::platform::open_url_in_browser(url);
+                            audio.play_confirm();
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("Tamam ({})", glyphs.confirm_icon))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(0, 115, 210))
+                                .stroke(Stroke::new(1.5, accent))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(120.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            audio.play_confirm();
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if close {
+            *popup_opt = None;
+        }
+    }
+
+    /// Renders "Launcher kapatılsın mı?" Exit Confirmation Modal with keyboard/gamepad focus support.
+    pub fn render_exit_confirm_modal(
+        ctx: &egui::Context,
+        open: &mut bool,
+        focus_yes: usize,
+        audio: &mut AudioEngine,
+        theme: &Ps4Theme,
+        glyphs: &crate::gamepad::PromptGlyphs,
+        out_confirm_exit: &mut bool,
+    ) {
+        if !*open {
+            return;
+        }
+
+        let mut close_stay = false;
+        let content_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::new("gow_exit_backdrop"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    content_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 8, 16, 185),
+                );
+                let _ = ui.allocate_rect(content_rect, egui::Sense::click());
+            });
+
+        egui::Window::new("gow_exit_confirm_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([(content_rect.width() - 48.0).clamp(280.0, 440.0), 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 20, 32, 252))
+                    .stroke(Stroke::new(1.8, theme.ps_cyan))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("⏻  Launcher Kapatılsın mı?")
+                        .font(egui::FontId::proportional(19.0))
+                        .color(Color32::WHITE)
+                        .strong(),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("God of War Collection Launcher'dan çıkış yapmak istediğinize emin misiniz?")
+                        .font(egui::FontId::proportional(13.0))
+                        .color(theme.text_muted),
+                );
+                ui.add_space(18.0);
+
+                ui.horizontal(|ui| {
+                    let yes_focused = focus_yes == 0;
+                    let yes_btn = Self::render_focus_button(
+                        ui,
+                        "✓ Evet, Kapat",
+                        Color32::from_rgb(175, 35, 45),
+                        yes_focused,
+                        false,
+                        Vec2::new(180.0, 38.0),
+                        theme,
+                    );
+                    if yes_btn.clicked() {
+                        audio.play_back();
+                        *out_confirm_exit = true;
+                        *open = false;
+                    }
+
+                    ui.add_space(12.0);
+                    let no_focused = focus_yes == 1;
+                    let no_btn = Self::render_focus_button(
+                        ui,
+                        &format!("✕ Hayır, Devam Et ({})", glyphs.cancel_icon),
+                        Color32::from_rgb(24, 95, 165),
+                        no_focused,
+                        false,
+                        Vec2::new(190.0, 38.0),
+                        theme,
+                    );
+                    if no_btn.clicked() {
+                        audio.play_back();
+                        close_stay = true;
+                    }
+                });
+            });
+
+        if close_stay {
+            *open = false;
+        }
     }
 
     /// Render Settings Modal (with full direct editing & two-way sync for God of War 3)
@@ -3190,12 +4119,13 @@ impl Ps4Dashboard {
         let is_ps2 = current_game.platform == crate::game::Platform::PS2;
         let is_psp = current_game.platform == crate::game::Platform::PSP;
 
-        // Modern Minimalist Window Dimensions
-        let modal_w = 740.0;
-        let modal_h = 560.0;
-        let sidebar_w = 165.0;
-        let content_w = modal_w - sidebar_w;
-        let body_h = 465.0;
+        // Modern Minimalist Window Dimensions (clamped safely to smaller windowed screens)
+        let screen_rect = ctx.content_rect();
+        let modal_w = 740.0_f32.min((screen_rect.width() - 32.0).max(460.0));
+        let modal_h = 560.0_f32.min((screen_rect.height() - 32.0).max(360.0));
+        let sidebar_w = if modal_w < 600.0 { 135.0 } else { 165.0 };
+        let content_w = (modal_w - sidebar_w).max(260.0);
+        let body_h = (modal_h - 95.0).max(240.0);
 
         let window_frame = egui::Frame::new()
             .fill(Color32::from_rgb(22, 22, 26)) // Zinc-950 #16161a
@@ -3517,7 +4447,7 @@ impl Ps4Dashboard {
                                                                         egui::ComboBox::from_id_salt("gow3_render_res")
                                                                             .selected_text(egui::RichText::new(&gow3_cfg.render_resolution).color(Color32::WHITE))
                                                                             .show_ui(ui, |ui| {
-                                                                                let res_options = ["native", "720p", "800p", "1440p", "1800p", "4K", "480p"];
+                                                                                let res_options = ["native", "480p", "720p", "800p", "1080p", "1440p", "1800p", "4K"];
                                                                                 for res in res_options {
                                                                                     ui.selectable_value(&mut gow3_cfg.render_resolution, res.to_string(), res);
                                                                                 }
@@ -3639,14 +4569,16 @@ impl Ps4Dashboard {
                                                                     &mut gow3_cfg.async_readbacks,
                                                                 );
 
-                                                                Self::render_card_separator(ui);
-
-                                                                Self::render_toggle_row(
-                                                                    ui,
-                                                                    "Feral GameMode Optimizasyonu",
-                                                                    "Linux çekirdek işlemci yöneticisini ve GPU modunu maksimuma çeker",
-                                                                    &mut gow3_cfg.use_gamemode,
-                                                                );
+                                                                #[cfg(not(windows))]
+                                                                {
+                                                                    Self::render_card_separator(ui);
+                                                                    Self::render_toggle_row(
+                                                                        ui,
+                                                                        "Feral GameMode Optimizasyonu",
+                                                                        "Linux çekirdek işlemci yöneticisini ve GPU modunu maksimuma çeker",
+                                                                        &mut gow3_cfg.use_gamemode,
+                                                                    );
+                                                                }
 
                                                                 Self::render_card_separator(ui);
 
@@ -4207,6 +5139,236 @@ impl Ps4Dashboard {
                                                         });
                                                     }
                                                 }
+                                            } else if is_ps2 {
+                                                // PCSX2 PS2 EMULATOR SETTINGS MODAL (5 TABS + SOUND)
+                                                let game_id = current_game.id.to_string();
+                                                let p_cfg = pcsx2_configs.entry(game_id.clone()).or_default();
+
+                                                match *settings_tab {
+                                                    0 => {
+                                                        ui.heading(egui::RichText::new(format!("Genel: {}", current_game.title)).color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Kullanıcı profili, PCSX2 sistem bilgileri ve kontrolcü ikonları.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        Self::render_group_card(ui, Some("PROFİL VE OYUN BİLGİSİ"), |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.vertical(|ui| {
+                                                                    ui.label(egui::RichText::new("Profil Adı").strong().color(Color32::from_rgb(238, 238, 240)));
+                                                                    ui.label(egui::RichText::new("Arayüzde görüntülenen kullanıcı adınız").font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
+                                                                });
+                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                    ui.add(egui::TextEdit::singleline(&mut config.user_profile_name).desired_width(160.0));
+                                                                });
+                                                            });
+
+                                                            Self::render_card_separator(ui);
+
+                                                            let cfg = config.games.entry(game_id.clone()).or_default();
+                                                            ui.horizontal(|ui| {
+                                                                ui.vertical(|ui| {
+                                                                    ui.label(egui::RichText::new("PS2 Disk / ISO Yolu").strong().color(Color32::from_rgb(238, 238, 240)));
+                                                                    ui.label(egui::RichText::new("Oyun ISO/CHD dosya konumu").font(egui::FontId::proportional(10.5)).color(Color32::from_rgb(148, 148, 158)));
+                                                                });
+                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                    if ui.button("📁 Seç").clicked() {
+                                                                        if let Some(file) = rfd::FileDialog::new()
+                                                                            .add_filter("PS2 Disk İmajları", &["iso", "chd", "bin", "cso", "gz"])
+                                                                            .pick_file()
+                                                                        {
+                                                                            cfg.game_path = file.to_string_lossy().to_string();
+                                                                        }
+                                                                    }
+                                                                    ui.add(egui::TextEdit::singleline(&mut cfg.game_path).desired_width(240.0));
+                                                                });
+                                                            });
+                                                        });
+
+                                                        Self::render_gamepad_settings_group(ui, config, gamepad);
+                                                    }
+                                                    1 => {
+                                                        ui.heading(egui::RichText::new("PCSX2 Grafik ve Görüntü Motoru").color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Dahili çözünürlük, grafik backend ve en-boy oranı.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        Self::render_group_card(ui, Some("ÇÖZÜNÜRLÜK VE BACKEND"), |ui| {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Dahili Ölçek:").strong().color(Color32::WHITE));
+                                                                for (mult, label) in [(1, "1x Native"), (2, "2x 720p"), (3, "3x 1080p"), (4, "4x 2K"), (5, "5x 3K"), (6, "6x 4K")] {
+                                                                    let sel = p_cfg.upscale_multiplier == mult;
+                                                                    let btn = egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                                                        .fill(if sel { Color32::from_rgb(0, 120, 220) } else { Color32::from_rgb(42, 46, 56) })
+                                                                        .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add(btn).clicked() {
+                                                                        audio.play_confirm();
+                                                                        p_cfg.upscale_multiplier = mult;
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            Self::render_card_separator(ui);
+
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Grafik İşleyici:").strong().color(Color32::WHITE));
+                                                                for (ren, label) in [(14, "Vulkan"), (13, "Direct3D 11/12"), (12, "OpenGL")] {
+                                                                    let sel = p_cfg.renderer == ren;
+                                                                    let btn = egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                                                        .fill(if sel { Color32::from_rgb(0, 120, 220) } else { Color32::from_rgb(42, 46, 56) })
+                                                                        .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add(btn).clicked() {
+                                                                        audio.play_confirm();
+                                                                        p_cfg.renderer = ren;
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            Self::render_card_separator(ui);
+
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(egui::RichText::new("En-Boy Oranı:").strong().color(Color32::WHITE));
+                                                                for ratio in ["16:9", "4:3", "Auto 4:3/16:9"] {
+                                                                    let sel = p_cfg.aspect_ratio == ratio;
+                                                                    let btn = egui::Button::new(egui::RichText::new(ratio).color(Color32::WHITE))
+                                                                        .fill(if sel { Color32::from_rgb(0, 120, 220) } else { Color32::from_rgb(42, 46, 56) })
+                                                                        .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add(btn).clicked() {
+                                                                        audio.play_confirm();
+                                                                        p_cfg.aspect_ratio = ratio.to_string();
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+
+                                                        Self::render_group_card(ui, Some("GÖRÜNTÜ NETLİĞİ VE EŞZAMANLAMA"), |ui| {
+                                                            Self::render_toggle_row(ui, "Geniş Ekran Yamaları (Widescreen Patches)", "16:9 gerçek geniş açı desteği.", &mut p_cfg.widescreen_patches);
+                                                            Self::render_toggle_row(ui, "FXAA Kenar Yumuşatma", "Hızlı kenar yumuşatma filtresi.", &mut p_cfg.fxaa);
+                                                            Self::render_toggle_row(ui, "Dikey Senkronizasyon (V-Sync)", "Kare yırtılmalarını önler.", &mut p_cfg.vsync);
+                                                        });
+                                                    }
+                                                    2 => {
+                                                        ui.heading(egui::RichText::new("Gelişmiş PCSX2 Görüntü Ayarları").color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Anizotropik filtreleme, blending hassasiyeti ve HD doku enjeksiyonu.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        Self::render_group_card(ui, Some("FİLTRELEME VE HASSASİYET"), |ui| {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Anizotropik:").strong().color(Color32::WHITE));
+                                                                for val in [0, 2, 4, 8, 16] {
+                                                                    let sel = p_cfg.max_anisotropy == val;
+                                                                    let lbl = if val == 0 { "Kapalı".into() } else { format!("{}x", val) };
+                                                                    let btn = egui::Button::new(egui::RichText::new(lbl).color(Color32::WHITE))
+                                                                        .fill(if sel { Color32::from_rgb(0, 120, 220) } else { Color32::from_rgb(42, 46, 56) })
+                                                                        .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add(btn).clicked() {
+                                                                        audio.play_confirm();
+                                                                        p_cfg.max_anisotropy = val;
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            Self::render_card_separator(ui);
+
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Blending:").strong().color(Color32::WHITE));
+                                                                for (val, lbl) in [(0, "Min"), (1, "Temel"), (2, "Orta"), (3, "Yüksek"), (4, "Ultra")] {
+                                                                    let sel = p_cfg.accurate_blending_unit == val;
+                                                                    let btn = egui::Button::new(egui::RichText::new(lbl).color(Color32::WHITE))
+                                                                        .fill(if sel { Color32::from_rgb(0, 120, 220) } else { Color32::from_rgb(42, 46, 56) })
+                                                                        .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add(btn).clicked() {
+                                                                        audio.play_confirm();
+                                                                        p_cfg.accurate_blending_unit = val;
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            Self::render_card_separator(ui);
+                                                            Self::render_toggle_row(ui, "HD Dokuları Yükle (Load Textures)", "PCSX2 textures dizinindeki HD dokuları yükler.", &mut p_cfg.load_texture_replacements);
+                                                            Self::render_toggle_row(ui, "Dokuları RAM'e Önceden Yükle", "Doku takılmalarını azaltır.", &mut p_cfg.precache_texture_replacements);
+                                                            Self::render_toggle_row(ui, "Orijinal Dokuları Dök (Dump)", "Mod geliştirme için oyun kaplamalarını diske aktarır.", &mut p_cfg.dump_replaceable_textures);
+                                                        });
+                                                    }
+                                                    3 => {
+                                                        ui.heading(egui::RichText::new("PCSX2 Speedhacks ve Performans").color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Çok çekirdekli VU1, yamalar ve oyun düzeltmeleri.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        Self::render_group_card(ui, Some("EE / VU VE ÇEKİRDEK"), |ui| {
+                                                            Self::render_toggle_row(ui, "MTVU (Çok Çekirdekli VU1)", "Performansı ciddi oranda artırır.", &mut p_cfg.mtvu);
+                                                            Self::render_toggle_row(ui, "Oyun Yamaları (Patches)", "PCSX2 yerleşik oyun yamalarını uygular.", &mut p_cfg.enable_patches);
+                                                            Self::render_toggle_row(ui, "Oyun Düzeltmeleri (Game Fixes)", "Bilinen uyumluluk sorunlarını otomatik çözer.", &mut p_cfg.enable_game_fixes);
+                                                            Self::render_toggle_row(ui, "Hile Desteği (Cheats)", "Aktif pnach hile dosyalarını uygular.", &mut p_cfg.enable_cheats);
+                                                            Self::render_toggle_row(ui, "RetroAchievements", "PCSX2 başarım sistemini etkinleştirir.", &mut p_cfg.achievements_enabled);
+
+                                                            Self::render_card_separator(ui);
+                                                            let spu_label = format!("{}%", p_cfg.spu_volume);
+                                                            let mut spu_f = p_cfg.spu_volume as f32;
+                                                            if Self::render_slider_row(ui, "PCSX2 SPU Ses Seviyesi", "Emülatör içi ses çıkış düzeyi", &spu_label, egui::Slider::new(&mut spu_f, 0.0..=150.0).step_by(5.0).show_value(false)) {
+                                                                p_cfg.spu_volume = spu_f as i32;
+                                                            }
+                                                        });
+                                                    }
+                                                    4 => {
+                                                        ui.heading(egui::RichText::new("PCSX2 Memory Card (Hafıza Kartı)").color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Slot 1 ve Slot 2 hafıza kartı atamaları.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        let cards = p_cfg.list_memory_cards();
+                                                        Self::render_group_card(ui, Some("SLOT 1 & SLOT 2 KARTLARI"), |ui| {
+                                                            Self::render_toggle_row(ui, "Slot 1 Etkin", "Birincil hafıza kartı yuvasını etkinleştirir.", &mut p_cfg.slot1_enable);
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(egui::RichText::new("Slot 1 Kartı:").strong().color(Color32::WHITE));
+                                                                egui::ComboBox::from_id_salt("modal_pcsx2_mc1")
+                                                                    .selected_text(&p_cfg.slot1_filename)
+                                                                    .show_ui(ui, |ui| {
+                                                                        for c in &cards {
+                                                                            ui.selectable_value(&mut p_cfg.slot1_filename, c.clone(), c);
+                                                                        }
+                                                                    });
+                                                            });
+                                                            Self::render_card_separator(ui);
+                                                            Self::render_toggle_row(ui, "Slot 2 Etkin", "İkincil hafıza kartı yuvasını etkinleştirir.", &mut p_cfg.slot2_enable);
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(egui::RichText::new("Slot 2 Kartı:").strong().color(Color32::WHITE));
+                                                                egui::ComboBox::from_id_salt("modal_pcsx2_mc2")
+                                                                    .selected_text(&p_cfg.slot2_filename)
+                                                                    .show_ui(ui, |ui| {
+                                                                        for c in &cards {
+                                                                            ui.selectable_value(&mut p_cfg.slot2_filename, c.clone(), c);
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.heading(egui::RichText::new("Ses ve Müzik Yapılandırması").color(Color32::from_rgb(238, 238, 240)).font(egui::FontId::proportional(14.0)));
+                                                        ui.label(egui::RichText::new("Arayüz arka plan müziği ve SFX efektleri.").color(Color32::from_rgb(148, 148, 158)).font(egui::FontId::proportional(10.5)));
+                                                        ui.add_space(5.0);
+
+                                                        Self::render_group_card(ui, Some("ARKA PLAN MÜZİĞİ (BGM)"), |ui| {
+                                                            if Self::render_toggle_row(
+                                                                ui,
+                                                                "Arka Plan Müziği (BGM)",
+                                                                "Hub arayüzünde çalan sakin menü müziği",
+                                                                &mut config.music_enabled,
+                                                            ) {
+                                                                audio.set_music_enabled(config.music_enabled);
+                                                            }
+                                                            if config.music_enabled {
+                                                                Self::render_card_separator(ui);
+                                                                let vol_label = format!("{}%", (config.music_volume * 100.0) as u32);
+                                                                if Self::render_slider_row(
+                                                                    ui,
+                                                                    "Müzik Ses Seviyesi",
+                                                                    "Arka plan müziğinin genel ses şiddeti",
+                                                                    &vol_label,
+                                                                    egui::Slider::new(&mut config.music_volume, 0.0..=1.0),
+                                                                ) {
+                                                                    audio.set_music_volume(config.music_volume);
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                }
                                             } else {
                                                 // STANDARD MODAL FOR OTHER TITLES
                                                 let game_id = current_game.id.to_string();
@@ -4443,7 +5605,9 @@ impl Ps4Dashboard {
                                         audio.play_confirm();
                                         let game_id = current_game.id.to_string();
                                         let cfg = config.games.entry(game_id).or_default();
-                                        let _ = GameItem::open_gow3_advanced_launcher(base_dir, cfg);
+                                        if let Err(err) = GameItem::open_gow3_advanced_launcher(base_dir, cfg) {
+                                            *status_msg = Some((err, true));
+                                        }
                                     }
 
                                     ui.add_space(6.0);
@@ -4485,11 +5649,14 @@ impl Ps4Dashboard {
         }
 
         let mut close = false;
+        let screen_rect = ctx.content_rect();
+        let win_w = 580.0_f32.min((screen_rect.width() - 32.0).max(340.0));
+        let win_h = 360.0_f32.min((screen_rect.height() - 32.0).max(260.0));
         egui::Window::new(format!("📜 {} — Hikaye ve Detaylar", current_game.title))
             .open(open)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([580.0, 360.0])
+            .fixed_size([win_w, win_h])
             .show(ctx, |ui| {
                 ui.heading(
                     egui::RichText::new(current_game.subtitle)
@@ -4537,13 +5704,16 @@ impl Ps4Dashboard {
             return;
         }
 
+        let screen_rect = ctx.content_rect();
         if current_game.id == "gow3" {
             let mut close = false;
+            let win_w = 880.0_f32.min((screen_rect.width() - 32.0).max(460.0));
+            let win_h = 620.0_f32.min((screen_rect.height() - 32.0).max(340.0));
             egui::Window::new(format!("🏆 {} — PlayStation Kupa Merkezi", current_game.title))
                 .open(open)
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .default_size([880.0, 620.0])
+                .default_size([win_w, win_h])
                 .show(ctx, |ui| {
                     if let Ok(mut mgr) = trophy_manager.lock() {
                         crate::trophy::render_trophy_dashboard(ui, &mut mgr, "tr", &mut close);
@@ -4556,11 +5726,13 @@ impl Ps4Dashboard {
         }
 
         let mut close = false;
+        let win_w = 600.0_f32.min((screen_rect.width() - 32.0).max(360.0));
+        let win_h = 420.0_f32.min((screen_rect.height() - 32.0).max(280.0));
         egui::Window::new(format!("🏆 {} — PlayStation Kupaları", current_game.title))
             .open(open)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([600.0, 420.0])
+            .fixed_size([win_w, win_h])
             .show(ctx, |ui| {
                 ui.heading(
                     egui::RichText::new("God of War Başarımları")
@@ -4611,7 +5783,7 @@ impl Ps4Dashboard {
         }
     }
 
-    /// Render God of War 3 Save & Shader Import Card
+    /// Render God of War 3 Save & Shader Import Card (non-blocking async scan + cached inspection)
     pub fn render_gow3_import_card(
         ui: &mut egui::Ui,
         gow3_dir: &Path,
@@ -4624,6 +5796,19 @@ impl Ps4Dashboard {
         focus_col: usize,
         theme: &Ps4Theme,
     ) {
+        #[derive(Clone)]
+        struct CachedImportInspect {
+            source_path: PathBuf,
+            inspected_at: std::time::Instant,
+            info: crate::gow3_importer::ImportSourceInfo,
+        }
+
+        #[derive(Clone)]
+        enum ImportScanState {
+            Idle,
+            Scanning(std::sync::Arc<std::sync::Mutex<Option<Option<crate::gow3_importer::ImportSourceInfo>>>>),
+        }
+
         Self::render_group_card(ui, Some("SAVE VE SHADER İÇE AKTARMA (STANDALONE LAUNCHER SENKRONİZASYONU)"), |ui| {
             ui.label(
                 egui::RichText::new("Önceki God of War III launcher'ınızdaki kayıtları (save) ve derlenmiş shader önbelleğini bu launcher'a aktarın.")
@@ -4632,14 +5817,78 @@ impl Ps4Dashboard {
             );
             ui.add_space(8.0);
 
-            if import_source_path.is_none() {
-                if let Some(best) = crate::gow3_importer::Gow3Importer::get_best_source(gow3_dir) {
-                    *import_source_path = Some(best.path);
+            let cache_id = egui::Id::new(("gow3_import_inspect_cache", gow3_dir));
+            let scan_id = egui::Id::new(("gow3_import_scan_state", gow3_dir));
+
+            let mut cached: Option<CachedImportInspect> = ui.ctx().data_mut(|d| d.get_temp(cache_id));
+            let mut scan_state: ImportScanState = ui
+                .ctx()
+                .data_mut(|d| d.get_temp(scan_id))
+                .unwrap_or(ImportScanState::Idle);
+
+            let need_refresh = match (&*import_source_path, &cached) {
+                (None, None) => true,
+                (Some(cur), Some(c)) => c.source_path != *cur || c.inspected_at.elapsed() > std::time::Duration::from_secs(15),
+                (Some(_), None) => true,
+                (None, Some(c)) => c.inspected_at.elapsed() > std::time::Duration::from_secs(15),
+            };
+
+            let mut scan_completed = false;
+            if let ImportScanState::Scanning(ref slot) = scan_state {
+                if let Ok(mut guard) = slot.try_lock() {
+                    if let Some(done_opt) = guard.take() {
+                        if let Some(info) = done_opt {
+                            *import_source_path = Some(info.path.clone());
+                            cached = Some(CachedImportInspect {
+                                source_path: info.path.clone(),
+                                inspected_at: std::time::Instant::now(),
+                                info,
+                            });
+                            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cached.clone().unwrap()));
+                        } else if let Some(ref cur) = *import_source_path {
+                            let empty_info = crate::gow3_importer::ImportSourceInfo {
+                                path: cur.clone(),
+                                save_file_count: 0,
+                                save_slot_count: 0,
+                                shader_count: 0,
+                                is_valid: false,
+                            };
+                            cached = Some(CachedImportInspect {
+                                source_path: cur.clone(),
+                                inspected_at: std::time::Instant::now(),
+                                info: empty_info,
+                            });
+                            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cached.clone().unwrap()));
+                        }
+                        scan_completed = true;
+                        ui.ctx().data_mut(|d| d.insert_temp(scan_id, ImportScanState::Idle));
+                    }
                 }
+            }
+            if scan_completed {
+                scan_state = ImportScanState::Idle;
+            } else if matches!(scan_state, ImportScanState::Idle) && need_refresh {
+                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let slot_bg = slot.clone();
+                let target_src = import_source_path.clone();
+                let gow3_dir_owned = gow3_dir.to_path_buf();
+                let egui_ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let result = match target_src {
+                        Some(p) => Some(crate::gow3_importer::Gow3Importer::inspect_source(&p)),
+                        None => crate::gow3_importer::Gow3Importer::get_best_source(&gow3_dir_owned),
+                    };
+                    if let Ok(mut guard) = slot_bg.lock() {
+                        *guard = Some(result);
+                    }
+                    egui_ctx.request_repaint();
+                });
+                scan_state = ImportScanState::Scanning(slot);
+                ui.ctx().data_mut(|d| d.insert_temp(scan_id, scan_state.clone()));
             }
 
             let source_opt = import_source_path.clone();
-            let source_info = source_opt.as_ref().map(|p| crate::gow3_importer::Gow3Importer::inspect_source(p));
+            let source_info = cached.as_ref().map(|c| c.info.clone());
 
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -4649,6 +5898,11 @@ impl Ps4Dashboard {
                             egui::RichText::new(info.path.to_string_lossy().to_string())
                                 .color(Color32::from_rgb(140, 200, 255))
                                 .font(egui::FontId::monospace(11.0)),
+                        );
+                    } else if matches!(scan_state, ImportScanState::Scanning(_)) {
+                        ui.label(
+                            egui::RichText::new("⏳ Kaynak dizinler taranıyor...")
+                                .color(Color32::from_rgb(160, 210, 255)),
                         );
                     } else {
                         ui.label(
@@ -4740,6 +5994,7 @@ impl Ps4Dashboard {
                         audio.play_confirm();
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             *import_source_path = Some(folder);
+                            ui.ctx().data_mut(|d| d.remove::<CachedImportInspect>(cache_id));
                         }
                     }
                 });
@@ -4752,6 +6007,7 @@ impl Ps4Dashboard {
         ui: &mut egui::Ui,
         hub_rect: Rect,
         tab: &mut usize,
+        is_pcsx2_installed: bool,
         pcsx2_bios_dir: &Path,
         pcsx2_bios_list: &mut [crate::bios_firmware_manager::Pcsx2BiosItem],
         pcsx2_fast_boot: &mut bool,
@@ -4844,26 +6100,24 @@ impl Ps4Dashboard {
                         );
                     });
 
-                    let avail = ui.available_width() - 240.0;
-                    if avail > 0.0 {
-                        ui.add_space(avail);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        let close_btn = egui::Button::new(
+                            egui::RichText::new(format!("  {} {} Ana Menüye Dön  ", glyphs.cancel_icon, glyphs.cancel_label))
+                                .font(egui::FontId::proportional(12.5))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(45, 20, 24, 220))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(220, 60, 70)))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(175.0, 32.0));
 
-                    let close_btn = egui::Button::new(
-                        egui::RichText::new(format!("  {} {} Ana Menüye Dön  ", glyphs.cancel_icon, glyphs.cancel_label))
-                            .font(egui::FontId::proportional(12.5))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgba_unmultiplied(45, 20, 24, 220))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(220, 60, 70)))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(180.0, 32.0));
-
-                    if ui.add(close_btn).clicked() {
-                        audio.play_back();
-                        *hub_open = false;
-                    }
+                        if ui.add(close_btn).clicked() {
+                            audio.play_back();
+                            *hub_open = false;
+                        }
+                    });
                 });
             });
         }
@@ -4917,16 +6171,17 @@ impl Ps4Dashboard {
                             label.to_string()
                         };
 
+                        let btn_w = ((hub_rect.width() - 80.0) / 2.0).clamp(220.0, 320.0);
                         let btn = egui::Button::new(
                             egui::RichText::new(display_label)
-                                .font(egui::FontId::proportional(13.5))
+                                .font(egui::FontId::proportional(13.0))
                                 .color(if is_active { Color32::WHITE } else { Color32::from_rgb(180, 195, 215) })
                                 .strong(),
                         )
                         .fill(fill_col)
                         .stroke(stroke_col)
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(320.0, 32.0));
+                        .min_size(Vec2::new(btn_w, 32.0));
 
                         if ui.add(btn).clicked() && *tab != idx {
                             audio.play_nav();
@@ -4954,8 +6209,18 @@ impl Ps4Dashboard {
                         match *tab {
                             0 => {
                                 // PCSX2 SECTION
+                                if !is_pcsx2_installed {
+                                    Self::render_group_card(ui, Some("⚠️ PCSX2 SİSTEMDE KURULU DEĞİL"), |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Sistemde PCSX2 emülatörü bulunamadı. Seçtiğiniz klasördeki BIOS dosyalarını önizleyebilirsiniz; ancak BIOS seçimi veya Fast Boot / Hızlandırma ayarlarını uygulamak için önce Gereksinimler bölümünden PCSX2 kurmalı veya çalıştırıcı dosyasını seçmelisiniz.")
+                                                .color(theme.gold)
+                                                .font(egui::FontId::proportional(12.0)),
+                                        );
+                                    });
+                                }
+
                                 Self::render_group_card(ui, Some("PCSX2 BIOS KLASÖRÜ VE HARİCİ DOSYA EKLEME"), |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(egui::RichText::new("📂 Mevcut BIOS Klasörü:").strong().color(Color32::WHITE));
                                         ui.label(
                                             egui::RichText::new(pcsx2_bios_dir.display().to_string())
@@ -4964,7 +6229,7 @@ impl Ps4Dashboard {
                                         );
                                     });
                                     ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         let is_row0_focused = bios_focus_pane == crate::app::HubFocusPane::RightContent && bios_content_focus_idx == 0;
                                         let change_focused = is_row0_focused && bios_content_focus_col == 0;
                                         let import_focused = is_row0_focused && bios_content_focus_col == 1;
@@ -4976,14 +6241,14 @@ impl Ps4Dashboard {
                                         .fill(if change_focused { Color32::from_rgb(0, 110, 220) } else { Color32::from_rgb(38, 48, 68) })
                                         .stroke(if change_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(70, 95, 140)) })
                                         .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(190.0, 34.0));
+                                        .min_size(Vec2::new(185.0, 34.0));
 
-                                        if ui.add(change_dir_btn).clicked() {
+                                        let r0 = ui.add(change_dir_btn);
+                                        if change_focused { r0.scroll_to_me(Some(egui::Align::Center)); }
+                                        if r0.clicked() {
                                             audio.play_nav();
                                             *out_action = BiosFirmwareAction::ChangePcsx2BiosDir;
                                         }
-
-                                        ui.add_space(10.0);
 
                                         let import_file_btn = egui::Button::new(
                                             egui::RichText::new(if import_focused { "▶ 📥 Dışarıdan BIOS Dosyası Ekle... " } else { " 📥 Dışarıdan BIOS Dosyası Ekle (.bin, .rom0, .rom1)... " }).color(Color32::WHITE).strong(),
@@ -4991,9 +6256,11 @@ impl Ps4Dashboard {
                                         .fill(if import_focused { Color32::from_rgb(0, 140, 90) } else { Color32::from_rgb(22, 100, 65) })
                                         .stroke(if import_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 230, 140)) })
                                         .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(280.0, 34.0));
+                                        .min_size(Vec2::new(260.0, 34.0));
 
-                                        if ui.add(import_file_btn).clicked() {
+                                        let r1 = ui.add(import_file_btn);
+                                        if import_focused { r1.scroll_to_me(Some(egui::Align::Center)); }
+                                        if r1.clicked() {
                                             audio.play_nav();
                                             *out_action = BiosFirmwareAction::ImportPcsx2BiosFile;
                                         }
@@ -5001,16 +6268,17 @@ impl Ps4Dashboard {
                                         let default_dir = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir();
                                         if let Some(ref def) = default_dir {
                                             if def != pcsx2_bios_dir {
-                                                ui.add_space(10.0);
                                                 let reset_btn = egui::Button::new(
                                                     egui::RichText::new(if reset_focused { "▶ ↺ Standart Klasöre Sıfırla " } else { " ↺ Standart Klasöre Sıfırla " }).color(Color32::from_rgb(220, 225, 240)).strong(),
                                                 )
                                                 .fill(if reset_focused { Color32::from_rgb(0, 110, 220) } else { Color32::from_rgb(45, 52, 68) })
                                                 .stroke(if reset_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(80, 110, 160)) })
                                                 .corner_radius(CornerRadius::same(5))
-                                                .min_size(Vec2::new(190.0, 34.0));
+                                                .min_size(Vec2::new(185.0, 34.0));
 
-                                                if ui.add(reset_btn).clicked() {
+                                                let r2 = ui.add(reset_btn);
+                                                if reset_focused { r2.scroll_to_me(Some(egui::Align::Center)); }
+                                                if r2.clicked() {
                                                     audio.play_nav();
                                                     *out_action = BiosFirmwareAction::ResetPcsx2BiosDirToDefault;
                                                 }
@@ -5155,52 +6423,59 @@ impl Ps4Dashboard {
                                     );
                                     ui.add_space(10.0);
 
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let speed_row_focused = bios_focus_pane == crate::app::HubFocusPane::RightContent && bios_content_focus_idx == (pcsx2_bios_list.len() + 2);
+                                        let f0 = speed_row_focused && bios_content_focus_col == 0;
+                                        let f1 = speed_row_focused && bios_content_focus_col == 1;
+                                        let f2 = speed_row_focused && bios_content_focus_col == 2;
+
                                         let p1 = egui::Button::new(
-                                            egui::RichText::new("🛡️ Varsayılan / Güvenli\n(Safe Default)")
+                                            egui::RichText::new(if f0 { "▶ 🛡️ Varsayılan / Güvenli\n(Safe Default)" } else { "🛡️ Varsayılan / Güvenli\n(Safe Default)" })
                                                 .font(egui::FontId::proportional(12.5))
                                                 .color(Color32::WHITE),
                                         )
-                                        .fill(Color32::from_rgb(32, 40, 52))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(70, 85, 110)))
+                                        .fill(if f0 { Color32::from_rgb(0, 110, 210) } else { Color32::from_rgb(32, 40, 52) })
+                                        .stroke(if f0 { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(70, 85, 110)) })
                                         .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(250.0, 50.0));
+                                        .min_size(Vec2::new(210.0, 48.0));
 
-                                        if ui.add(p1).clicked() {
+                                        let rp1 = ui.add(p1);
+                                        if f0 { rp1.scroll_to_me(Some(egui::Align::Center)); }
+                                        if rp1.clicked() {
                                             *out_action = BiosFirmwareAction::ApplyPcsx2SpeedProfile(crate::bios_firmware_manager::Pcsx2SpeedProfile::SafeDefault);
                                         }
 
-                                        ui.add_space(10.0);
-
                                         let p2 = egui::Button::new(
-                                            egui::RichText::new("⚡ Dengeli Hızlandırma\n(MTVU Açık - Önerilen)")
+                                            egui::RichText::new(if f1 { "▶ ⚡ Dengeli Hızlandırma\n(MTVU Açık - Önerilen)" } else { "⚡ Dengeli Hızlandırma\n(MTVU Açık - Önerilen)" })
                                                 .font(egui::FontId::proportional(12.5))
                                                 .color(Color32::WHITE)
                                                 .strong(),
                                         )
-                                        .fill(Color32::from_rgb(16, 95, 140))
-                                        .stroke(Stroke::new(1.0, theme.ps_cyan))
+                                        .fill(if f1 { Color32::from_rgb(0, 130, 220) } else { Color32::from_rgb(16, 95, 140) })
+                                        .stroke(if f1 { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, theme.ps_cyan) })
                                         .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(250.0, 50.0));
+                                        .min_size(Vec2::new(210.0, 48.0));
 
-                                        if ui.add(p2).clicked() {
+                                        let rp2 = ui.add(p2);
+                                        if f1 { rp2.scroll_to_me(Some(egui::Align::Center)); }
+                                        if rp2.clicked() {
                                             *out_action = BiosFirmwareAction::ApplyPcsx2SpeedProfile(crate::bios_firmware_manager::Pcsx2SpeedProfile::BalancedMtvu);
                                         }
 
-                                        ui.add_space(10.0);
-
                                         let p3 = egui::Button::new(
-                                            egui::RichText::new("🔥 Maksimum Performans\n(Extreme Cycle Skip)")
+                                            egui::RichText::new(if f2 { "▶ 🔥 Maksimum Performans\n(Extreme Cycle Skip)" } else { "🔥 Maksimum Performans\n(Extreme Cycle Skip)" })
                                                 .font(egui::FontId::proportional(12.5))
                                                 .color(Color32::WHITE)
                                                 .strong(),
                                         )
-                                        .fill(Color32::from_rgb(120, 45, 15))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(255, 140, 0)))
+                                        .fill(if f2 { Color32::from_rgb(170, 60, 18) } else { Color32::from_rgb(120, 45, 15) })
+                                        .stroke(if f2 { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(255, 140, 0)) })
                                         .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(250.0, 50.0));
+                                        .min_size(Vec2::new(210.0, 48.0));
 
-                                        if ui.add(p3).clicked() {
+                                        let rp3 = ui.add(p3);
+                                        if f2 { rp3.scroll_to_me(Some(egui::Align::Center)); }
+                                        if rp3.clicked() {
                                             *out_action = BiosFirmwareAction::ApplyPcsx2SpeedProfile(crate::bios_firmware_manager::Pcsx2SpeedProfile::MaxPerformance);
                                         }
                                     });
@@ -5262,22 +6537,51 @@ impl Ps4Dashboard {
                                     );
                                     ui.add_space(12.0);
 
-                                    ui.horizontal(|ui| {
-                                        let is_tab1_focused = bios_focus_pane == crate::app::HubFocusPane::RightContent && bios_content_focus_idx == 0;
+                                    let has_pup = selected_pup_path.is_some();
+                                    let is_right = bios_focus_pane == crate::app::HubFocusPane::RightContent;
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        let pick_focused = is_right && bios_content_focus_idx == 0 && bios_content_focus_col == 0;
                                         let pick_btn = egui::Button::new(
-                                            egui::RichText::new(if is_tab1_focused { "▶ 📂 PS3 Sistem Yazılımı / BIOS Seç (.PUP)... " } else { " 📂 PS3 Sistem Yazılımı / BIOS Seç (.PUP)... " })
+                                            egui::RichText::new(if pick_focused { "▶ 📂 PS3 Sistem Yazılımı / BIOS Seç (.PUP)... " } else { " 📂 PS3 Sistem Yazılımı / BIOS Seç (.PUP)... " })
                                                 .font(egui::FontId::proportional(13.0))
                                                 .color(Color32::WHITE)
                                                 .strong(),
                                         )
-                                        .fill(if is_tab1_focused { Color32::from_rgb(0, 110, 220) } else { Color32::from_rgb(38, 48, 68) })
-                                        .stroke(if is_tab1_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(70, 95, 140)) })
+                                        .fill(if pick_focused { Color32::from_rgb(0, 110, 220) } else { Color32::from_rgb(38, 48, 68) })
+                                        .stroke(if pick_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(70, 95, 140)) })
                                         .corner_radius(CornerRadius::same(5))
                                         .min_size(Vec2::new(260.0, 36.0));
 
-                                        if ui.add(pick_btn).clicked() {
+                                        let pick_resp = ui.add(pick_btn);
+                                        if pick_focused {
+                                            pick_resp.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                        if pick_resp.clicked() {
                                             audio.play_nav();
                                             *out_action = BiosFirmwareAction::PickLocalPs3Pup;
+                                        }
+
+                                        if has_pup {
+                                            let clear_focused = is_right && bios_content_focus_idx == 0 && bios_content_focus_col == 1;
+                                            let clear_btn = egui::Button::new(
+                                                egui::RichText::new(if clear_focused { "▶ ✕ Seçimi Temizle " } else { " ✕ Seçimi Temizle " })
+                                                    .font(egui::FontId::proportional(12.0))
+                                                    .color(Color32::from_rgb(255, 140, 140)),
+                                            )
+                                            .fill(if clear_focused { Color32::from_rgb(130, 30, 38) } else { Color32::from_rgb(45, 20, 25) })
+                                            .stroke(if clear_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(160, 40, 50)) })
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(Vec2::new(150.0, 36.0));
+
+                                            let clear_resp = ui.add(clear_btn);
+                                            if clear_focused {
+                                                clear_resp.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                            if clear_resp.clicked() {
+                                                audio.play_back();
+                                                *out_action = BiosFirmwareAction::ClearSelectedPs3Pup;
+                                            }
                                         }
                                     });
 
@@ -5286,7 +6590,7 @@ impl Ps4Dashboard {
                                     // If a PUP is selected: display details and the prominent "Kur" button
                                     if let Some(pup_path) = selected_pup_path {
                                         ui.group(|ui| {
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.label(egui::RichText::new("📄 Seçilen PUP Dosyası:").strong().color(Color32::WHITE));
                                                 ui.label(
                                                     egui::RichText::new(pup_path.file_name().unwrap_or_default().to_string_lossy())
@@ -5297,20 +6601,6 @@ impl Ps4Dashboard {
                                                 if let Ok(meta) = std::fs::metadata(pup_path) {
                                                     let mb = meta.len() as f64 / (1024.0 * 1024.0);
                                                     ui.label(egui::RichText::new(format!("({:.1} MB)", mb)).color(Color32::from_rgb(180, 200, 220)));
-                                                }
-
-                                                let clear_btn = egui::Button::new(
-                                                    egui::RichText::new(" ✕ Seçimi Temizle ")
-                                                        .font(egui::FontId::proportional(11.0))
-                                                        .color(Color32::from_rgb(255, 120, 120)),
-                                                )
-                                                .fill(Color32::from_rgb(45, 20, 25))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(160, 40, 50)))
-                                                .corner_radius(CornerRadius::same(4));
-
-                                                if ui.add(clear_btn).clicked() {
-                                                    audio.play_back();
-                                                    *out_action = BiosFirmwareAction::ClearSelectedPs3Pup;
                                                 }
                                             });
 
@@ -5337,18 +6627,23 @@ impl Ps4Dashboard {
                                                     ui.label(egui::RichText::new(fw_task_msg).color(Color32::from_rgb(200, 210, 225)).font(egui::FontId::proportional(11.5)));
                                                 });
                                             } else {
+                                                let install_focused = is_right && bios_content_focus_idx == 1;
                                                 let install_btn = egui::Button::new(
-                                                    egui::RichText::new(" ⚡ PS3 Sistem Yazılımını (BIOS/Firmware) Kur ")
-                                                        .font(egui::FontId::proportional(14.5))
+                                                    egui::RichText::new(if install_focused { "▶ ⚡ PS3 Sistem Yazılımını (BIOS/Firmware) Kur " } else { " ⚡ PS3 Sistem Yazılımını (BIOS/Firmware) Kur " })
+                                                        .font(egui::FontId::proportional(14.0))
                                                         .color(Color32::WHITE)
                                                         .strong(),
                                                 )
-                                                .fill(Color32::from_rgb(0, 130, 85))
-                                                .stroke(Stroke::new(1.2, Color32::from_rgb(0, 230, 140)))
+                                                .fill(if install_focused { Color32::from_rgb(0, 165, 105) } else { Color32::from_rgb(0, 130, 85) })
+                                                .stroke(if install_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.2, Color32::from_rgb(0, 230, 140)) })
                                                 .corner_radius(CornerRadius::same(6))
-                                                .min_size(Vec2::new(380.0, 42.0));
+                                                .min_size(Vec2::new(340.0, 42.0));
 
-                                                if ui.add(install_btn).clicked() {
+                                                let inst_resp = ui.add(install_btn);
+                                                if install_focused {
+                                                    inst_resp.scroll_to_me(Some(egui::Align::Center));
+                                                }
+                                                if inst_resp.clicked() {
                                                     audio.play_confirm();
                                                     *out_action = BiosFirmwareAction::InstallSelectedPs3Pup;
                                                 }
@@ -5363,8 +6658,10 @@ impl Ps4Dashboard {
                                     }
                                 });
 
+                                let vsh_row_idx = if selected_pup_path.is_some() { 2 } else { 1 };
+                                let vsh_focused = bios_focus_pane == crate::app::HubFocusPane::RightContent && bios_content_focus_idx == vsh_row_idx;
                                 Self::render_group_card(ui, Some("SANAL PLAYSTATION 3 SİSTEMİNİ ÇALIŞTIR (XMB / VSH)"), |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(egui::RichText::new("Orijinal PlayStation 3 Cross Media Bar (XMB) Arayüzü").strong().color(Color32::WHITE));
                                             ui.label(egui::RichText::new("RPCS3'ün entegre sanal PS3 işletim sistemini tam ekran başlatır (vsh.self).").color(theme.text_muted).font(egui::FontId::proportional(11.5)));
@@ -5372,17 +6669,21 @@ impl Ps4Dashboard {
 
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             let vsh_btn = egui::Button::new(
-                                                egui::RichText::new(" 🎮 Sanal PS3 Sistemini Aç (XMB) ")
-                                                    .font(egui::FontId::proportional(13.5))
+                                                egui::RichText::new(if vsh_focused { "▶ 🎮 Sanal PS3 Sistemini Aç (XMB) " } else { " 🎮 Sanal PS3 Sistemini Aç (XMB) " })
+                                                    .font(egui::FontId::proportional(13.0))
                                                     .color(Color32::WHITE)
                                                     .strong(),
                                             )
-                                            .fill(Color32::from_rgb(18, 120, 85))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgb(0, 230, 140)))
+                                            .fill(if vsh_focused { Color32::from_rgb(0, 155, 110) } else { Color32::from_rgb(18, 120, 85) })
+                                            .stroke(if vsh_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 230, 140)) })
                                             .corner_radius(CornerRadius::same(6))
-                                            .min_size(Vec2::new(260.0, 38.0));
+                                            .min_size(Vec2::new(250.0, 38.0));
 
-                                            if ui.add(vsh_btn).clicked() {
+                                            let vsh_resp = ui.add(vsh_btn);
+                                            if vsh_focused {
+                                                vsh_resp.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                            if vsh_resp.clicked() {
                                                 *out_action = BiosFirmwareAction::LaunchVirtualPs3Vsh;
                                             }
                                         });
@@ -5441,6 +6742,10 @@ impl Ps4Dashboard {
         pkg_progress_pct: f32,
         pkg_task_msg: &str,
         out_ascension_action: &mut AscensionHubAction,
+        dependency_tx: &std::sync::mpsc::Sender<Result<String, String>>,
+        dependency_task_active: &mut bool,
+        dependency_task_name: &mut String,
+        req_cache: &crate::dependency_manager::RequirementsStatusCache,
         hub_focus_pane: crate::app::HubFocusPane,
         hub_content_focus_idx: usize,
         hub_content_focus_col: usize,
@@ -5584,8 +6889,8 @@ impl Ps4Dashboard {
                 let body_clip = safe_clip.intersect(body_rect);
 
                 if body_clip.is_positive() && body_rect.height() > 30.0 {
-                    // LEFT SIDEBAR (Dikey Menü, 270px)
-                    let sidebar_w = 270.0;
+                    // LEFT SIDEBAR (Dikey Menü, responsive 190..265px)
+                    let sidebar_w = (body_rect.width() * 0.23).clamp(190.0, 265.0);
                     let sidebar_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_rect.height()));
                     let sb_clip = body_clip.intersect(sidebar_rect);
 
@@ -6561,12 +7866,15 @@ impl Ps4Dashboard {
                                                             p_changed = true;
                                                             let _ = config.save(base_dir);
                                                         }
-                                                        let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
-                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
-                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
-                                                            audio.play_confirm();
-                                                            let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                        #[cfg(not(windows))]
+                                                        {
+                                                            let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
+                                                            let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                            if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                                audio.play_confirm();
+                                                                let _ = config.save(base_dir);
+                                                                *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                            }
                                                         }
                                                     });
 
@@ -6689,10 +7997,12 @@ impl Ps4Dashboard {
                                                                 if btn_resp.clicked() {
                                                                     audio.play_confirm();
                                                                     if let Some((dir, gow_c)) = gow3_cfg {
-                                                                        gow_c.graphic_preset = name.to_string();
+                                                                        gow_c.apply_preset(name);
                                                                         let _ = gow_c.save_sync(dir);
+                                                                        *status_msg = Some((format!("Ön ayar '{}' uygulandı!", name), false));
+                                                                    } else {
+                                                                        *status_msg = Some(("GOW3 yapılandırma dosyası (gow3.ini) bulunamadı!".into(), true));
                                                                     }
-                                                                    *status_msg = Some((format!("Ön ayar '{}' uygulandı!", name), false));
                                                                 }
                                                             }
                                                         });
@@ -6716,12 +8026,15 @@ impl Ps4Dashboard {
                                                             audio.play_confirm();
                                                             let _ = config.save(base_dir);
                                                         }
-                                                        let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
-                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
-                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
-                                                            audio.play_confirm();
-                                                            let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                        #[cfg(not(windows))]
+                                                        {
+                                                            let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
+                                                            let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                            if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                                audio.play_confirm();
+                                                                let _ = config.save(base_dir);
+                                                                *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                            }
                                                         }
                                                     });
 
@@ -6747,12 +8060,15 @@ impl Ps4Dashboard {
                                                             audio.play_confirm();
                                                             let _ = config.save(base_dir);
                                                         }
-                                                        let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == (if game.id == "gow1" || game.id == "gow2" { 8 } else if is_psp { 6 } else { 1 });
-                                                        let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
-                                                        if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
-                                                            audio.play_confirm();
-                                                            let _ = config.save(base_dir);
-                                                            *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                        #[cfg(not(windows))]
+                                                        {
+                                                            let is_gm_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == (if game.id == "gow1" || game.id == "gow2" { 8 } else if is_psp { 6 } else { 1 });
+                                                            let (gm_title, gm_desc) = crate::platform::gamemode_ui_labels();
+                                                            if Self::render_focus_toggle_row(ui, gm_title, gm_desc, &mut game_cfg.gamemode_enabled, is_gm_focused) {
+                                                                audio.play_confirm();
+                                                                let _ = config.save(base_dir);
+                                                                *status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if game_cfg.gamemode_enabled { "AÇIK" } else { "KAPALI" }, if game_cfg.gamemode_enabled { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
+                                                            }
                                                         }
                                                     });
                                                 }
@@ -6941,18 +8257,6 @@ impl Ps4Dashboard {
                                                         }
 
                                                         ui.add_space(6.0);
-                                                        let is_wcb_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 8;
-                                                        if Self::render_focus_toggle_row(
-                                                            ui,
-                                                            "Write Color Buffers (WCB - Doku Düzeltme)",
-                                                            "Kratos'un karakter modelindeki ve ışıklandırmadaki kaplama yırtılmalarını giderir (Önerilen: Açık).",
-                                                            &mut ascension_rpcs3_cfg.write_color_buffers,
-                                                            is_wcb_focused,
-                                                        ) {
-                                                            cfg_changed = true;
-                                                        }
-
-                                                        ui.add_space(6.0);
                                                         let is_rsx_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 7;
                                                         if Self::render_focus_toggle_row(
                                                             ui,
@@ -6960,6 +8264,18 @@ impl Ps4Dashboard {
                                                             "Vulkan komutlarını bağımsız RSX iş parçacığında işler; %25+ FPS kazancı sağlar (Önerilen: Açık).",
                                                             &mut ascension_rpcs3_cfg.multithreaded_rsx,
                                                             is_rsx_focused,
+                                                        ) {
+                                                            cfg_changed = true;
+                                                        }
+
+                                                        ui.add_space(6.0);
+                                                        let is_wcb_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 8;
+                                                        if Self::render_focus_toggle_row(
+                                                            ui,
+                                                            "Write Color Buffers (WCB - Doku Düzeltme)",
+                                                            "Kratos'un karakter modelindeki ve ışıklandırmadaki kaplama yırtılmalarını giderir (Önerilen: Açık).",
+                                                            &mut ascension_rpcs3_cfg.write_color_buffers,
+                                                            is_wcb_focused,
                                                         ) {
                                                             cfg_changed = true;
                                                         }
@@ -7123,6 +8439,152 @@ impl Ps4Dashboard {
                                                                     }
                                                                 }
                                                             });
+                                                        });
+
+                                                        // PCSX2 MEMORY CARD YÖNETİMİ (SLOT 1 & SLOT 2)
+                                                        Self::render_group_card(ui, Some("💾 PCSX2 HAFIZA KARTI (MEMORY CARD) YÖNETİMİ"), |ui| {
+                                                            let available_cards = pcsx2_c.list_memory_cards();
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "Kayıt dosyalarınızı (.ps2) doğrudan buradan seçin, dışarıdan ekleyin veya yeni 8MB kart oluşturun. ({})",
+                                                                    pcsx2_c.get_memcards_dir().display()
+                                                                ))
+                                                                .color(Color32::from_rgb(160, 170, 190))
+                                                                .font(egui::FontId::proportional(11.0)),
+                                                            );
+                                                            ui.add_space(6.0);
+
+                                                            let mut mc_changed = false;
+                                                            if Self::render_focus_toggle_row(
+                                                                ui,
+                                                                "Slot 1 Hafıza Kartı Etkin",
+                                                                &format!("Seçili: {}", pcsx2_c.slot1_filename),
+                                                                &mut pcsx2_c.slot1_enable,
+                                                                false,
+                                                            ) {
+                                                                mc_changed = true;
+                                                            }
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Slot 1 Kartı:").color(theme.ps_cyan).strong());
+                                                                egui::ComboBox::from_id_salt("pcsx2_mc_slot1_combo")
+                                                                    .selected_text(&pcsx2_c.slot1_filename)
+                                                                    .show_ui(ui, |ui| {
+                                                                        for c in &available_cards {
+                                                                            if ui.selectable_value(&mut pcsx2_c.slot1_filename, c.clone(), c).changed() {
+                                                                                mc_changed = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                if ui.button("📂 .ps2 Seç / Ekle...").clicked() {
+                                                                    if let Some(file) = rfd::FileDialog::new()
+                                                                        .set_title("Slot 1 için PCSX2 Memory Card (.ps2) Seç")
+                                                                        .add_filter("PS2 Memory Card (*.ps2)", &["ps2", "PS2"])
+                                                                        .pick_file()
+                                                                    {
+                                                                        match pcsx2_c.import_memory_card(&file) {
+                                                                            Ok(fname) => {
+                                                                                pcsx2_c.slot1_filename = fname.clone();
+                                                                                pcsx2_c.slot1_enable = true;
+                                                                                mc_changed = true;
+                                                                                *status_msg = Some((format!("✓ Slot 1 Memory Card '{}' bağlandı!", fname), false));
+                                                                            }
+                                                                            Err(e) => *status_msg = Some((e, true)),
+                                                                        }
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            ui.add_space(6.0);
+                                                            if Self::render_focus_toggle_row(
+                                                                ui,
+                                                                "Slot 2 Hafıza Kartı Etkin",
+                                                                &format!("Seçili: {}", pcsx2_c.slot2_filename),
+                                                                &mut pcsx2_c.slot2_enable,
+                                                                false,
+                                                            ) {
+                                                                mc_changed = true;
+                                                            }
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(egui::RichText::new("Slot 2 Kartı:").color(theme.ps_cyan).strong());
+                                                                egui::ComboBox::from_id_salt("pcsx2_mc_slot2_combo")
+                                                                    .selected_text(&pcsx2_c.slot2_filename)
+                                                                    .show_ui(ui, |ui| {
+                                                                        for c in &available_cards {
+                                                                            if ui.selectable_value(&mut pcsx2_c.slot2_filename, c.clone(), c).changed() {
+                                                                                mc_changed = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                if ui.button("📂 .ps2 Seç / Ekle...").clicked() {
+                                                                    if let Some(file) = rfd::FileDialog::new()
+                                                                        .set_title("Slot 2 için PCSX2 Memory Card (.ps2) Seç")
+                                                                        .add_filter("PS2 Memory Card (*.ps2)", &["ps2", "PS2"])
+                                                                        .pick_file()
+                                                                    {
+                                                                        match pcsx2_c.import_memory_card(&file) {
+                                                                            Ok(fname) => {
+                                                                                pcsx2_c.slot2_filename = fname.clone();
+                                                                                pcsx2_c.slot2_enable = true;
+                                                                                mc_changed = true;
+                                                                                *status_msg = Some((format!("✓ Slot 2 Memory Card '{}' bağlandı!", fname), false));
+                                                                            }
+                                                                            Err(e) => *status_msg = Some((e, true)),
+                                                                        }
+                                                                    }
+                                                                }
+                                                            });
+
+                                                            ui.add_space(6.0);
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                if ui.button("➕ Yeni Boş 8MB Kart Oluştur").clicked() {
+                                                                    let new_name = format!("Mcd_{}.ps2", available_cards.len() + 1);
+                                                                    match pcsx2_c.create_blank_memory_card(&new_name) {
+                                                                        Ok(p) => {
+                                                                            let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                                                                            pcsx2_c.slot1_filename = fname.clone();
+                                                                            pcsx2_c.slot1_enable = true;
+                                                                            mc_changed = true;
+                                                                            *status_msg = Some((format!("✓ Yeni 8MB PCSX2 Memory Card oluşturuldu: {}", fname), false));
+                                                                        }
+                                                                        Err(e) => *status_msg = Some((e, true)),
+                                                                    }
+                                                                }
+                                                                if ui.button("📁 Memcards Klasörünü Aç").clicked() {
+                                                                    pcsx2_c.open_memcards_dir();
+                                                                }
+                                                            });
+
+                                                            if mc_changed {
+                                                                audio.play_confirm();
+                                                                let _ = pcsx2_c.save_sync(game.id);
+                                                            }
+                                                        });
+
+                                                        // EXTRA PCSX2 EMULATOR SETTINGS
+                                                        Self::render_group_card(ui, Some("⚙️ GELİŞMİŞ PCSX2 ÇEKİRDEK VE SES AYARLARI"), |ui| {
+                                                            let mut extra_changed = false;
+                                                            if Self::render_focus_toggle_row(ui, "Oyun Düzeltmeleri (Enable Game Fixes)", "God of War 1/2 görsel ve hız uyumluluk düzeltmelerini açık tutar.", &mut pcsx2_c.enable_game_fixes, false) {
+                                                                extra_changed = true;
+                                                            }
+                                                            if Self::render_focus_toggle_row(ui, "Oyun Yamaları (Enable Patches)", "60 FPS / no-interlace ve geniş ekran pnach yamalarını uygular.", &mut pcsx2_c.enable_patches, false) {
+                                                                extra_changed = true;
+                                                            }
+                                                            if Self::render_focus_toggle_row(ui, "Hileleri Etkinleştir (Enable Cheats)", "cheats klasöründeki özel .pnach dosyalarını etkinleştirir.", &mut pcsx2_c.enable_cheats, false) {
+                                                                extra_changed = true;
+                                                            }
+                                                            if Self::render_focus_toggle_row(ui, "MTVU Çoklu Çekirdek (Speedhack)", "VU1 ünitesini ayrı işlemci çekirdeğinde çalıştırır (Önerilen).", &mut pcsx2_c.mtvu, false) {
+                                                                extra_changed = true;
+                                                            }
+                                                            let vol_label = format!("%{}", pcsx2_c.spu_volume);
+                                                            let mut vol_f = pcsx2_c.spu_volume as f32;
+                                                            if Self::render_focus_slider_row(ui, "SPU2 Ses Seviyesi", "PCSX2 oyun içi ses şiddeti", &vol_label, egui::Slider::new(&mut vol_f, 0.0..=150.0).step_by(5.0).show_value(false), false) {
+                                                                pcsx2_c.spu_volume = vol_f as i32;
+                                                                extra_changed = true;
+                                                            }
+                                                            if extra_changed {
+                                                                audio.play_confirm();
+                                                                let _ = pcsx2_c.save_sync(game.id);
+                                                            }
                                                         });
                                                     }
                                                 } else if is_psp {
@@ -7339,7 +8801,7 @@ impl Ps4Dashboard {
                                                             let is_dmem_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 3;
                                                             let dmem_label = format!("{} MB", gow_c.dmem_mb);
                                                             let mut dmem_f = gow_c.dmem_mb as f32;
-                                                            if Self::render_focus_slider_row(ui, "Dinamik Bellek Havuzu (DMEM)", "Oyun motoru için ayrılan dinamik RAM havuzu.", &dmem_label, egui::Slider::new(&mut dmem_f, 1024.0..=4096.0).step_by(256.0).show_value(false), is_dmem_focused) {
+                                                            if Self::render_focus_slider_row(ui, "Dinamik Bellek Havuzu (DMEM)", "Oyun motoru için ayrılan dinamik RAM havuzu.", &dmem_label, egui::Slider::new(&mut dmem_f, 1024.0..=16384.0).step_by(256.0).show_value(false), is_dmem_focused) {
                                                                 gow_c.dmem_mb = dmem_f as u64;
                                                                 let _ = gow_c.save_sync(dir);
                                                             }
@@ -7351,20 +8813,28 @@ impl Ps4Dashboard {
                                                                 gow_c.vram_gc_budget_mb = vram_f as u64;
                                                                 let _ = gow_c.save_sync(dir);
                                                             }
+                                                            if Self::render_focus_toggle_row(ui, "Hareket Bulanıklığını Kapat (Disable Motion Blur)", "Kamera dönüşlerindeki hareket bulanıklığını kapatarak netliği artırır.", &mut gow_c.disable_motion_blur, false) {
+                                                                audio.play_confirm();
+                                                                let _ = gow_c.save_sync(dir);
+                                                            }
+                                                            if Self::render_focus_toggle_row(ui, "Alan Derinliğini Kapat (Disable DoF)", "Uzak nesnelerdeki bulanıklığı kaldırır.", &mut gow_c.disable_dof, false) {
+                                                                audio.play_confirm();
+                                                                let _ = gow_c.save_sync(dir);
+                                                            }
                                                         }
                                                     });
 
                                                     // GEREKSİNİMLER VE OTOMATİK BAĞIMLILIK YÖNETİCİSİ
                                                     Self::render_group_card(ui, Some("GEREKSİNİMLER VE OTOMATİK BAĞIMLILIK YÖNETİCİSİ"), |ui| {
-                                                        let py_status = crate::dependency_manager::DependencyManager::check_python(base_dir);
-                                                        let eng_status = crate::dependency_manager::DependencyManager::check_engine(base_dir);
-                                                        let (_shader_cnt, shader_status) = crate::dependency_manager::DependencyManager::check_shaders(base_dir);
+                                                        let py_status = &req_cache.python;
+                                                        let eng_status = &req_cache.engine;
+                                                        let shader_status = &req_cache.shader_status;
 
                                                         // Row 5: Python
                                                         let is_py_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 5;
                                                         ui.horizontal(|ui| {
                                                             ui.label(egui::RichText::new("🐍 Python Çalışma Ortamı:").strong().color(Color32::WHITE));
-                                                            match &py_status {
+                                                            match py_status {
                                                                 crate::dependency_manager::DependencyStatus::Ready(ver) => {
                                                                     ui.label(egui::RichText::new(format!("● Hazır ({})", ver)).color(Color32::from_rgb(0, 230, 140)).strong());
                                                                 }
@@ -7379,10 +8849,11 @@ impl Ps4Dashboard {
                                                                         Vec2::new(180.0, 30.0),
                                                                         theme,
                                                                     );
-                                                                    if resp.clicked() {
+                                                                    if resp.clicked() && !*dependency_task_active {
                                                                         audio.play_confirm();
-                                                                        let (tx, _rx) = std::sync::mpsc::channel();
-                                                                        crate::dependency_manager::DependencyManager::start_download_python(base_dir, tx);
+                                                                        *dependency_task_active = true;
+                                                                        *dependency_task_name = "Python 3.11".into();
+                                                                        crate::dependency_manager::DependencyManager::start_download_python(base_dir, dependency_tx.clone());
                                                                         *status_msg = Some(("Python taşınabilir paketi arka planda indiriliyor...".into(), false));
                                                                     }
                                                                 }
@@ -7395,7 +8866,7 @@ impl Ps4Dashboard {
                                                         let is_eng_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6;
                                                         ui.horizontal(|ui| {
                                                             ui.label(egui::RichText::new("⚙️ GOW3 Port / Probe Motoru:").strong().color(Color32::WHITE));
-                                                            match &eng_status {
+                                                            match eng_status {
                                                                 crate::dependency_manager::DependencyStatus::Ready(ver) => {
                                                                     ui.label(egui::RichText::new(format!("● Hazır ({})", ver)).color(Color32::from_rgb(0, 230, 140)).strong());
                                                                 }
@@ -7410,10 +8881,11 @@ impl Ps4Dashboard {
                                                                         Vec2::new(140.0, 30.0),
                                                                         theme,
                                                                     );
-                                                                    if resp.clicked() {
+                                                                    if resp.clicked() && !*dependency_task_active {
                                                                         audio.play_confirm();
-                                                                        let (tx, _rx) = std::sync::mpsc::channel();
-                                                                        crate::dependency_manager::DependencyManager::start_download_engine(base_dir, tx);
+                                                                        *dependency_task_active = true;
+                                                                        *dependency_task_name = "GOW3 Motoru".into();
+                                                                        crate::dependency_manager::DependencyManager::start_download_engine(base_dir, dependency_tx.clone());
                                                                         *status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
                                                                     }
                                                                 }
@@ -7426,7 +8898,7 @@ impl Ps4Dashboard {
                                                         let is_sh_focused = hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 7;
                                                         ui.horizontal(|ui| {
                                                             ui.label(egui::RichText::new("⚡ Vulkan Shader Önbelleği:").strong().color(Color32::WHITE));
-                                                            match &shader_status {
+                                                            match shader_status {
                                                                 crate::dependency_manager::DependencyStatus::Ready(msg) => {
                                                                     ui.label(egui::RichText::new(format!("● {}", msg)).color(Color32::from_rgb(0, 230, 140)).strong());
                                                                 }
@@ -7443,10 +8915,11 @@ impl Ps4Dashboard {
                                                                 Vec2::new(210.0, 30.0),
                                                                 theme,
                                                             );
-                                                            if resp.clicked() {
+                                                            if resp.clicked() && !*dependency_task_active {
                                                                 audio.play_confirm();
-                                                                let (tx, _rx) = std::sync::mpsc::channel();
-                                                                crate::dependency_manager::DependencyManager::start_download_shaders(base_dir, tx);
+                                                                *dependency_task_active = true;
+                                                                *dependency_task_name = "Shader Paketi".into();
+                                                                crate::dependency_manager::DependencyManager::start_download_shaders(base_dir, dependency_tx.clone());
                                                                 *status_msg = Some(("Shader önbelleği açılıyor ve kuruluyor...".into(), false));
                                                             }
                                                         });
@@ -7461,7 +8934,7 @@ impl Ps4Dashboard {
                                                             import_rx,
                                                             audio,
                                                             status_msg,
-                                                            hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 6,
+                                                            hub_focus_pane == crate::app::HubFocusPane::RightContent && hub_content_focus_idx == 8,
                                                             hub_content_focus_col,
                                                             theme,
                                                         );
@@ -8594,12 +10067,13 @@ impl Ps4Dashboard {
         theme: &Ps4Theme,
         textures: &TextureStore,
         top_hub_open: &mut bool,
-        should_exit: &mut bool,
+        request_exit: &mut bool,
         status_msg: &mut Option<(String, bool)>,
         trophy_manager: &Arc<std::sync::Mutex<crate::trophy::TrophyManager>>,
         open_trophies: &mut bool,
         open_bios_firmware: &mut bool,
-        out_avatar_path: &mut Option<PathBuf>,
+        open_launcher_settings: &mut bool,
+        out_request_avatar_picker: &mut bool,
         out_reset_avatar: &mut bool,
         focus_idx: usize,
         focus_col: usize,
@@ -8651,7 +10125,7 @@ impl Ps4Dashboard {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.4")
+                        egui::RichText::new("TOP HUB & UTILITY DRAWER • v0.5")
                             .font(egui::FontId::proportional(11.5))
                             .color(theme.ps_cyan)
                             .strong(),
@@ -8688,11 +10162,13 @@ impl Ps4Dashboard {
                     .id_salt("top_hub_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(20.0);
+                        ui.add_space(14.0);
+                        let compact = drawer_rect.width() < 1180.0;
+                        let side_pad = if compact { 16.0 } else { 32.0 };
                         ui.horizontal(|ui| {
-                            ui.add_space(32.0);
-                            let avail_w = (ui.available_width() - 32.0).max(300.0);
-                            let col_w = ((avail_w - 24.0) / 2.0).max(280.0);
+                            ui.add_space(side_pad);
+                            let avail_w = (ui.available_width() - side_pad).max(300.0);
+                            let col_w = ((avail_w - 20.0) / 2.0).max(260.0);
 
                             // LEFT COLUMN: Kullanıcı Profili + Kupa Vitrini
                             ui.allocate_ui_with_layout(
@@ -8700,8 +10176,20 @@ impl Ps4Dashboard {
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     let (plat_u, plat_t, gold_u, gold_t, silv_u, silv_t, bron_u, bron_t, gow3_u, gow3_t, gow3_p, total_u, total_t, overall_pct) = {
+                                        let should_sync = ui.ctx().data_mut(|d| {
+                                            let id = egui::Id::new("top_hub_trophy_last_sync");
+                                            let prev: Option<std::time::Instant> = d.get_temp(id);
+                                            let now = std::time::Instant::now();
+                                            let due = prev.map(|t| now.duration_since(t).as_secs_f32() >= 2.0).unwrap_or(true);
+                                            if due {
+                                                d.insert_temp(id, now);
+                                            }
+                                            due
+                                        });
                                         if let Ok(mut mgr) = trophy_manager.lock() {
-                                            mgr.sync_from_disk();
+                                            if should_sync {
+                                                mgr.sync_from_disk();
+                                            }
                                             let plat_u = mgr.db.unlocked_by_grade(crate::trophy::TrophyGrade::Platinum);
                                             let plat_t = mgr.db.total_by_grade(crate::trophy::TrophyGrade::Platinum);
                                             let gold_u = mgr.db.unlocked_by_grade(crate::trophy::TrophyGrade::Gold);
@@ -8771,13 +10259,7 @@ impl Ps4Dashboard {
 
                                                 if avatar_resp.clicked() {
                                                     audio.play_confirm();
-                                                    if let Some(file) = rfd::FileDialog::new()
-                                                        .add_filter("Resim Dosyaları", &["png", "jpg", "jpeg", "webp"])
-                                                        .set_title("Özel Profil Resmi Seç")
-                                                        .pick_file()
-                                                    {
-                                                        *out_avatar_path = Some(file);
-                                                    }
+                                                    *out_request_avatar_picker = true;
                                                 }
 
                                                 ui.add_space(4.0);
@@ -8796,13 +10278,7 @@ impl Ps4Dashboard {
 
                                                     if ui.add(change_btn).on_hover_text("Özel bir profil resmi (.png, .jpg, .webp) yükleyin").clicked() {
                                                         audio.play_confirm();
-                                                        if let Some(file) = rfd::FileDialog::new()
-                                                            .add_filter("Resim Dosyaları", &["png", "jpg", "jpeg", "webp"])
-                                                            .set_title("Özel Profil Resmi Seç")
-                                                            .pick_file()
-                                                        {
-                                                            *out_avatar_path = Some(file);
-                                                        }
+                                                        *out_request_avatar_picker = true;
                                                     }
 
                                                     if !config.user_avatar_path.is_empty() {
@@ -8839,7 +10315,7 @@ impl Ps4Dashboard {
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.4", player_level, player_rank)).color(theme.gold).strong());
+                                                    ui.label(egui::RichText::new(format!("⭐ Seviye {} — {} • Sürüm v0.5", player_level, player_rank)).color(theme.gold).strong());
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
                                                     ui.label(egui::RichText::new("🟢 Çevrim İçi").color(Color32::from_rgb(0, 230, 140)));
                                                     ui.label(egui::RichText::new("•").color(theme.text_muted));
@@ -8940,157 +10416,112 @@ impl Ps4Dashboard {
 
                             ui.add_space(18.0);
 
-                            // RIGHT COLUMN: Sistem Ayarları + Güç / Çıkış
+                            // RIGHT COLUMN: Hızlı Kısayollar + Sistem & Çıkış (Sadeleştirilmiş Profil Hub)
                             ui.allocate_ui_with_layout(
                                 Vec2::new(col_w, ui.available_height()),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    // 3. GENEL LAUNCHER VE SİSTEM AYARLARI
-                                    Self::render_group_card(ui, Some("GENEL LAUNCHER VE SES AYARLARI"), |ui| {
-                                        if Self::render_focus_toggle_row(ui, "Ses Efektleri (SFX)", "Tıklama ve geçiş seslerini açar/kapatır.", &mut config.sound_effects_enabled, focus_idx == 3) {
-                                            audio.sfx_enabled = config.sound_effects_enabled;
-                                            let _ = config.save(base_dir);
-                                        }
+                                    // 3. HIZLI SİSTEM KISAYOLLARI
+                                    Self::render_group_card(ui, Some("HIZLI SİSTEM KISAYOLLARI"), |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Tüm ekran, yenileme hızı (Hz), ses ve giriş tercihleri ana raftaki 'Launcher Ayarları' kartına taşındı.")
+                                                .color(theme.text_muted)
+                                                .font(egui::FontId::proportional(11.5)),
+                                        );
+                                        ui.add_space(10.0);
 
-                                        let sfx_pct = format!("%{:.0}", config.sfx_volume * 100.0);
-                                        if Self::render_focus_slider_row(ui, "SFX Ses Seviyesi", "Menü ses efektleri şiddeti", &sfx_pct, egui::Slider::new(&mut config.sfx_volume, 0.0..=1.0).show_value(false), focus_idx == 4) {
-                                            audio.set_sfx_volume(config.sfx_volume);
-                                            let _ = config.save(base_dir);
-                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            let settings_focused = focus_idx == 3 && focus_col == 0;
+                                            let settings_btn = egui::Button::new(
+                                                egui::RichText::new(if settings_focused { "▶ ⚙ Launcher Ayarlarını Aç" } else { " ⚙ Launcher Ayarlarını Aç " })
+                                                    .font(egui::FontId::proportional(12.5))
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(if settings_focused { Color32::from_rgb(0, 145, 255) } else { Color32::from_rgb(0, 110, 210) })
+                                            .stroke(if settings_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, theme.ps_cyan) })
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(210.0, 34.0));
 
-                                        if Self::render_focus_toggle_row(ui, "Arka Plan Müziği (BGM)", "Sakin PS4 menü müziğini açar/kapatır.", &mut config.music_enabled, focus_idx == 5) {
-                                            audio.set_music_enabled(config.music_enabled);
-                                            let _ = config.save(base_dir);
-                                        }
+                                            if ui.add(settings_btn).clicked() {
+                                                audio.play_confirm();
+                                                *open_launcher_settings = true;
+                                            }
 
-                                        let mus_pct = format!("%{:.0}", config.music_volume * 100.0);
-                                        if Self::render_focus_slider_row(ui, "Müzik Ses Seviyesi", "Arka plan müziği seviyesi", &mus_pct, egui::Slider::new(&mut config.music_volume, 0.0..=1.0).show_value(false), focus_idx == 6) {
-                                            audio.set_music_volume(config.music_volume);
-                                            let _ = config.save(base_dir);
-                                        }
-                                    });
-
-                                    // 3.5. BİRLEŞİK BIOS VE FIRMWARE YÖNETİMİ
-                                    Self::render_group_card(ui, Some("BİRLEŞİK BIOS VE PS3 FIRMWARE YÖNETİMİ"), |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(egui::RichText::new("PCSX2 & RPCS3 Emülasyon Çekirdekleri").strong().color(Color32::WHITE));
-                                                ui.label(egui::RichText::new("Aktif BIOS seçimi, Fast Boot, Speedhack profilleri ve PS3 Firmware durumu.").color(theme.text_muted).font(egui::FontId::proportional(11.0)));
-                                            });
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                let fw_focused = focus_idx == 7;
-                                                let fw_open_btn = egui::Button::new(
-                                                    egui::RichText::new(if fw_focused { "▶ ⚡ BIOS & Firmware Hub" } else { " ⚡ BIOS & Firmware Hub " })
-                                                        .font(egui::FontId::proportional(12.5))
-                                                        .color(Color32::WHITE)
-                                                        .strong(),
-                                                )
-                                                .fill(if fw_focused { Color32::from_rgb(0, 140, 120) } else { Color32::from_rgb(16, 120, 100) })
-                                                .stroke(if fw_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 240, 180)) })
-                                                .corner_radius(CornerRadius::same(5))
-                                                .min_size(Vec2::new(180.0, 32.0));
-
-                                                if ui.add(fw_open_btn).clicked() {
-                                                    audio.play_confirm();
-                                                    *open_bios_firmware = true;
-                                                }
-                                            });
-                                        });
-                                    });
-
-                                    // 4. GÖRÜNTÜLEME VE GÜÇ KONTROLLERİ
-                                    Self::render_group_card(ui, Some("GÖRÜNTÜLEME VE SİSTEM KONTROLLERİ"), |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("Görüntüleme Modu:").color(Color32::WHITE).strong());
                                             ui.add_space(8.0);
-                                            for (col_idx, mode) in ["Pencereli", "Tam Ekran"].iter().enumerate() {
-                                                let is_focused = focus_idx == 8 && focus_col == col_idx;
-                                                let is_sel = config.display_mode == *mode;
-                                                let fill = if is_focused {
-                                                    Color32::from_rgb(0, 140, 255)
-                                                } else if is_sel {
-                                                    Color32::from_rgb(0, 110, 220)
-                                                } else {
-                                                    Color32::from_rgb(38, 42, 54)
-                                                };
-                                                let stroke = if is_focused {
-                                                    Stroke::new(2.5, Color32::from_rgb(0, 245, 255))
-                                                } else if is_sel {
-                                                    Stroke::new(1.5, theme.ps_cyan)
-                                                } else {
-                                                    Stroke::NONE
-                                                };
-                                                let btn_text = if is_focused { format!("▶ {}", mode) } else { mode.to_string() };
-                                                let btn = egui::Button::new(egui::RichText::new(btn_text).color(Color32::WHITE)).fill(fill).stroke(stroke).corner_radius(CornerRadius::same(5));
-                                                if ui.add(btn).clicked() {
-                                                    audio.play_confirm();
-                                                    config.display_mode = mode.to_string();
-                                                    let _ = config.save(base_dir);
 
-                                                    let want_fullscreen = *mode == "Tam Ekran";
-                                                    if want_fullscreen {
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                                                    } else {
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-                                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
-                                                    }
+                                            let fw_focused = focus_idx == 3 && focus_col == 1;
+                                            let fw_open_btn = egui::Button::new(
+                                                egui::RichText::new(if fw_focused { "▶ ⚡ BIOS & Firmware Hub" } else { " ⚡ BIOS & Firmware Hub " })
+                                                    .font(egui::FontId::proportional(12.5))
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(if fw_focused { Color32::from_rgb(0, 140, 120) } else { Color32::from_rgb(16, 120, 100) })
+                                            .stroke(if fw_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 240, 180)) })
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(200.0, 34.0));
 
-                                                    *status_msg = Some((
-                                                        format!("Görüntüleme modu '{}' olarak ayarlandı.", mode),
-                                                        false,
-                                                    ));
-                                                }
+                                            if ui.add(fw_open_btn).clicked() {
+                                                audio.play_confirm();
+                                                *open_bios_firmware = true;
                                             }
                                         });
+                                    });
 
-                                        ui.add_space(6.0);
-                                        if Self::render_focus_toggle_row(
-                                            ui,
-                                            "Açılış Animasyonu (PS4 Giriş)",
-                                            "Başlangıçta SCREAMANGEL logosu ve lisans ekranını gösterir. Kapatıldığında doğrudan ana ekrana girer.",
-                                            &mut config.startup_intro_enabled,
-                                            focus_idx == 9,
-                                        ) {
-                                            audio.play_confirm();
-                                            let _ = config.save(base_dir);
-                                            *status_msg = Some((
-                                                format!(
-                                                    "Açılış animasyonu {}.",
-                                                    if config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
-                                                ),
-                                                false,
-                                            ));
+                                    // 4. OTURUM ÖZETİ VE GÜÇ / ÇIKIŞ
+                                    Self::render_group_card(ui, Some("OTURUM ÖZETİ VE GÜÇ"), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("🖥️ Mod: {}", config.display_mode))
+                                                    .color(Color32::from_rgb(200, 215, 235))
+                                                    .font(egui::FontId::proportional(12.0)),
+                                            );
+                                            ui.label(egui::RichText::new("•").color(theme.text_muted));
+                                            ui.label(
+                                                egui::RichText::new(format!("🎛️ Sıralama: {}", config.game_sort_mode.label()))
+                                                    .color(Color32::from_rgb(200, 215, 235))
+                                                    .font(egui::FontId::proportional(12.0)),
+                                            );
+                                            ui.label(egui::RichText::new("•").color(theme.text_muted));
+                                            ui.label(
+                                                egui::RichText::new(format!("🔊 BGM {} / SFX {}", if config.music_enabled { "Açık" } else { "Kapalı" }, if config.sound_effects_enabled { "Açık" } else { "Kapalı" }))
+                                                    .color(Color32::from_rgb(200, 215, 235))
+                                                    .font(egui::FontId::proportional(12.0)),
+                                            );
+                                        });
+
+                                        if let Some((msg, is_err)) = status_msg {
+                                            ui.add_space(6.0);
+                                            let col = if *is_err { Color32::from_rgb(255, 95, 95) } else { Color32::from_rgb(95, 245, 165) };
+                                            ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col).font(egui::FontId::proportional(11.5)));
                                         }
 
-                                        ui.add_space(8.0);
+                                        ui.add_space(10.0);
                                         ui.separator();
-                                        ui.add_space(8.0);
+                                        ui.add_space(10.0);
 
-                                        ui.horizontal(|ui| {
-                                            let exit_focused = focus_idx == 10;
+                                        ui.horizontal_wrapped(|ui| {
+                                            let exit_focused = focus_idx == 4;
                                             let exit_btn = egui::Button::new(
                                                 egui::RichText::new(if exit_focused { "▶  ⏻  Masaüstüne Dön / Çıkış (Esc)" } else { "  ⏻  Masaüstüne Dön / Çıkış (Esc)  " })
-                                                    .font(egui::FontId::proportional(14.0))
+                                                    .font(egui::FontId::proportional(13.5))
                                                     .color(Color32::WHITE)
                                                     .strong(),
                                             )
                                             .fill(if exit_focused { Color32::from_rgb(200, 35, 45) } else { Color32::from_rgb(170, 30, 40) })
                                             .stroke(if exit_focused { Stroke::new(2.5, Color32::from_rgb(255, 230, 0)) } else { Stroke::new(1.0, Color32::from_rgb(255, 80, 90)) })
                                             .corner_radius(CornerRadius::same(6))
-                                            .min_size(Vec2::new(260.0, 38.0));
+                                            .min_size(Vec2::new(240.0, 36.0));
 
                                             if ui.add(exit_btn).clicked() {
                                                 audio.play_back();
-                                                *should_exit = true;
+                                                *request_exit = true;
                                             }
 
-                                            ui.add_space(16.0);
+                                            ui.add_space(12.0);
                                             ui.label(
-                                                egui::RichText::new(format!("God of War Collection • v0.4 • {} Native", crate::platform::os_display_name()))
+                                                egui::RichText::new(format!("God of War Collection • v0.5 • {} Native", crate::platform::os_display_name()))
                                                     .color(theme.text_muted)
                                                     .font(egui::FontId::proportional(11.0)),
                                             );
@@ -9105,21 +10536,1357 @@ impl Ps4Dashboard {
         });
     }
 
-    /// Render PS4-Style Dedicated Requirements Hub Drawer (Bottom slide-up)
+    /// Render Dedicated PS4-Style Launcher Settings Drawer (Card 3: Ekran, Yenileme Hızı Hz, Ses & Kontrolcü)
+    pub fn render_launcher_settings_drawer(
+        ui: &mut egui::Ui,
+        drawer_rect: Rect,
+        config: &mut LauncherConfig,
+        hardware: &HardwareProfile,
+        gamepad: &mut crate::gamepad::GamepadManager,
+        base_dir: &Path,
+        audio: &mut AudioEngine,
+        theme: &Ps4Theme,
+        launcher_settings_open: &mut bool,
+        status_msg: &mut Option<(String, bool)>,
+        cycle_sort: &mut bool,
+        out_pick_custom_bg: &mut bool,
+        out_open_bg_studio: &mut bool,
+        out_clear_custom_bg: &mut bool,
+        focus_idx: usize,
+        focus_col: usize,
+    ) {
+        if drawer_rect.height() < 50.0 || drawer_rect.width() < 100.0 {
+            return;
+        }
+
+        let safe_clip = ui.clip_rect().intersect(drawer_rect);
+        if !safe_clip.is_positive() {
+            return;
+        }
+
+        let painter = ui.painter_at(drawer_rect);
+        painter.rect_filled(
+            drawer_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(11, 14, 24, 250),
+        );
+        painter.line_segment(
+            [Pos2::new(drawer_rect.min.x, drawer_rect.min.y), Pos2::new(drawer_rect.max.x, drawer_rect.min.y)],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 215, 255, 130)),
+        );
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(drawer_rect), |ui| {
+            ui.set_clip_rect(safe_clip);
+            let header_h = 56.0;
+            let header_rect = Rect::from_min_size(drawer_rect.min, Vec2::new(drawer_rect.width(), header_h));
+            let header_painter = ui.painter_at(header_rect);
+            header_painter.rect_filled(
+                header_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(16, 20, 34, 230),
+            );
+            header_painter.line_segment(
+                [Pos2::new(header_rect.min.x, header_rect.max.y), Pos2::new(header_rect.max.x, header_rect.max.y)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(
+                        egui::RichText::new("LAUNCHER AYARLARI")
+                            .font(egui::FontId::new(20.0, egui::FontFamily::Name("GodOfWar".into())))
+                            .color(theme.gold),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!("EKRAN • {} Hz MONİTÖR • SES & KONTROL", hardware.refresh_rate_hz))
+                            .font(egui::FontId::proportional(11.5))
+                            .color(theme.ps_cyan)
+                            .strong(),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(28.0);
+                        let close_btn = egui::Button::new(
+                            egui::RichText::new(" ▲ Ana Menüye Dön (Esc) ")
+                                .font(egui::FontId::proportional(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(35, 38, 50, 210))
+                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(200.0, 34.0));
+
+                        if ui.add(close_btn).clicked() {
+                            audio.play_back();
+                            *launcher_settings_open = false;
+                        }
+                    });
+                });
+            });
+
+            let body_rect = Rect::from_min_max(
+                Pos2::new(drawer_rect.min.x, drawer_rect.min.y + header_h),
+                drawer_rect.max,
+            );
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("launcher_settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        let compact = drawer_rect.width() < 1180.0;
+                        let side_pad = if compact { 16.0 } else { 32.0 };
+                        ui.horizontal(|ui| {
+                            ui.add_space(side_pad);
+                            let avail_w = (ui.available_width() - side_pad).max(300.0);
+                            let col_w = ((avail_w - 20.0) / 2.0).max(260.0);
+
+                            // LEFT COLUMN: Ekran, Yenileme Hızı (Hz) & Davranış
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, ui.available_height()),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    Self::render_group_card(ui, Some("GÖRÜNTÜ VE YENİLEME HIZI (HZ)"), |ui| {
+                                        // Row 0: Display Mode
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Görüntüleme Modu:").color(Color32::WHITE).strong());
+                                            ui.add_space(8.0);
+                                            for (col_idx, mode) in ["Pencereli", "Tam Ekran"].iter().enumerate() {
+                                                let is_focused = focus_idx == 0 && focus_col == col_idx;
+                                                let is_sel = config.display_mode == *mode;
+                                                let resp = Self::render_focus_button(
+                                                    ui,
+                                                    mode,
+                                                    if is_sel { Color32::from_rgb(0, 120, 225) } else { Color32::from_rgb(38, 42, 54) },
+                                                    is_focused,
+                                                    is_sel,
+                                                    Vec2::new(110.0, 30.0),
+                                                    theme,
+                                                );
+                                                if resp.clicked() {
+                                                    audio.play_confirm();
+                                                    config.display_mode = mode.to_string();
+                                                    let _ = config.save(base_dir);
+                                                    Self::apply_window_display_mode(ui.ctx(), *mode == "Tam Ekran");
+                                                    *status_msg = Some((format!("Görüntüleme modu '{}' olarak ayarlandı.", mode), false));
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+
+                                        // Row 1: Monitor-Locked Refresh Rate (Hz)
+                                        let detected_hz = hardware.refresh_rate_hz.max(60);
+                                        let effective_hz = config.effective_refresh_hz(detected_hz);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Arayüz Yenileme Hızı (Hz):").color(Color32::WHITE).strong());
+                                            ui.label(
+                                                egui::RichText::new(format!("Algılanan Monitör: {} Hz • Aktif: {} Hz", detected_hz, effective_hz))
+                                                    .color(theme.ps_cyan)
+                                                    .font(egui::FontId::proportional(11.5))
+                                                    .strong(),
+                                            );
+                                        });
+                                        ui.label(
+                                            egui::RichText::new("Monitörünüzün desteklediği tazeleme hızları açıktır; üstü seçenekler kilitlidir. Hz yalnızca akıcılığı artırır, animasyon hızını bozmaz.")
+                                                .color(theme.text_muted)
+                                                .font(egui::FontId::proportional(10.5)),
+                                        );
+                                        ui.add_space(6.0);
+
+                                        let hz_options = LauncherConfig::available_refresh_options(detected_hz);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (col_idx, (hz, unlocked)) in hz_options.iter().enumerate() {
+                                                let is_focused = focus_idx == 1 && focus_col == col_idx;
+                                                let is_sel = *unlocked && effective_hz == *hz;
+                                                let label = if *unlocked {
+                                                    format!("{} Hz", hz)
+                                                } else {
+                                                    format!("🔒 {} Hz", hz)
+                                                };
+                                                let fill = if !*unlocked {
+                                                    Color32::from_rgb(26, 28, 36)
+                                                } else if is_sel {
+                                                    Color32::from_rgb(0, 125, 225)
+                                                } else {
+                                                    Color32::from_rgb(40, 44, 58)
+                                                };
+                                                let text_col = if *unlocked { Color32::WHITE } else { Color32::from_rgb(105, 112, 128) };
+                                                let stroke = if is_focused {
+                                                    Stroke::new(2.5, Color32::from_rgb(0, 245, 255))
+                                                } else if is_sel {
+                                                    Stroke::new(1.5, theme.ps_cyan)
+                                                } else {
+                                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, if *unlocked { 30 } else { 10 }))
+                                                };
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(if is_focused { format!("▶ {}", label) } else { label })
+                                                        .color(text_col)
+                                                        .font(egui::FontId::proportional(12.0)),
+                                                )
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(Vec2::new(76.0, 30.0));
+
+                                                let resp = ui.add(btn);
+                                                if resp.clicked() {
+                                                    if *unlocked {
+                                                        audio.play_confirm();
+                                                        config.target_refresh_hz = *hz;
+                                                        let _ = config.save(base_dir);
+                                                        *status_msg = Some((format!("Arayüz yenileme hızı {} Hz olarak ayarlandı.", hz), false));
+                                                    } else {
+                                                        audio.play_back();
+                                                        *status_msg = Some((
+                                                            format!("{} Hz kilitli: Algılanan ekranınız en fazla {} Hz destekliyor.", hz, detected_hz),
+                                                            true,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                    Self::render_group_card(ui, Some("AÇILIŞ, ÇIKIŞ VE RAF DAVRANIŞI"), |ui| {
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "Açılış Animasyonu (PS4 Giriş)",
+                                            "Başlangıçta SCREAMANGEL logosu ve lisans ekranını gösterir. Kapatıldığında doğrudan ana ekrana girer.",
+                                            &mut config.startup_intro_enabled,
+                                            focus_idx == 2,
+                                        ) {
+                                            audio.play_confirm();
+                                            let _ = config.save(base_dir);
+                                            *status_msg = Some((
+                                                format!(
+                                                    "Açılış animasyonu {}.",
+                                                    if config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
+                                                ),
+                                                false,
+                                            ));
+                                        }
+
+                                        ui.add_space(4.0);
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "ESC / ○ / B ile direkt kapat",
+                                            "Kapalıyken ana ekranda çıkış tuşuna basınca onay menüsü açılır.",
+                                            &mut config.direct_exit_enabled,
+                                            focus_idx == 3,
+                                        ) {
+                                            audio.play_confirm();
+                                            let _ = config.save(base_dir);
+                                            *status_msg = Some((
+                                                format!(
+                                                    "Doğrudan çıkış {}.",
+                                                    if config.direct_exit_enabled { "AÇIK" } else { "KAPALI (Onay Sorulacak)" }
+                                                ),
+                                                false,
+                                            ));
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Oyun Sıralama Modu:").color(Color32::WHITE).strong());
+                                            ui.add_space(8.0);
+                                            let sort_focused = focus_idx == 4;
+                                            let sort_btn = Self::render_focus_button(
+                                                ui,
+                                                &format!("🔀 {}", config.game_sort_mode.label()),
+                                                Color32::from_rgb(28, 48, 84),
+                                                sort_focused,
+                                                false,
+                                                Vec2::new(220.0, 30.0),
+                                                theme,
+                                            );
+                                            if sort_btn.clicked() {
+                                                audio.play_confirm();
+                                                *cycle_sort = true;
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+
+                            ui.add_space(18.0);
+
+                            // RIGHT COLUMN: Ses, Kontrolcü İkonları & Donanım
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, ui.available_height()),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    Self::render_group_card(ui, Some("SES VE MÜZİK AYARLARI"), |ui| {
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "Ses Efektleri (SFX)",
+                                            "Tıklama ve geçiş seslerini açar/kapatır.",
+                                            &mut config.sound_effects_enabled,
+                                            focus_idx == 5,
+                                        ) {
+                                            audio.sfx_enabled = config.sound_effects_enabled;
+                                            let _ = config.save(base_dir);
+                                        }
+
+                                        let sfx_pct = format!("%{:.0}", config.sfx_volume * 100.0);
+                                        if Self::render_focus_slider_row(
+                                            ui,
+                                            "SFX Ses Seviyesi",
+                                            "Menü ses efektleri şiddeti (◄ / ►)",
+                                            &sfx_pct,
+                                            egui::Slider::new(&mut config.sfx_volume, 0.0..=1.0).show_value(false),
+                                            focus_idx == 6,
+                                        ) {
+                                            audio.set_sfx_volume(config.sfx_volume);
+                                            let _ = config.save(base_dir);
+                                        }
+
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "Arka Plan Müziği (BGM)",
+                                            "Sakin PS4 menü müziğini ve oyun temalarını açar/kapatır.",
+                                            &mut config.music_enabled,
+                                            focus_idx == 7,
+                                        ) {
+                                            audio.set_music_enabled(config.music_enabled);
+                                            let _ = config.save(base_dir);
+                                        }
+
+                                        let mus_pct = format!("%{:.0}", config.music_volume * 100.0);
+                                        if Self::render_focus_slider_row(
+                                            ui,
+                                            "Müzik Ses Seviyesi",
+                                            "Arka plan müziği seviyesi (◄ / ►)",
+                                            &mus_pct,
+                                            egui::Slider::new(&mut config.music_volume, 0.0..=1.0).show_value(false),
+                                            focus_idx == 8,
+                                        ) {
+                                            audio.set_music_volume(config.music_volume);
+                                            let _ = config.save(base_dir);
+                                        }
+                                    });
+
+                                    Self::render_group_card(ui, Some("KONTROLCÜ İKONLARI VE DONANIM"), |ui| {
+                                        let modes = [
+                                            (crate::gamepad::ControllerPromptMode::Auto, "Otomatik"),
+                                            (crate::gamepad::ControllerPromptMode::PlayStation, "PlayStation (✕ ○)"),
+                                            (crate::gamepad::ControllerPromptMode::Xbox, "Xbox (A B)"),
+                                            (crate::gamepad::ControllerPromptMode::Keyboard, "Klavye (Enter/Esc)"),
+                                        ];
+                                        ui.label(egui::RichText::new("Arayüz Tuş İkonları:").color(Color32::WHITE).strong());
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (col_idx, (mode_val, label)) in modes.iter().enumerate() {
+                                                let is_focused = focus_idx == 9 && focus_col == col_idx;
+                                                let is_sel = config.controller_prompt_mode == *mode_val;
+                                                let resp = Self::render_focus_button(
+                                                    ui,
+                                                    label,
+                                                    if is_sel { Color32::from_rgb(0, 120, 225) } else { Color32::from_rgb(38, 42, 54) },
+                                                    is_focused,
+                                                    is_sel,
+                                                    Vec2::new(122.0, 28.0),
+                                                    theme,
+                                                );
+                                                if resp.clicked() {
+                                                    audio.play_confirm();
+                                                    config.controller_prompt_mode = *mode_val;
+                                                    gamepad.prompt_mode = *mode_val;
+                                                    let _ = config.save(base_dir);
+                                                    *status_msg = Some((format!("Kontrolcü ikonları '{}' olarak ayarlandı.", label), false));
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "🖥️ {} ({} MB VRAM)  •  🧠 {} ({}T)  •  💾 {} MB RAM  •  📺 {} Hz",
+                                                hardware.gpu_name,
+                                                hardware.vram_mb,
+                                                hardware.cpu_name,
+                                                hardware.cpu_threads,
+                                                hardware.ram_mb,
+                                                hardware.refresh_rate_hz
+                                            ))
+                                            .color(theme.text_muted)
+                                            .font(egui::FontId::proportional(11.0)),
+                                        );
+
+                                        if let Some((msg, is_err)) = status_msg {
+                                            ui.add_space(8.0);
+                                            let col = if *is_err { Color32::from_rgb(255, 95, 95) } else { Color32::from_rgb(95, 245, 165) };
+                                            ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col).font(egui::FontId::proportional(11.5)));
+                                        }
+                                    });
+
+                                    Self::render_group_card(ui, Some("🎨 ARKA PLAN VE TEMA ÖZELLEŞTİRME"), |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Arka plan rengini seçin, dalga/PS sembol efektlerini yönetin veya önizlemeli kendi görselinizi yükleyin:")
+                                                .color(theme.text_muted)
+                                                .font(egui::FontId::proportional(10.8)),
+                                        );
+                                        ui.add_space(6.0);
+
+                                        // Row 10: Built-in color presets + custom RGB
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (col_idx, &(id, label, base_rgb, _accent)) in crate::config::BackgroundThemeConfig::PRESETS.iter().enumerate() {
+                                                let is_focused = focus_idx == 10 && focus_col == col_idx;
+                                                let is_sel = config.background_theme.color_preset == id;
+                                                let swatch = Color32::from_rgb(base_rgb[0], base_rgb[1], base_rgb[2]);
+                                                let resp = Self::render_focus_button(
+                                                    ui,
+                                                    label,
+                                                    if is_sel { Color32::from_rgb(0, 120, 225) } else { swatch },
+                                                    is_focused,
+                                                    is_sel,
+                                                    Vec2::new(118.0, 28.0),
+                                                    theme,
+                                                );
+                                                if resp.clicked() {
+                                                    audio.play_confirm();
+                                                    config.background_theme.color_preset = id.to_string();
+                                                    let _ = config.save(base_dir);
+                                                    *status_msg = Some((format!("Arka plan teması '{}' olarak ayarlandı.", label), false));
+                                                }
+                                            }
+                                            let is_custom = config.background_theme.color_preset == "custom_rgb";
+                                            let custom_focused = focus_idx == 10 && focus_col == crate::config::BackgroundThemeConfig::PRESETS.len();
+                                            let custom_btn = Self::render_focus_button(
+                                                ui,
+                                                "Özel RGB",
+                                                if is_custom { Color32::from_rgb(0, 120, 225) } else { Color32::from_rgb(38, 42, 54) },
+                                                custom_focused,
+                                                is_custom,
+                                                Vec2::new(88.0, 28.0),
+                                                theme,
+                                            );
+                                            if custom_btn.clicked() {
+                                                audio.play_confirm();
+                                                config.background_theme.color_preset = "custom_rgb".to_string();
+                                                let _ = config.save(base_dir);
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Arka Plan Rengi:").color(Color32::WHITE).font(egui::FontId::proportional(11.5)));
+                                            if ui.color_edit_button_srgb(&mut config.background_theme.custom_bg_rgb).changed() {
+                                                config.background_theme.color_preset = "custom_rgb".to_string();
+                                                let _ = config.save(base_dir);
+                                            }
+                                            ui.add_space(10.0);
+                                            ui.label(egui::RichText::new("Dalga Rengi:").color(Color32::WHITE).font(egui::FontId::proportional(11.5)));
+                                            if ui.color_edit_button_srgb(&mut config.background_theme.custom_wave_rgb).changed() {
+                                                config.background_theme.color_preset = "custom_rgb".to_string();
+                                                let _ = config.save(base_dir);
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+                                        // Row 11: Normal Waves toggle
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "Dalga Efektleri (Normal Arka Plan)",
+                                            "Ana sistem ekranındaki akıcı şerit dalga animasyonunu açar/kapatır.",
+                                            &mut config.background_theme.normal_waves_enabled,
+                                            focus_idx == 11,
+                                        ) {
+                                            audio.play_confirm();
+                                            let _ = config.save(base_dir);
+                                        }
+                                        // Row 12: Normal PS symbols toggle
+                                        if Self::render_focus_toggle_row(
+                                            ui,
+                                            "PS Logo / Sembol Efektleri (✕ ○ △ □)",
+                                            "Süzülen PlayStation sembolleri ve parıltı efektlerini açar/kapatır.",
+                                            &mut config.background_theme.normal_ps_symbols_enabled,
+                                            focus_idx == 12,
+                                        ) {
+                                            audio.play_confirm();
+                                            let _ = config.save(base_dir);
+                                        }
+
+                                        ui.add_space(8.0);
+                                        // Row 13: Upload Custom Image (opens live preview popup) / Theme Preview Studio / Clear
+                                        ui.horizontal_wrapped(|ui| {
+                                            let pick_focused = focus_idx == 13 && focus_col == 0;
+                                            let pick_resp = Self::render_focus_button(
+                                                ui,
+                                                "🖼️ Kendi Görselini Yükle (Önizlemeli)...",
+                                                Color32::from_rgb(0, 120, 215),
+                                                pick_focused,
+                                                false,
+                                                Vec2::new(240.0, 32.0),
+                                                theme,
+                                            );
+                                            if pick_resp.clicked() {
+                                                audio.play_confirm();
+                                                *out_pick_custom_bg = true;
+                                            }
+
+                                            let studio_focused = focus_idx == 13 && focus_col == 1;
+                                            let studio_resp = Self::render_focus_button(
+                                                ui,
+                                                "🎨 Önizleme & Gereksinimler Teması",
+                                                Color32::from_rgb(32, 48, 82),
+                                                studio_focused,
+                                                false,
+                                                Vec2::new(220.0, 32.0),
+                                                theme,
+                                            );
+                                            if studio_resp.clicked() {
+                                                audio.play_confirm();
+                                                *out_open_bg_studio = true;
+                                            }
+
+                                            if !config.background_theme.custom_image_path.trim().is_empty() {
+                                                let clr_focused = focus_idx == 13 && focus_col == 2;
+                                                let clr_resp = Self::render_focus_button(
+                                                    ui,
+                                                    "🗑️ Görseli Kaldır",
+                                                    Color32::from_rgb(120, 34, 42),
+                                                    clr_focused,
+                                                    false,
+                                                    Vec2::new(130.0, 32.0),
+                                                    theme,
+                                                );
+                                                if clr_resp.clicked() {
+                                                    audio.play_back();
+                                                    *out_clear_custom_bg = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+                        });
+                        ui.add_space(24.0);
+                    });
+            });
+        });
+    }
+
+    /// Interactive 16:9 Screen-Region Crop / Pan / Zoom Pop-up Modal shown before Background Preview Studio
+    /// when a user picks a custom wallpaper, allowing oversized or differently aspected images to be framed cleanly.
+    pub fn render_image_crop_modal(
+        ctx: &egui::Context,
+        modal: &mut ImageCropModalState,
+        textures: &TextureStore,
+        audio: &mut AudioEngine,
+        theme: &Ps4Theme,
+        glyphs: &crate::gamepad::PromptGlyphs,
+        out_action: &mut ImageCropModalAction,
+    ) {
+        if !modal.open {
+            return;
+        }
+
+        let screen_rect = ctx.content_rect();
+        let win_w = 760.0_f32.min((screen_rect.width() - 32.0).max(460.0));
+        let win_h = 640.0_f32.min((screen_rect.height() - 32.0).max(380.0));
+
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgb(14, 18, 28))
+            .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 215, 255, 145)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16));
+
+        egui::Window::new("##custom_bg_crop_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([win_w, win_h])
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("✂️ ARKA PLAN GÖRSEL BÖLGESİ SEÇİMİ")
+                            .font(egui::FontId::new(17.0, egui::FontFamily::Name("GodOfWar".into())))
+                            .color(theme.gold),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let file_lbl = modal
+                            .image_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Özel Görsel");
+                        ui.label(
+                            egui::RichText::new(file_lbl)
+                                .color(Color32::from_rgb(165, 225, 255))
+                                .font(egui::FontId::proportional(11.0)),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Launcher ekranında (16:9) görünecek kısmı seçin: Fare ile sürükleyin / kaydırın ya da ok tuşları / D-Pad ile yakınlaştırıp konumlandırın.",
+                    )
+                    .color(theme.ps_cyan)
+                    .font(egui::FontId::proportional(11.0)),
+                );
+                ui.add_space(8.0);
+
+                // Visual Crop Box showing the full uploaded image (contain) + darkened outer area + glowing 16:9 viewport frame
+                let box_w = ui.available_width().max(320.0);
+                let box_h = (box_w * 0.44).clamp(185.0, 295.0);
+                let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::new(box_w, box_h), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(box_rect);
+                painter.rect_filled(box_rect, CornerRadius::same(8), Color32::from_rgb(8, 11, 18));
+
+                let tex_opt = textures.get("custom_user_bg_preview").or_else(|| textures.get("custom_user_bg"));
+                if let Some(tex) = tex_opt {
+                    let tsize = tex.size_vec2();
+                    let pad = 8.0_f32;
+                    let inner_w = (box_rect.width() - pad * 2.0).max(40.0);
+                    let inner_h = (box_rect.height() - pad * 2.0).max(40.0);
+                    let tex_aspect = if tsize.y > 0.0 { tsize.x / tsize.y } else { 16.0 / 9.0 };
+                    let box_aspect = inner_w / inner_h;
+
+                    let (draw_w, draw_h) = if tex_aspect > box_aspect {
+                        (inner_w, inner_w / tex_aspect)
+                    } else {
+                        (inner_h * tex_aspect, inner_h)
+                    };
+                    let img_rect = Rect::from_center_size(box_rect.center(), Vec2::new(draw_w, draw_h));
+
+                    // Handle mouse drag panning + scroll zoom inside image frame
+                    if box_resp.dragged() {
+                        let d = box_resp.drag_delta();
+                        if draw_w > 1.0 && draw_h > 1.0 {
+                            let speed = 2.0 / modal.crop_zoom.max(1.0);
+                            modal.crop_offset_x = (modal.crop_offset_x - (d.x / draw_w) * speed).clamp(-1.0, 1.0);
+                            modal.crop_offset_y = (modal.crop_offset_y - (d.y / draw_h) * speed).clamp(-1.0, 1.0);
+                        }
+                    }
+                    if box_resp.hovered() {
+                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 0.5 {
+                            modal.crop_zoom = (modal.crop_zoom + scroll_y * 0.0025).clamp(1.0, 3.0);
+                        }
+                    }
+
+                    // Draw full uncropped reference texture
+                    let mut full_mesh = egui::Mesh::with_texture(tex.id());
+                    full_mesh.add_rect_with_uv(
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painter.add(egui::Shape::mesh(full_mesh));
+
+                    // Compute the exact 16:9 launcher viewport UV & project back onto img_rect
+                    let uv = Self::compute_cover_crop_uv(
+                        tsize,
+                        Vec2::new(16.0, 9.0),
+                        modal.crop_zoom,
+                        modal.crop_offset_x,
+                        modal.crop_offset_y,
+                    );
+                    let crop_min = Pos2::new(
+                        img_rect.min.x + uv.min.x * img_rect.width(),
+                        img_rect.min.y + uv.min.y * img_rect.height(),
+                    );
+                    let crop_max = Pos2::new(
+                        img_rect.min.x + uv.max.x * img_rect.width(),
+                        img_rect.min.y + uv.max.y * img_rect.height(),
+                    );
+                    let crop_rect = Rect::from_min_max(crop_min, crop_max);
+
+                    // Dim regions outside the 16:9 selected region
+                    let dim_col = Color32::from_rgba_unmultiplied(4, 8, 16, 172);
+                    if crop_rect.min.y > img_rect.min.y {
+                        painter.rect_filled(
+                            Rect::from_min_max(img_rect.min, Pos2::new(img_rect.max.x, crop_rect.min.y)),
+                            CornerRadius::ZERO,
+                            dim_col,
+                        );
+                    }
+                    if crop_rect.max.y < img_rect.max.y {
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(img_rect.min.x, crop_rect.max.y), img_rect.max),
+                            CornerRadius::ZERO,
+                            dim_col,
+                        );
+                    }
+                    if crop_rect.min.x > img_rect.min.x {
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(img_rect.min.x, crop_rect.min.y), Pos2::new(crop_rect.min.x, crop_rect.max.y)),
+                            CornerRadius::ZERO,
+                            dim_col,
+                        );
+                    }
+                    if crop_rect.max.x < img_rect.max.x {
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(crop_rect.max.x, crop_rect.min.y), Pos2::new(img_rect.max.x, crop_rect.max.y)),
+                            CornerRadius::ZERO,
+                            dim_col,
+                        );
+                    }
+
+                    // Subtle rule-of-thirds guides inside active region
+                    let guide_col = Color32::from_rgba_unmultiplied(0, 225, 255, 65);
+                    for f in [1.0 / 3.0, 2.0 / 3.0] {
+                        let gx = crop_rect.min.x + crop_rect.width() * f;
+                        let gy = crop_rect.min.y + crop_rect.height() * f;
+                        painter.line_segment(
+                            [Pos2::new(gx, crop_rect.min.y), Pos2::new(gx, crop_rect.max.y)],
+                            Stroke::new(1.0, guide_col),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(crop_rect.min.x, gy), Pos2::new(crop_rect.max.x, gy)],
+                            Stroke::new(1.0, guide_col),
+                        );
+                    }
+
+                    // Active 16:9 selection border
+                    painter.rect_stroke(
+                        crop_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(2.2, Color32::from_rgb(0, 240, 255)),
+                        StrokeKind::Inside,
+                    );
+                    let badge_r = Rect::from_min_size(
+                        Pos2::new(crop_rect.min.x + 6.0, crop_rect.min.y + 6.0),
+                        Vec2::new(145.0, 18.0),
+                    );
+                    painter.rect_filled(badge_r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0, 110, 185, 210));
+                    painter.text(
+                        badge_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("16:9 GÖRÜNÜM ({:.2}x)", modal.crop_zoom),
+                        egui::FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                } else {
+                    painter.text(
+                        box_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Görsel önizlemesi yükleniyor...",
+                        egui::FontId::proportional(14.0),
+                        theme.text_muted,
+                    );
+                }
+                painter.rect_stroke(
+                    box_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                    StrokeKind::Inside,
+                );
+
+                ui.add_space(8.0);
+
+                // Keyboard & Gamepad friendly Sliders (rows 0..=2)
+                Self::render_group_card(ui, Some("KONUM VE YAKINLAŞTIRMA AYARLARI (◀ / ▶ İLE DEĞİŞTİR)"), |ui| {
+                    let zoom_lbl = format!("{:.2}x", modal.crop_zoom);
+                    Self::render_focus_slider_row(
+                        ui,
+                        "🔍 Yakınlaştırma (Zoom)",
+                        "Görselin belirli bir kısmına odaklanmak için büyütme oranı.",
+                        &zoom_lbl,
+                        egui::Slider::new(&mut modal.crop_zoom, 1.0..=3.0).show_value(false),
+                        modal.focus_idx == 0,
+                    );
+
+                    let x_lbl = format!("{:+.0}%", modal.crop_offset_x * 100.0);
+                    Self::render_focus_slider_row(
+                        ui,
+                        "↔ Yatay Konum (Sol / Sağ)",
+                        "Geniş görsellerde veya yakınlaştırmada yatay kadrajı kaydırır.",
+                        &x_lbl,
+                        egui::Slider::new(&mut modal.crop_offset_x, -1.0..=1.0).show_value(false),
+                        modal.focus_idx == 1,
+                    );
+
+                    let y_lbl = format!("{:+.0}%", modal.crop_offset_y * 100.0);
+                    Self::render_focus_slider_row(
+                        ui,
+                        "↕ Dikey Konum (Yukarı / Aşağı)",
+                        "Dikey görsellerde veya yakınlaştırmada dikey kadrajı kaydırır.",
+                        &y_lbl,
+                        egui::Slider::new(&mut modal.crop_offset_y, -1.0..=1.0).show_value(false),
+                        modal.focus_idx == 2,
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "▲/▼: Satır Seç   •   ◀/▶: Ayarla / Seç   •   {}: {}   •   {}: İptal",
+                        glyphs.confirm_icon, glyphs.confirm_label, glyphs.cancel_icon
+                    ))
+                    .color(theme.text_muted)
+                    .font(egui::FontId::proportional(10.8)),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Row 3: Action buttons (0 = Confirm & Open Preview, 1 = Center/Reset, 2 = Cancel)
+                ui.horizontal(|ui| {
+                    let reset_resp = Self::render_focus_button(
+                        ui,
+                        "⟳ Ortala / Sıfırla",
+                        Color32::from_rgb(44, 48, 60),
+                        modal.focus_idx == 3 && modal.focus_col == 1,
+                        false,
+                        Vec2::new(150.0, 32.0),
+                        theme,
+                    );
+                    if reset_resp.clicked() {
+                        audio.play_nav();
+                        modal.crop_zoom = 1.0;
+                        modal.crop_offset_x = 0.0;
+                        modal.crop_offset_y = 0.0;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let confirm_resp = Self::render_focus_button(
+                            ui,
+                            "✓ Alanı Onayla ve Önizlemeye Geç",
+                            Color32::from_rgb(16, 155, 115),
+                            modal.focus_idx == 3 && modal.focus_col == 0,
+                            true,
+                            Vec2::new(245.0, 32.0),
+                            theme,
+                        );
+                        if confirm_resp.clicked() {
+                            audio.play_confirm();
+                            *out_action = ImageCropModalAction::ConfirmAndOpenPreview;
+                        }
+
+                        ui.add_space(8.0);
+                        let cancel_resp = Self::render_focus_button(
+                            ui,
+                            "İptal",
+                            Color32::from_rgb(42, 46, 58),
+                            modal.focus_idx == 3 && modal.focus_col == 2,
+                            false,
+                            Vec2::new(90.0, 32.0),
+                            theme,
+                        );
+                        if cancel_resp.clicked() {
+                            audio.play_back();
+                            *out_action = ImageCropModalAction::Cancel;
+                        }
+                    });
+                });
+            });
+
+        ctx.request_repaint();
+    }
+
+    /// Live-preview Pop-up Modal for customizing background image, colors, wave/PS-symbol toggles,
+    /// and separate Discovery ("Gereksinimler") background preferences before saving.
+    /// Supports full mouse, keyboard, and gamepad navigation across `focus_idx` 0..=8.
+    pub fn render_background_theme_modal(
+        ctx: &egui::Context,
+        modal: &mut BackgroundThemeModalState,
+        elapsed_sec: f32,
+        textures: &TextureStore,
+        audio: &mut AudioEngine,
+        theme: &Ps4Theme,
+        glyphs: &crate::gamepad::PromptGlyphs,
+        out_action: &mut BackgroundThemeModalAction,
+    ) {
+        if !modal.open {
+            return;
+        }
+
+        let screen_rect = ctx.content_rect();
+        let win_w = 780.0_f32.min((screen_rect.width() - 32.0).max(460.0));
+        let win_h = 685.0_f32.min((screen_rect.height() - 32.0).max(400.0));
+
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgb(16, 20, 30))
+            .stroke(Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 215, 255, 130)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16));
+
+        egui::Window::new("##background_theme_preview_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([win_w, win_h])
+            .frame(frame)
+            .show(ctx, |ui| {
+                // Row 0: Header Preview Mode Switcher (col 0 = Normal, col 1 = Discovery)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("🎨 ARKA PLAN VE TEMA ÖNİZLEME STÜDYOSU")
+                            .font(egui::FontId::new(16.5, egui::FontFamily::Name("GodOfWar".into())))
+                            .color(theme.gold),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let disc_focused = modal.focus_idx == 0 && modal.focus_col == 1;
+                        let tab_disc_btn = Self::render_focus_button(
+                            ui,
+                            "📦 Gereksinimler Önizlemesi",
+                            if modal.preview_discovery { Color32::from_rgb(0, 135, 215) } else { Color32::from_rgb(32, 36, 48) },
+                            disc_focused,
+                            modal.preview_discovery,
+                            Vec2::new(178.0, 26.0),
+                            theme,
+                        );
+                        if tab_disc_btn.clicked() {
+                            audio.play_nav();
+                            modal.preview_discovery = true;
+                            modal.focus_idx = 0;
+                            modal.focus_col = 1;
+                        }
+
+                        let norm_focused = modal.focus_idx == 0 && modal.focus_col == 0;
+                        let tab_norm_btn = Self::render_focus_button(
+                            ui,
+                            "🖥️ Normal Arka Plan",
+                            if !modal.preview_discovery { Color32::from_rgb(0, 135, 215) } else { Color32::from_rgb(32, 36, 48) },
+                            norm_focused,
+                            !modal.preview_discovery,
+                            Vec2::new(146.0, 26.0),
+                            theme,
+                        );
+                        if tab_norm_btn.clicked() {
+                            audio.play_nav();
+                            modal.preview_discovery = false;
+                            modal.focus_idx = 0;
+                            modal.focus_col = 0;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(if modal.preview_discovery {
+                        "Önizleme: 'Gereksinimler' kartına gelindiğinde launcher arka planı böyle görünecek"
+                    } else {
+                        "Önizleme: Ana sistem kartlarında (Güncellemeler, BIOS, Launcher Ayarları) arka plan böyle görünecek"
+                    })
+                    .color(theme.ps_cyan)
+                    .font(egui::FontId::proportional(11.0)),
+                );
+                ui.add_space(6.0);
+
+                // LIVE ANIMATED 16:9 LAUNCHER PREVIEW BOX
+                let preview_w = (ui.available_width()).max(320.0);
+                let preview_h = (preview_w * 0.36).clamp(150.0, 232.0);
+                let (preview_rect, _) = ui.allocate_exact_size(Vec2::new(preview_w, preview_h), egui::Sense::hover());
+                let preview_key = if modal.has_unsaved_preview_tex {
+                    "custom_user_bg_preview"
+                } else {
+                    "custom_user_bg"
+                };
+
+                {
+                    let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(preview_rect));
+                    p_ui.set_clip_rect(preview_rect);
+                    Self::render_themed_system_background(
+                        &mut p_ui,
+                        preview_rect,
+                        elapsed_sec,
+                        modal.preview_discovery,
+                        1.0,
+                        textures,
+                        &modal.draft,
+                        preview_key,
+                    );
+
+                    // Miniature PS4 Shelf Chrome inside Preview
+                    let painter = p_ui.painter_at(preview_rect);
+                    painter.rect_filled(
+                        Rect::from_min_size(preview_rect.min, Vec2::new(preview_rect.width(), 22.0)),
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(10, 14, 24, 150),
+                    );
+                    painter.text(
+                        Pos2::new(preview_rect.min.x + 12.0, preview_rect.min.y + 11.0),
+                        egui::Align2::LEFT_CENTER,
+                        "God of War Collection  •  Canlı Launcher Önizlemesi",
+                        egui::FontId::proportional(10.5),
+                        Color32::from_rgb(220, 232, 248),
+                    );
+
+                    let card_labels: &[&str] = if modal.preview_discovery {
+                        &["AYARLAR", "GEREKSİNİMLER", "GOW 1", "GOW 2", "GOW 3"]
+                    } else {
+                        &["SİSTEM", "BİOS", "AYARLAR", "GEREKSİNİM", "GOW 1"]
+                    };
+                    let active_slot = if modal.preview_discovery { 1 } else { 2 };
+                    let card_top = preview_rect.min.y + 34.0;
+                    let mut cx = preview_rect.min.x + 24.0;
+                    for (idx, lbl) in card_labels.iter().enumerate() {
+                        let is_act = idx == active_slot;
+                        let cw = if is_act { 68.0 } else { 54.0 };
+                        let ch = if is_act { 68.0 } else { 54.0 };
+                        let crect = Rect::from_min_size(Pos2::new(cx, card_top), Vec2::new(cw, ch));
+                        painter.rect_filled(
+                            crect,
+                            CornerRadius::same(7),
+                            if is_act {
+                                Color32::from_rgba_unmultiplied(18, 48, 96, 225)
+                            } else {
+                                Color32::from_rgba_unmultiplied(18, 24, 38, 175)
+                            },
+                        );
+                        painter.rect_stroke(
+                            crect,
+                            CornerRadius::same(7),
+                            Stroke::new(
+                                if is_act { 2.0 } else { 1.0 },
+                                if is_act { theme.ps_cyan } else { Color32::from_rgba_unmultiplied(255, 255, 255, 45) },
+                            ),
+                            StrokeKind::Outside,
+                        );
+                        painter.text(
+                            crect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            *lbl,
+                            egui::FontId::proportional(if is_act { 9.5 } else { 8.0 }),
+                            Color32::WHITE,
+                        );
+                        cx += cw + 10.0;
+                    }
+                    painter.text(
+                        Pos2::new(preview_rect.min.x + 24.0, preview_rect.max.y - 20.0),
+                        egui::Align2::LEFT_CENTER,
+                        if modal.preview_discovery {
+                            "GEREKSİNİMLER  •  Emülatörler, Oyun Motorları & Shader Merkezi"
+                        } else {
+                            "LAUNCHER AYARLARI  •  Görüntü, Yenileme Hızı, Ses & Tema"
+                        },
+                        egui::FontId::proportional(11.0),
+                        Color32::from_rgb(235, 242, 255),
+                    );
+                }
+                ui.painter().rect_stroke(
+                    preview_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 215, 255, 110)),
+                    StrokeKind::Outside,
+                );
+
+                ui.add_space(8.0);
+
+                // SETTINGS BELOW PREVIEW (Scrollable for small windows, full keyboard/gamepad focus support)
+                let avail_body_h = (ui.available_height() - 68.0).max(115.0);
+                let preset_count = crate::config::BackgroundThemeConfig::PRESETS.len();
+                let has_img = !modal.draft.custom_image_path.trim().is_empty();
+                egui::ScrollArea::vertical()
+                    .id_salt("bg_theme_modal_scroll")
+                    .max_height(avail_body_h)
+                    .show(ui, |ui| {
+                        // A. NORMAL ARKA PLAN AYARLARI
+                        Self::render_group_card(ui, Some("🖥️ NORMAL ARKA PLAN AYARLARI (ANA SİSTEM)"), |ui| {
+                            // Row 1: Presets (0..=4) + Custom RGB (5)
+                            ui.horizontal_wrapped(|ui| {
+                                for (col_idx, &(id, label, base_rgb, _)) in crate::config::BackgroundThemeConfig::PRESETS.iter().enumerate() {
+                                    let sel = modal.draft.color_preset == id;
+                                    let focused = modal.focus_idx == 1 && modal.focus_col == col_idx;
+                                    let swatch = Color32::from_rgb(base_rgb[0], base_rgb[1], base_rgb[2]);
+                                    let btn = Self::render_focus_button(
+                                        ui,
+                                        label,
+                                        if sel { Color32::from_rgb(0, 125, 225) } else { swatch },
+                                        focused,
+                                        sel,
+                                        Vec2::new(112.0, 26.0),
+                                        theme,
+                                    );
+                                    if focused {
+                                        btn.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if btn.clicked() {
+                                        audio.play_confirm();
+                                        modal.draft.color_preset = id.to_string();
+                                        modal.preview_discovery = false;
+                                        modal.focus_idx = 1;
+                                        modal.focus_col = col_idx;
+                                    }
+                                }
+                                let is_custom = modal.draft.color_preset == "custom_rgb";
+                                let custom_focused = modal.focus_idx == 1 && modal.focus_col == preset_count;
+                                let cbtn = Self::render_focus_button(
+                                    ui,
+                                    "Özel RGB",
+                                    if is_custom { Color32::from_rgb(0, 125, 225) } else { Color32::from_rgb(42, 46, 58) },
+                                    custom_focused,
+                                    is_custom,
+                                    Vec2::new(82.0, 26.0),
+                                    theme,
+                                );
+                                if custom_focused {
+                                    cbtn.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if cbtn.clicked() {
+                                    audio.play_confirm();
+                                    modal.draft.color_preset = "custom_rgb".to_string();
+                                    modal.preview_discovery = false;
+                                    modal.focus_idx = 1;
+                                    modal.focus_col = preset_count;
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Arka Plan:").color(Color32::WHITE).font(egui::FontId::proportional(11.0)));
+                                if ui.color_edit_button_srgb(&mut modal.draft.custom_bg_rgb).changed() {
+                                    modal.draft.color_preset = "custom_rgb".to_string();
+                                    modal.preview_discovery = false;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Dalga:").color(Color32::WHITE).font(egui::FontId::proportional(11.0)));
+                                if ui.color_edit_button_srgb(&mut modal.draft.custom_wave_rgb).changed() {
+                                    modal.draft.color_preset = "custom_rgb".to_string();
+                                    modal.preview_discovery = false;
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            // Row 2: Image Picker (col 0), Adjust Region (col 1 if has_img), Clear (col 2 if has_img)
+                            ui.horizontal_wrapped(|ui| {
+                                let pick_focused = modal.focus_idx == 2 && modal.focus_col == 0;
+                                let pick_btn = Self::render_focus_button(
+                                    ui,
+                                    "📁 Özel Görsel Seç (.png/.jpg/.webp)",
+                                    Color32::from_rgb(0, 115, 210),
+                                    pick_focused,
+                                    false,
+                                    Vec2::new(230.0, 28.0),
+                                    theme,
+                                );
+                                if pick_focused {
+                                    pick_btn.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if pick_btn.clicked() {
+                                    audio.play_confirm();
+                                    modal.preview_discovery = false;
+                                    modal.focus_idx = 2;
+                                    modal.focus_col = 0;
+                                    *out_action = BackgroundThemeModalAction::PickImage;
+                                }
+
+                                if has_img {
+                                    let crop_focused = modal.focus_idx == 2 && modal.focus_col == 1;
+                                    let crop_btn = Self::render_focus_button(
+                                        ui,
+                                        "✂️ Bölgeyi Ayarla",
+                                        Color32::from_rgb(28, 72, 128),
+                                        crop_focused,
+                                        false,
+                                        Vec2::new(132.0, 28.0),
+                                        theme,
+                                    );
+                                    if crop_focused {
+                                        crop_btn.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if crop_btn.clicked() {
+                                        audio.play_confirm();
+                                        modal.focus_idx = 2;
+                                        modal.focus_col = 1;
+                                        *out_action = BackgroundThemeModalAction::OpenCrop;
+                                    }
+
+                                    let clr_focused = modal.focus_idx == 2 && modal.focus_col == 2;
+                                    let clr_btn = Self::render_focus_button(
+                                        ui,
+                                        "🗑️ Görseli Kaldır",
+                                        Color32::from_rgb(130, 35, 42),
+                                        clr_focused,
+                                        false,
+                                        Vec2::new(132.0, 28.0),
+                                        theme,
+                                    );
+                                    if clr_focused {
+                                        clr_btn.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if clr_btn.clicked() {
+                                        audio.play_back();
+                                        modal.draft.custom_image_path.clear();
+                                        modal.draft.custom_image_crop_zoom = 1.0;
+                                        modal.draft.custom_image_crop_offset_x = 0.0;
+                                        modal.draft.custom_image_crop_offset_y = 0.0;
+                                        modal.has_unsaved_preview_tex = false;
+                                        modal.focus_col = 0;
+                                        *out_action = BackgroundThemeModalAction::ClearImage;
+                                    }
+
+                                    let file_lbl = Path::new(&modal.draft.custom_image_path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&modal.draft.custom_image_path);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Seçili: {} ({:.2}x)",
+                                            file_lbl, modal.draft.custom_image_crop_zoom
+                                        ))
+                                        .color(Color32::from_rgb(150, 235, 190))
+                                        .font(egui::FontId::proportional(10.8)),
+                                    );
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            // Row 3: Normal Waves
+                            if Self::render_focus_toggle_row(
+                                ui,
+                                "Dalga Efektlerini Göster (Normal Arka Plan)",
+                                "Ana sistem arka planındaki veya özel görsel üzerindeki akıcı PS4 dalgalarını açar/kapatır.",
+                                &mut modal.draft.normal_waves_enabled,
+                                modal.focus_idx == 3,
+                            ) {
+                                audio.play_confirm();
+                                modal.preview_discovery = false;
+                                modal.focus_idx = 3;
+                            }
+                            // Row 4: Normal PS Symbols
+                            if Self::render_focus_toggle_row(
+                                ui,
+                                "PS Logo / Sembol Efektlerini Göster (✕ ○ △ □)",
+                                "Yüzen PlayStation sembollerini ve ortam parıltılarını açar/kapatır.",
+                                &mut modal.draft.normal_ps_symbols_enabled,
+                                modal.focus_idx == 4,
+                            ) {
+                                audio.play_confirm();
+                                modal.preview_discovery = false;
+                                modal.focus_idx = 4;
+                            }
+                        });
+
+                        // B. GEREKSİNİMLER ARKA PLANI AYARLARI
+                        Self::render_group_card(ui, Some("📦 GEREKSİNİMLER ARKA PLANI AYARLARI"), |ui| {
+                            // Row 5: Apply Custom Image to Discovery
+                            if Self::render_focus_toggle_row(
+                                ui,
+                                "Özel Görseli Gereksinimler Arka Planına da Uygula",
+                                "Kapalıyken Gereksinimler kartı kendi keşif arka planını korur; açıldığında özel görseliniz buraya da uygulanır.",
+                                &mut modal.draft.apply_image_to_discovery,
+                                modal.focus_idx == 5,
+                            ) {
+                                audio.play_confirm();
+                                modal.preview_discovery = true;
+                                modal.focus_idx = 5;
+                            }
+                            // Row 6: Discovery Waves
+                            if Self::render_focus_toggle_row(
+                                ui,
+                                "Dalga Efektlerini Göster (Gereksinimler)",
+                                "Gereksinimler ekranındaki akıcı camgöbeği/amber dalga şeritlerini açar/kapatır.",
+                                &mut modal.draft.discovery_waves_enabled,
+                                modal.focus_idx == 6,
+                            ) {
+                                audio.play_confirm();
+                                modal.preview_discovery = true;
+                                modal.focus_idx = 6;
+                            }
+                            // Row 7: Discovery PS Symbols
+                            if Self::render_focus_toggle_row(
+                                ui,
+                                "PS Logo / Sembol Efektlerini Göster (Gereksinimler)",
+                                "Gereksinimler ekranındaki yüzen PlayStation sembollerini açar/kapatır.",
+                                &mut modal.draft.discovery_ps_symbols_enabled,
+                                modal.focus_idx == 7,
+                            ) {
+                                audio.play_confirm();
+                                modal.preview_discovery = true;
+                                modal.focus_idx = 7;
+                            }
+                        });
+                    });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "▲/▼/◀/▶: Gezin   •   L1/R1: Önizleme Değiştir   •   {}: Seç / Değiştir   •   {}: İptal",
+                        glyphs.confirm_icon, glyphs.cancel_icon
+                    ))
+                    .color(theme.text_muted)
+                    .font(egui::FontId::proportional(10.5)),
+                );
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+                // Row 8: Footer Buttons (col 0 = SaveAndApply, col 1 = Reset, col 2 = Cancel)
+                ui.horizontal(|ui| {
+                    let reset_btn = Self::render_focus_button(
+                        ui,
+                        "⟳ Varsayılana Sıfırla",
+                        Color32::from_rgb(44, 48, 60),
+                        modal.focus_idx == 8 && modal.focus_col == 1,
+                        false,
+                        Vec2::new(155.0, 32.0),
+                        theme,
+                    );
+                    if reset_btn.clicked() {
+                        audio.play_back();
+                        modal.draft = crate::config::BackgroundThemeConfig::default();
+                        modal.has_unsaved_preview_tex = false;
+                        *out_action = BackgroundThemeModalAction::ClearImage;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_btn = Self::render_focus_button(
+                            ui,
+                            "💾 Uygula ve Kaydet",
+                            Color32::from_rgb(16, 155, 115),
+                            modal.focus_idx == 8 && modal.focus_col == 0,
+                            true,
+                            Vec2::new(165.0, 32.0),
+                            theme,
+                        );
+                        if save_btn.clicked() {
+                            audio.play_confirm();
+                            *out_action = BackgroundThemeModalAction::SaveAndApply;
+                        }
+
+                        ui.add_space(8.0);
+                        let cancel_btn = Self::render_focus_button(
+                            ui,
+                            "İptal",
+                            Color32::from_rgb(38, 42, 52),
+                            modal.focus_idx == 8 && modal.focus_col == 2,
+                            false,
+                            Vec2::new(90.0, 32.0),
+                            theme,
+                        );
+                        if cancel_btn.clicked() {
+                            audio.play_back();
+                            *out_action = BackgroundThemeModalAction::Cancel;
+                        }
+                    });
+                });
+            });
+
+        ctx.request_repaint();
+    }
+
+    /// Render PS4-Style Dedicated Requirements Hub Drawer (Bottom slide-up, responsive + manual exe/repo picker)
     pub fn render_requirements_hub(
         ui: &mut egui::Ui,
         hub_rect: Rect,
         selected_item: &mut usize,
         cache: &crate::dependency_manager::RequirementsStatusCache,
+        custom_tool_bins: &HashMap<String, String>,
         audio: &mut AudioEngine,
         theme: &Ps4Theme,
         glyphs: &crate::gamepad::PromptGlyphs,
         hub_open: &mut bool,
-        _status_msg: &mut Option<(String, bool)>,
+        status_msg: &Option<(String, bool)>,
         _dependency_tx: &std::sync::mpsc::Sender<Result<String, String>>,
         is_task_active: bool,
         active_task_name: &str,
-        clicked_action: &mut bool,
+        out_req_action: &mut RequirementsHubAction,
         requirements_focus_pane: crate::app::HubFocusPane,
     ) {
         if hub_rect.height() < 50.0 || hub_rect.width() < 100.0 {
@@ -9132,7 +11899,6 @@ impl Ps4Dashboard {
         }
 
         let painter = ui.painter_at(hub_rect);
-        // Deep obsidian background with electric top border
         painter.rect_filled(
             hub_rect,
             CornerRadius::ZERO,
@@ -9149,7 +11915,7 @@ impl Ps4Dashboard {
             Stroke::new(2.5, Color32::from_rgb(0, 215, 255)),
         );
 
-        let header_h = 58.0;
+        let header_h = 56.0;
         let header_rect = Rect::from_min_size(hub_rect.min, Vec2::new(hub_rect.width(), header_h));
         let header_clip = safe_clip.intersect(header_rect);
         if header_clip.is_positive() {
@@ -9167,45 +11933,40 @@ impl Ps4Dashboard {
             ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
                 ui.set_clip_rect(header_clip);
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(
-                        egui::RichText::new("📦")
-                            .font(egui::FontId::proportional(24.0)),
-                    );
-                    ui.add_space(8.0);
+                    ui.add_space(20.0);
+                    ui.label(egui::RichText::new("📦").font(egui::FontId::proportional(22.0)));
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new("GEREKSİNİMLER MERKEZİ")
-                                .font(egui::FontId::new(22.0, egui::FontFamily::Name("GodOfWar".into())))
+                                .font(egui::FontId::new(20.0, egui::FontFamily::Name("GodOfWar".into())))
                                 .color(theme.white),
                         );
                         ui.label(
-                            egui::RichText::new("God of War Koleksiyonu İçin Gerekli Tüm Emülatörler, Oyun Motorları ve Shader Paketleri")
+                            egui::RichText::new("Emülatörler, Oyun Motorları, Hazır .exe / Çalıştırıcı Seçimi ve Shader Paketleri")
                                 .font(egui::FontId::proportional(11.0))
                                 .color(Color32::from_rgb(0, 215, 255)),
                         );
                     });
 
-                    let avail = ui.available_width() - 240.0;
-                    if avail > 0.0 {
-                        ui.add_space(avail);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        let close_btn = egui::Button::new(
+                            egui::RichText::new(format!("  {} {} Ana Menüye Dön  ", glyphs.cancel_icon, glyphs.cancel_label))
+                                .font(egui::FontId::proportional(12.5))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(28, 34, 48, 220))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0, 215, 255)))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(175.0, 32.0));
 
-                    let close_btn = egui::Button::new(
-                        egui::RichText::new(format!("  {} {} Ana Menüye Dön  ", glyphs.cancel_icon, glyphs.cancel_label))
-                            .font(egui::FontId::proportional(12.5))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgba_unmultiplied(28, 34, 48, 220))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0, 215, 255)))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(180.0, 32.0));
-
-                    if ui.add(close_btn).clicked() {
-                        audio.play_back();
-                        *hub_open = false;
-                    }
+                        if ui.add(close_btn).clicked() {
+                            audio.play_back();
+                            *hub_open = false;
+                        }
+                    });
                 });
             });
         }
@@ -9217,7 +11978,7 @@ impl Ps4Dashboard {
         let body_clip = safe_clip.intersect(body_rect);
 
         if body_clip.is_positive() && body_rect.height() > 30.0 {
-            let sidebar_w = 340.0;
+            let sidebar_w = (hub_rect.width() * 0.28).clamp(220.0, 330.0);
             let sidebar_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_rect.height()));
             let sb_clip = body_clip.intersect(sidebar_rect);
 
@@ -9226,7 +11987,7 @@ impl Ps4Dashboard {
                 ("🕹️", "PPSSPP Emülatörü", "Chains of Olympus & Ghost of Sparta (PSP)", matches!(cache.ppsspp, crate::dependency_manager::DependencyStatus::Ready(_))),
                 ("🚀", "ScreamAngel GOW3 Launcher", "God of War III Remastered (PS4)", matches!(cache.gow3_launcher, crate::dependency_manager::DependencyStatus::Ready(_))),
                 ("🐍", "Python 3 Taşınabilir Paket", "GOW3 Çalışma Ortamı & Yamalar", matches!(cache.python, crate::dependency_manager::DependencyStatus::Ready(_))),
-                ("⚙️", "GOW3 Oyun Motoru", "gow3-probe Native Yürütücü", matches!(cache.engine, crate::dependency_manager::DependencyStatus::Ready(_))),
+                ("⚙️", "GOW3 Oyun Motoru", "gow3-probe / Engine Yürütücü", matches!(cache.engine, crate::dependency_manager::DependencyStatus::Ready(_))),
                 ("✨", "Vulkan Shader Önbelleği", "God of War III Remastered", cache.shader_count > 100),
                 ("⚡", "RPCS3 Emülatörü", "God of War: Ascension (PS3)", matches!(cache.rpcs3, crate::dependency_manager::DependencyStatus::Ready(_))),
             ];
@@ -9245,415 +12006,424 @@ impl Ps4Dashboard {
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(sidebar_rect), |ui| {
                     ui.set_clip_rect(sb_clip);
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new("BİLEŞENLER VE BAĞIMLILIKLAR")
-                                .font(egui::FontId::proportional(11.0))
-                                .color(Color32::from_rgb(130, 140, 160))
-                                .strong(),
-                        );
-                    });
-                    ui.add_space(8.0);
-
-                    for (idx, (icon, title, desc, ready)) in items.iter().enumerate() {
-                        let is_sel = *selected_item == idx;
-                        let is_focused = requirements_focus_pane == crate::app::HubFocusPane::LeftTabs && is_sel;
-                        let bg = if is_focused {
-                            Color32::from_rgba_unmultiplied(0, 130, 240, 120)
-                        } else if is_sel {
-                            Color32::from_rgba_unmultiplied(0, 110, 200, 75)
-                        } else {
-                            Color32::from_rgba_unmultiplied(20, 24, 34, 180)
-                        };
-                        let stroke = if is_focused {
-                            Stroke::new(2.5, Color32::from_rgb(0, 245, 255))
-                        } else if is_sel {
-                            Stroke::new(1.8, Color32::from_rgb(0, 215, 255))
-                        } else {
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-                        };
-
-                        let item_resp = egui::Frame::new()
-                            .fill(bg)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let display_icon = if is_focused { format!("▶ {}", icon) } else { icon.to_string() };
-                                    ui.label(egui::RichText::new(display_icon).font(egui::FontId::proportional(20.0)));
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(*title)
-                                                .font(egui::FontId::proportional(13.0))
-                                                .color(if is_sel { Color32::WHITE } else { Color32::from_rgb(220, 220, 230) })
-                                                .strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(*desc)
-                                                .font(egui::FontId::proportional(10.5))
-                                                .color(Color32::from_rgb(140, 150, 170)),
-                                        );
-                                    });
-
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if *ready {
-                                            ui.label(egui::RichText::new("●").color(Color32::from_rgb(0, 230, 140)).font(egui::FontId::proportional(14.0)));
-                                        } else {
-                                            ui.label(egui::RichText::new("○").color(Color32::from_rgb(255, 180, 0)).font(egui::FontId::proportional(14.0)));
-                                        }
-                                    });
-                                });
+                    egui::ScrollArea::vertical()
+                        .id_salt("req_sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(14.0);
+                                ui.label(
+                                    egui::RichText::new("BİLEŞENLER VE BAĞIMLILIKLAR")
+                                        .font(egui::FontId::proportional(10.5))
+                                        .color(Color32::from_rgb(130, 140, 160))
+                                        .strong(),
+                                );
                             });
+                            ui.add_space(6.0);
 
-                        if item_resp.response.interact(egui::Sense::click()).clicked() {
-                            if *selected_item != idx {
-                                *selected_item = idx;
-                                audio.play_nav();
+                            for (idx, (icon, title, desc, ready)) in items.iter().enumerate() {
+                                let is_sel = *selected_item == idx;
+                                let is_focused = requirements_focus_pane == crate::app::HubFocusPane::LeftTabs && is_sel;
+                                let bg = if is_focused {
+                                    Color32::from_rgba_unmultiplied(0, 130, 240, 120)
+                                } else if is_sel {
+                                    Color32::from_rgba_unmultiplied(0, 110, 200, 75)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(20, 24, 34, 180)
+                                };
+                                let stroke = if is_focused {
+                                    Stroke::new(2.5, Color32::from_rgb(0, 245, 255))
+                                } else if is_sel {
+                                    Stroke::new(1.8, Color32::from_rgb(0, 215, 255))
+                                } else {
+                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                                };
+
+                                let item_resp = egui::Frame::new()
+                                    .fill(bg)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let display_icon = if is_focused { format!("▶ {}", icon) } else { icon.to_string() };
+                                            ui.label(egui::RichText::new(display_icon).font(egui::FontId::proportional(18.0)));
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(*title)
+                                                        .font(egui::FontId::proportional(12.5))
+                                                        .color(if is_sel { Color32::WHITE } else { Color32::from_rgb(220, 220, 230) })
+                                                        .strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(*desc)
+                                                        .font(egui::FontId::proportional(10.0))
+                                                        .color(Color32::from_rgb(140, 150, 170)),
+                                                );
+                                            });
+
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if *ready {
+                                                    ui.label(egui::RichText::new("●").color(Color32::from_rgb(0, 230, 140)).font(egui::FontId::proportional(13.0)));
+                                                } else {
+                                                    ui.label(egui::RichText::new("○").color(Color32::from_rgb(255, 180, 0)).font(egui::FontId::proportional(13.0)));
+                                                }
+                                            });
+                                        });
+                                    });
+
+                                if item_resp.response.interact(egui::Sense::click()).clicked() {
+                                    if *selected_item != idx {
+                                        *selected_item = idx;
+                                        audio.play_nav();
+                                    }
+                                }
+                                ui.add_space(5.0);
                             }
-                        }
-                        ui.add_space(6.0);
-                    }
+                        });
                 });
             }
 
             let right_rect = Rect::from_min_max(
-                Pos2::new(sidebar_rect.max.x + 20.0, body_rect.min.y + 16.0),
-                Pos2::new(body_rect.max.x - 24.0, (body_rect.max.y - 16.0).max(body_rect.min.y + 100.0)),
+                Pos2::new(sidebar_rect.max.x + 16.0, body_rect.min.y + 14.0),
+                Pos2::new(body_rect.max.x - 18.0, (body_rect.max.y - 14.0).max(body_rect.min.y + 100.0)),
             );
             let dt_clip = body_clip.intersect(right_rect);
 
             if dt_clip.is_positive() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
                     ui.set_clip_rect(dt_clip);
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 200))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(24))
-                    .show(ui, |ui| {
-                        let is_action_focused = requirements_focus_pane == crate::app::HubFocusPane::RightContent;
-                        let act_fill = if is_action_focused { Color32::from_rgb(0, 140, 255) } else { Color32::from_rgb(0, 110, 220) };
-                        let act_stroke = if is_action_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 215, 255)) };
+                    egui::ScrollArea::vertical()
+                        .id_salt("req_detail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 200))
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::same(20))
+                                .show(ui, |ui| {
+                                    let is_action_focused = requirements_focus_pane == crate::app::HubFocusPane::RightContent;
+                                    let act_fill = if is_action_focused { Color32::from_rgb(0, 140, 255) } else { Color32::from_rgb(0, 110, 220) };
+                                    let act_stroke = if is_action_focused { Stroke::new(2.5, Color32::from_rgb(0, 245, 255)) } else { Stroke::new(1.0, Color32::from_rgb(0, 215, 255)) };
 
-                        match *selected_item {
-                            0 => {
-                                // PCSX2
-                                ui.heading(egui::RichText::new("🎮 PCSX2 — PlayStation 2 Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("God of War ve God of War II oyunlarını yüksek çözünürlükte çalıştırmak için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
+                                    let custom_key_opt = match *selected_item {
+                                        0 => Some("pcsx2"),
+                                        1 => Some("ppsspp"),
+                                        2 => Some("gow3_launcher"),
+                                        4 => Some("gow3_engine"),
+                                        6 => Some("rpcs3"),
+                                        _ => None,
+                                    };
+                                    let has_custom = custom_key_opt
+                                        .and_then(|k| custom_tool_bins.get(k))
+                                        .map(|s| !s.trim().is_empty())
+                                        .unwrap_or(false);
 
-                                Self::render_group_card(ui, Some("MEVCUT DURUM VE TESPİT"), |ui| {
-                                    match &cache.pcsx2 {
-                                        crate::dependency_manager::DependencyStatus::Ready(path) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(path).color(theme.white));
+                                    let picker_label = if crate::platform::is_windows() {
+                                        "📂 Hazır .exe / Çalıştırıcı Seç..."
+                                    } else {
+                                        "📂 Çalıştırılabilir Dosya Seç..."
+                                    };
+
+                                    let emu_install_label = if crate::platform::is_windows() {
+                                        format!("  🌐 Resmi İndirme Sayfasını Aç ({})  ", glyphs.confirm_icon)
+                                    } else {
+                                        format!("  ⚡ Resmi Depodan Kur (paru / yay / pacman / flatpak) ({})  ", glyphs.confirm_icon)
+                                    };
+
+                                    match *selected_item {
+                                        0 => {
+                                            ui.heading(egui::RichText::new("🎮 PCSX2 — PlayStation 2 Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("God of War ve God of War II oyunlarını yüksek çözünürlükte çalıştırmak için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("MEVCUT DURUM VE TESPİT"), |ui| {
+                                                match &cache.pcsx2 {
+                                                    crate::dependency_manager::DependencyStatus::Ready(path) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(path).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("Sistemde PCSX2 bulunamadı. Kurabilir veya hazır çalıştırıcı seçebilirsiniz.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
                                             });
-                                            ui.add_space(4.0);
-                                            ui.label(egui::RichText::new("Vulkan, 4K ölçekleme ve HD Texture Replacement ayarları launcher üzerinden yönetilebilir.").font(egui::FontId::proportional(11.0)).color(Color32::from_rgb(140, 150, 170)));
-                                        }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("Sistemde PCSX2 bulunamadı.").color(theme.white));
-                                            });
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  🌐 Resmi PCSX2 İndirme Sayfası & Kurulum ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                             .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(260.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            1 => {
-                                // PPSSPP
-                                ui.heading(egui::RichText::new("🕹️ PPSSPP — PlayStation Portable Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("God of War: Chains of Olympus ve God of War: Ghost of Sparta için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("MEVCUT DURUM VE TESPİT"), |ui| {
-                                    match &cache.ppsspp {
-                                        crate::dependency_manager::DependencyStatus::Ready(path) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(path).color(theme.white));
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.label(egui::RichText::new("Vulkan, 1x-10x dahili çözünürlük, xBRZ filtreleme ve tuş eşlemeleri doğrudan senkronizedir.").font(egui::FontId::proportional(11.0)).color(Color32::from_rgb(140, 150, 170)));
-                                        }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("Sistemde PPSSPP bulunamadı.").color(theme.white));
-                                            });
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  🌐 Resmi PPSSPP İndirme Sayfası & Kurulum ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(260.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            2 => {
-                                // ScreamAngel GOW3 Launcher
-                                ui.heading(egui::RichText::new("🚀 ScreamAngel GOW3 Launcher — Harici Başlatıcı").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("God of War III Remastered için özel yapılandırma, modlar ve başlatma yardımcısı.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("MEVCUT DURUM VE KONUM"), |ui| {
-                                    match &cache.gow3_launcher {
-                                        crate::dependency_manager::DependencyStatus::Ready(meta) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 KURULU:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(meta).color(theme.white));
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(&emu_install_label).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(240.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(0);
+                                                }
+                                                if !crate::platform::is_windows() {
+                                                    if ui.add(egui::Button::new(egui::RichText::new("📋 Terminal Komutları").color(theme.ps_cyan)).fill(Color32::from_rgb(24, 34, 52)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(165.0, 36.0))).clicked() {
+                                                        audio.play_confirm();
+                                                        *out_req_action = RequirementsHubAction::ShowInstallCommands(0);
+                                                    }
+                                                }
+                                                if ui.add(egui::Button::new(egui::RichText::new(picker_label).color(Color32::WHITE).strong()).fill(Color32::from_rgb(36, 62, 110)).stroke(Stroke::new(1.0, theme.ps_cyan)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(210.0, 36.0))).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::PickCustomBinary(0);
+                                                }
+                                                if has_custom && ui.add(egui::Button::new(egui::RichText::new("🗑️ Özel Yolu Sıfırla").color(Color32::from_rgb(255, 130, 130))).fill(Color32::from_rgb(50, 20, 24)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(150.0, 36.0))).clicked() {
+                                                    audio.play_back();
+                                                    *out_req_action = RequirementsHubAction::ResetCustomBinary(0);
+                                                }
                                             });
                                         }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("Harici gow3-launcher dosyası bulunamadı.").color(theme.white));
+                                        1 => {
+                                            ui.heading(egui::RichText::new("🕹️ PPSSPP — PlayStation Portable Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("God of War: Chains of Olympus ve God of War: Ghost of Sparta için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("MEVCUT DURUM VE TESPİT"), |ui| {
+                                                match &cache.ppsspp {
+                                                    crate::dependency_manager::DependencyStatus::Ready(path) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(path).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("Sistemde PPSSPP bulunamadı. Kurabilir veya hazır çalıştırıcı seçebilirsiniz.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(&emu_install_label).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(240.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(1);
+                                                }
+                                                if !crate::platform::is_windows() {
+                                                    if ui.add(egui::Button::new(egui::RichText::new("📋 Terminal Komutları").color(theme.ps_cyan)).fill(Color32::from_rgb(24, 34, 52)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(165.0, 36.0))).clicked() {
+                                                        audio.play_confirm();
+                                                        *out_req_action = RequirementsHubAction::ShowInstallCommands(1);
+                                                    }
+                                                }
+                                                if ui.add(egui::Button::new(egui::RichText::new(picker_label).color(Color32::WHITE).strong()).fill(Color32::from_rgb(36, 62, 110)).stroke(Stroke::new(1.0, theme.ps_cyan)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(210.0, 36.0))).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::PickCustomBinary(1);
+                                                }
+                                                if has_custom && ui.add(egui::Button::new(egui::RichText::new("🗑️ Özel Yolu Sıfırla").color(Color32::from_rgb(255, 130, 130))).fill(Color32::from_rgb(50, 20, 24)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(150.0, 36.0))).clicked() {
+                                                    audio.play_back();
+                                                    *out_req_action = RequirementsHubAction::ResetCustomBinary(1);
+                                                }
                                             });
                                         }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  ⬇ GitHub'dan İndir / Senkronize Et ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(280.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            3 => {
-                                // Python 3.11
-                                ui.heading(egui::RichText::new("🐍 Bağımsız Taşınabilir Python 3.11 Ortamı").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("GOW3 dinamik yamaları, mod motoru ve script yürütücüleri için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("PYTHON ÇALIŞMA ORTAMI"), |ui| {
-                                    match &cache.python {
-                                        crate::dependency_manager::DependencyStatus::Ready(ver) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(ver).color(theme.white));
+                                        2 => {
+                                            ui.heading(egui::RichText::new("🚀 ScreamAngel GOW3 Launcher — Harici Başlatıcı").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("God of War III Remastered için özel yapılandırma, modlar ve başlatma yardımcısı.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("MEVCUT DURUM VE KONUM"), |ui| {
+                                                match &cache.gow3_launcher {
+                                                    crate::dependency_manager::DependencyStatus::Ready(meta) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 KURULU:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(meta).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("Harici gow3-launcher dosyası bulunamadı. İndirebilir veya elinizdeki dosyayı seçebilirsiniz.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(format!("  ⬇ GitHub'dan İndir / Senkronize Et ({})  ", glyphs.confirm_icon)).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(260.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(2);
+                                                }
+                                                if ui.add(egui::Button::new(egui::RichText::new(picker_label).color(Color32::WHITE).strong()).fill(Color32::from_rgb(36, 62, 110)).stroke(Stroke::new(1.0, theme.ps_cyan)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(210.0, 36.0))).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::PickCustomBinary(2);
+                                                }
+                                                if has_custom && ui.add(egui::Button::new(egui::RichText::new("🗑️ Özel Yolu Sıfırla").color(Color32::from_rgb(255, 130, 130))).fill(Color32::from_rgb(50, 20, 24)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(150.0, 36.0))).clicked() {
+                                                    audio.play_back();
+                                                    *out_req_action = RequirementsHubAction::ResetCustomBinary(2);
+                                                }
                                             });
                                         }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("Python ortamı bulunamadı.").color(theme.white));
+                                        3 => {
+                                            ui.heading(egui::RichText::new("🐍 Bağımsız Taşınabilir Python 3.11 Ortamı").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("GOW3 dinamik yamaları, mod motoru ve script yürütücüleri için gereklidir.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("PYTHON ÇALIŞMA ORTAMI"), |ui| {
+                                                match &cache.python {
+                                                    crate::dependency_manager::DependencyStatus::Ready(ver) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(ver).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("Python ortamı bulunamadı.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(format!("  ⬇ Python 3 Taşınabilir Paketi İndir ve Kur ({})  ", glyphs.confirm_icon)).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(280.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(3);
+                                                }
                                             });
                                         }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  ⬇ Python 3 Taşınabilir Paketi İndir ve Kur ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(300.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            4 => {
-                                // GOW3 Motoru
-                                ui.heading(egui::RichText::new("⚙️ GOW3 Oyun Motoru & Yürütücü (gow3-probe)").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("God of War III Remastered'ın Linux üzerinde doğrudan render edilmesini sağlayan motor ikilisi.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("MOTOR DOSYASI DURUMU"), |ui| {
-                                    match &cache.engine {
-                                        crate::dependency_manager::DependencyStatus::Ready(meta) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(meta).color(theme.white));
+                                        4 => {
+                                            ui.heading(egui::RichText::new("⚙️ GOW3 Oyun Motoru & Yürütücü (gow3-probe)").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("God of War III Remastered'ın doğrudan render edilmesini sağlayan motor ikilisi.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("MOTOR DOSYASI DURUMU"), |ui| {
+                                                match &cache.engine {
+                                                    crate::dependency_manager::DependencyStatus::Ready(meta) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(meta).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("bin/gow3-probe veya motor dosyası bulunamadı. İndirebilir veya elinizdeki motoru seçebilirsiniz.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(format!("  ⬇ GOW3 Motorunu İndir ve Kur ({})  ", glyphs.confirm_icon)).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(250.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(4);
+                                                }
+                                                if ui.add(egui::Button::new(egui::RichText::new(picker_label).color(Color32::WHITE).strong()).fill(Color32::from_rgb(36, 62, 110)).stroke(Stroke::new(1.0, theme.ps_cyan)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(210.0, 36.0))).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::PickCustomBinary(4);
+                                                }
+                                                if has_custom && ui.add(egui::Button::new(egui::RichText::new("🗑️ Özel Yolu Sıfırla").color(Color32::from_rgb(255, 130, 130))).fill(Color32::from_rgb(50, 20, 24)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(150.0, 36.0))).clicked() {
+                                                    audio.play_back();
+                                                    *out_req_action = RequirementsHubAction::ResetCustomBinary(4);
+                                                }
                                             });
                                         }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("bin/gow3-probe motor ikilisi bulunamadı.").color(theme.white));
+                                        5 => {
+                                            ui.heading(egui::RichText::new("✨ God of War III Optimize Vulkan Shader Paketi").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("Oyun içi donma ve shader derleme takılmalarını önleyen önbellek paketi.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("SHADER ÖNBELLEK DURUMU"), |ui| {
+                                                match &cache.shader_status {
+                                                    crate::dependency_manager::DependencyStatus::Ready(msg) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(msg).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 ÖNBELLEK BOŞ:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new(format!("{} shader mevcut, paket indirilmesi önerilir.", cache.shader_count)).color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(format!("  ⬇ Shader Paketini İndir ve Çıkart ({})  ", glyphs.confirm_icon)).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(260.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(5);
+                                                }
                                             });
                                         }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  ⬇ GOW3 Motorunu İndir ve Kur ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(260.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            5 => {
-                                // Vulkan Shader Önbelleği
-                                ui.heading(egui::RichText::new("✨ God of War III Optimize Vulkan Shader Paketi").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("Oyun içi donma ve shader derleme takılmalarını önleyen önbellek paketi.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("SHADER ÖNBELLEK DURUMU"), |ui| {
-                                    match &cache.shader_status {
-                                        crate::dependency_manager::DependencyStatus::Ready(msg) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(msg).color(theme.white));
+                                        6 => {
+                                            ui.heading(egui::RichText::new("⚡ RPCS3 — PlayStation 3 Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
+                                            ui.label(egui::RichText::new("God of War: Ascension ve God of War III için PlayStation 3 emülatörü.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
+                                            ui.add_space(12.0);
+                                            Self::render_group_card(ui, Some("RPCS3 DURUMU"), |ui| {
+                                                match &cache.rpcs3 {
+                                                    crate::dependency_manager::DependencyStatus::Ready(path) => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
+                                                            ui.label(egui::RichText::new(path).color(theme.white));
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
+                                                            ui.label(egui::RichText::new("Sistemde RPCS3 bulunamadı. Kurabilir veya hazır çalıştırıcı seçebilirsiniz.").color(theme.white));
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let btn = egui::Button::new(egui::RichText::new(&emu_install_label).color(Color32::WHITE).font(egui::FontId::proportional(12.5)).strong())
+                                                    .fill(act_fill).stroke(act_stroke).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(240.0, 36.0));
+                                                if ui.add_enabled(!is_task_active, btn).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::InstallOrDownload(6);
+                                                }
+                                                if !crate::platform::is_windows() {
+                                                    if ui.add(egui::Button::new(egui::RichText::new("📋 Terminal Komutları").color(theme.ps_cyan)).fill(Color32::from_rgb(24, 34, 52)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(165.0, 36.0))).clicked() {
+                                                        audio.play_confirm();
+                                                        *out_req_action = RequirementsHubAction::ShowInstallCommands(6);
+                                                    }
+                                                }
+                                                if ui.add(egui::Button::new(egui::RichText::new(picker_label).color(Color32::WHITE).strong()).fill(Color32::from_rgb(36, 62, 110)).stroke(Stroke::new(1.0, theme.ps_cyan)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(210.0, 36.0))).clicked() {
+                                                    audio.play_confirm();
+                                                    *out_req_action = RequirementsHubAction::PickCustomBinary(6);
+                                                }
+                                                if has_custom && ui.add(egui::Button::new(egui::RichText::new("🗑️ Özel Yolu Sıfırla").color(Color32::from_rgb(255, 130, 130))).fill(Color32::from_rgb(50, 20, 24)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(150.0, 36.0))).clicked() {
+                                                    audio.play_back();
+                                                    *out_req_action = RequirementsHubAction::ResetCustomBinary(6);
+                                                }
                                             });
                                         }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 ÖNBELLEK BOŞ:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new(format!("{} shader mevcut, paket indirilmesi önerilir.", cache.shader_count)).color(theme.white));
-                                            });
-                                        }
+                                        _ => {}
+                                    }
+
+                                    if is_task_active {
+                                        ui.add_space(16.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("⏳ {} indiriliyor / kuruluyor... Lütfen bekleyin.", active_task_name))
+                                                    .color(Color32::from_rgb(0, 215, 255))
+                                                    .strong(),
+                                            );
+                                        });
+                                    } else if let Some((msg, is_err)) = status_msg {
+                                        ui.add_space(14.0);
+                                        let col = if *is_err { Color32::from_rgb(255, 110, 115) } else { Color32::from_rgb(100, 245, 175) };
+                                        ui.label(egui::RichText::new(format!("🔔 {}", msg)).color(col).font(egui::FontId::proportional(12.5)));
                                     }
                                 });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  ⬇ Shader Paketini İndir ve Çıkart ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(280.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            6 => {
-                                // RPCS3
-                                ui.heading(egui::RichText::new("⚡ RPCS3 — PlayStation 3 Emülasyon Motoru").color(theme.white).font(egui::FontId::proportional(16.0)));
-                                ui.label(egui::RichText::new("God of War: Ascension ve God of War III için PlayStation 3 emülatörü.").color(Color32::from_rgb(160, 170, 190)).font(egui::FontId::proportional(12.0)));
-                                ui.add_space(14.0);
-
-                                Self::render_group_card(ui, Some("RPCS3 DURUMU"), |ui| {
-                                    match &cache.rpcs3 {
-                                        crate::dependency_manager::DependencyStatus::Ready(path) => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟢 KURULU VE HAZIR:").color(Color32::from_rgb(0, 230, 140)).strong());
-                                                ui.label(egui::RichText::new(path).color(theme.white));
-                                            });
-                                        }
-                                        _ => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("🟡 EKSİK:").color(Color32::from_rgb(255, 180, 0)).strong());
-                                                ui.label(egui::RichText::new("Sistemde RPCS3 bulunamadı.").color(theme.white));
-                                            });
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(format!("  🌐 Resmi RPCS3 İndirme Sayfası & Kurulum ({})  ", glyphs.confirm_icon))
-                                            .color(Color32::WHITE)
-                                            .font(egui::FontId::proportional(13.0))
-                                            .strong(),
-                                    )
-                                    .fill(act_fill)
-                                    .stroke(act_stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(260.0, 36.0));
-
-                                    if ui.add_enabled(!is_task_active, btn).clicked() {
-                                        audio.play_confirm();
-                                        *clicked_action = true;
-                                    }
-                                });
-                            }
-                            _ => {}
-                        }
-
-                        if is_task_active {
-                            ui.add_space(18.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(format!("⏳ {} indiriliyor / kuruluyor... Lütfen bekleyin.", active_task_name))
-                                        .color(Color32::from_rgb(0, 215, 255))
-                                        .strong(),
-                                );
-                            });
-                        }
-                    });
+                        });
                 });
             }
         }

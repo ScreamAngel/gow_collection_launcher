@@ -63,6 +63,9 @@ impl ShaderSplashOverlay {
         }
 
         let screen_rect = ui.max_rect();
+        ui.ctx().request_repaint();
+        // Absorb pointer clicks/scrolls so underlying dashboard widgets cannot be clicked through splash
+        let _ = ui.interact(screen_rect, ui.id().with("shader_splash_blocker"), egui::Sense::click_and_drag());
         let painter = ui.painter();
         let elapsed = state.start_time.elapsed().as_secs_f32();
 

@@ -26,8 +26,9 @@ impl ModsConfig {
     pub fn load(base_dir: &Path) -> Self {
         let path = Self::config_path(base_dir);
         let mut cfg = Self::default();
+        let loaded_from_file = path.is_file();
 
-        if path.is_file() {
+        if loaded_from_file {
             if let Ok(text) = fs::read_to_string(&path) {
                 if let Ok(parsed) = serde_json::from_str::<ModsConfig>(&text) {
                     cfg = parsed;
@@ -35,25 +36,27 @@ impl ModsConfig {
             }
         }
 
-        // Also cross-check launcher_config.json to ensure full synchronization
-        let l_cfg = if base_dir.join("launcher_config.json").is_file() {
-            base_dir.join("launcher_config.json")
-        } else if let Some(p) = base_dir.parent() {
-            p.join("launcher_config.json")
-        } else {
-            PathBuf::new()
-        };
+        // Cross-check launcher_config.json only when mods_config.json does not yet exist
+        let mut l_cfg_candidates = vec![base_dir.join("launcher_config.json"), base_dir.join("gow3-linux/launcher_config.json")];
+        if let Some(p) = base_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            l_cfg_candidates.push(p.join("launcher_config.json"));
+            l_cfg_candidates.push(p.join("gow3-linux/launcher_config.json"));
+        }
 
-        if l_cfg.is_file() {
-            if let Ok(text) = fs::read_to_string(&l_cfg) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(arr) = val.get("disabled_mods").and_then(|v| v.as_array()) {
-                        let l_disabled: Vec<String> = arr.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect();
-                        // If mods_config was empty, adopt launcher_config's disabled list
-                        if cfg.disabled.is_empty() && !l_disabled.is_empty() {
-                            cfg.disabled = l_disabled;
+        if !loaded_from_file {
+            for l_cfg in &l_cfg_candidates {
+                if l_cfg.is_file() {
+                    if let Ok(text) = fs::read_to_string(l_cfg) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if let Some(arr) = val.get("disabled_mods").and_then(|v| v.as_array()) {
+                                let l_disabled: Vec<String> = arr.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect();
+                                if !l_disabled.is_empty() {
+                                    cfg.disabled = l_disabled;
+                                }
+                            }
                         }
                     }
+                    break;
                 }
             }
         }
@@ -71,10 +74,14 @@ impl ModsConfig {
         fs::write(&path, text).map_err(|e| e.to_string())?;
 
         // Synchronize launcher_config.json's disabled_mods so gow3-launcher never overwrites with stale values
-        let l_cfg_candidates = [
+        let mut l_cfg_candidates = vec![
             base_dir.join("launcher_config.json"),
-            base_dir.parent().map(|p| p.join("launcher_config.json")).unwrap_or_default(),
+            base_dir.join("gow3-linux/launcher_config.json"),
         ];
+        if let Some(p) = base_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            l_cfg_candidates.push(p.join("launcher_config.json"));
+            l_cfg_candidates.push(p.join("gow3-linux/launcher_config.json"));
+        }
         for l_cfg in &l_cfg_candidates {
             if l_cfg.is_file() {
                 if let Ok(content) = fs::read_to_string(l_cfg) {
@@ -92,14 +99,24 @@ impl ModsConfig {
     }
 
     fn config_path(base_dir: &Path) -> PathBuf {
-        let p = base_dir.join("mods_config.json");
-        if p.is_file() {
-            p
-        } else if let Some(parent) = base_dir.parent() {
-            parent.join("mods_config.json")
-        } else {
-            p
+        let mut candidates = vec![
+            base_dir.join("mods_config.json"),
+            base_dir.join("gow3-linux/mods_config.json"),
+        ];
+        if let Some(parent) = base_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            candidates.push(parent.join("mods_config.json"));
+            candidates.push(parent.join("gow3-linux/mods_config.json"));
         }
+        for c in &candidates {
+            if c.is_file() {
+                return c.clone();
+            }
+        }
+        let mods_dir = resolve_mods_dir(base_dir);
+        if let Some(p) = mods_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            return p.join("mods_config.json");
+        }
+        base_dir.join("mods_config.json")
     }
 }
 

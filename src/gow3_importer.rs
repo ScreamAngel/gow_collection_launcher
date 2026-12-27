@@ -41,15 +41,15 @@ impl Gow3Importer {
             candidates.push(cfg_dir.join("shadPS4"));
         }
 
-        // Deduplicate and filter existing dirs
+        let self_canon = base_dir.canonicalize().unwrap_or_else(|_| base_dir.to_path_buf());
         let mut unique = Vec::new();
         for c in candidates {
             if c.is_dir() {
                 if let Ok(canonical) = c.canonicalize() {
-                    if !unique.contains(&canonical) && canonical != base_dir {
+                    if !unique.contains(&canonical) && canonical != self_canon {
                         unique.push(canonical);
                     }
-                } else if !unique.contains(&c) && c != base_dir {
+                } else if !unique.contains(&c) && c != self_canon {
                     unique.push(c);
                 }
             }
@@ -170,19 +170,21 @@ impl Gow3Importer {
 
     /// Recursively copies a directory tree and returns the count of files copied
     pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<usize, String> {
-        let _ = fs::create_dir_all(dst);
+        fs::create_dir_all(dst).map_err(|e| format!("Klasör oluşturulamadı ({}): {}", dst.display(), e))?;
         let mut count = 0;
-        if let Ok(entries) = fs::read_dir(src) {
-            for entry in entries.flatten() {
-                let src_path = entry.path();
-                let dst_path = dst.join(entry.file_name());
-                if src_path.is_dir() {
-                    count += Self::copy_dir_all(&src_path, &dst_path)?;
-                } else if src_path.is_file() {
-                    if fs::copy(&src_path, &dst_path).is_ok() {
-                        count += 1;
-                    }
-                }
+        let entries = fs::read_dir(src).map_err(|e| format!("Klasör okunamadı ({}): {}", src.display(), e))?;
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            if fs::symlink_metadata(&src_path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                continue;
+            }
+            let dst_path = dst.join(entry.file_name());
+            if src_path.is_dir() {
+                count += Self::copy_dir_all(&src_path, &dst_path)?;
+            } else if src_path.is_file() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|e| format!("Dosya kopyalanamadı ({} -> {}): {}", src_path.display(), dst_path.display(), e))?;
+                count += 1;
             }
         }
         Ok(count)
@@ -217,8 +219,7 @@ impl Gow3Importer {
                 let backup_dir = target_user
                     .join("savedata_backups")
                     .join(format!("backup_pre_import_{}", now));
-                let _ = fs::create_dir_all(&backup_dir);
-                let _ = Self::copy_dir_all(&target_savedata, &backup_dir);
+                Self::copy_dir_all(&target_savedata, &backup_dir)?;
                 crate::log_info!("Mevcut kayıtlar güvenlik amacıyla yedeklendi: {}", backup_dir.display());
             }
         }
@@ -262,7 +263,9 @@ impl Gow3Importer {
                 }
                 #[cfg(windows)]
                 {
-                    let _ = std::os::windows::fs::symlink_dir(&target_cache, &cusa1623);
+                    if std::os::windows::fs::symlink_dir(&target_cache, &cusa1623).is_err() {
+                        let _ = Self::copy_dir_all(&target_cache, &cusa1623);
+                    }
                 }
             }
         }

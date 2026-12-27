@@ -1,12 +1,13 @@
-# God of War Collection — PlayStation® 4 Hub Launcher
+# God of War Collection — PlayStation® 4 Hub Launcher (`v0.5`)
 
 **God of War Collection** is a universal launcher designed with inspiration from the PlayStation 4 Dashboard (Orbis OS Dynamic Menu) interface, offering a modern, fast, and console-like experience that brings together all the games in the legendary God of War series under one roof.
 
 ---
 
-   [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-orange.svg)](https://kernel.org)                                                                        
-   [![Launcher](https://img.shields.io/badge/Launcher-Rust%20%2F%20egui-blue.svg)](https://www.rust-lang.org)                                                                            
-   [![Vulkan](https://img.shields.io/badge/Graphics-Vulkan%201.3-red.svg)](https://www.vulkan.org)   
+   [![Version](https://img.shields.io/badge/Version-v0.5.0-00a8ff.svg)](https://github.com/ScreamAngel/gow_collection_launcher/releases)
+   [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-orange.svg)](https://kernel.org)
+   [![Launcher](https://img.shields.io/badge/Launcher-Rust%20%2F%20egui-blue.svg)](https://www.rust-lang.org)
+   [![Vulkan](https://img.shields.io/badge/Graphics-Vulkan%201.3-red.svg)](https://www.vulkan.org)
 
 
    
@@ -39,37 +40,36 @@
 
 
 
-## ✨ PS4 Dashboard Experience and Features
+## ✨ PS4 Dashboard Experience and Features (`v0.5`)
 
-1. **Live Dynamic Background:**
-   * A 1080p high-resolution cinematic background from the selected game is displayed on the screen.
-   * PlayStation-exclusive soft top and bottom vignettes and a blue ambient wave.
-2. **PS4 Dynamic Game Carousel (Carousel Shelf):**
-   * Game covers smoothly scroll across a horizontal display.
-   * The selected game **zooms in** and shines with a white and neon blue PlayStation highlight frame.
-   * Each cover features a platform badge (`PS4`, `PS3`, `PS2`, `PSP`).
-3. **Top Function Bar:**
-   * PlayStation logo & God of War Spartan crest.
-   * Kratos circular profile avatar, username (`ScreamAngel`), online status indicator.
-   * Trophy summary, live digital clock, and volume on/off controls.
-4. **Iconic PS4 Action Buttons:**
-   * **[ ✕ START ]**: Launches the selected game in full-screen mode in the emulator with a single press or by pressing Enter.
-   * **[ ⬡ GOW3 ADVANCED LAUNCHER ]**: When God of War 3 is selected, opens the user’s current 6-tabbed GOW3 Launcher (Mod Manager, Shader Compiler, Tuner, Discord RPC) with a single click!
-   * **[ △ SETTINGS / CONFIGURATION ]**: Select the game’s ISO/ROM path, choose an emulator, and adjust parameters.
-   * **[ ℹ STORY ]**: A summary panel detailing Kratos’s epic journey, his quest for revenge, and his enemies in that game.
-   * **[ 🏆 TROPHIES ]**: PlayStation Platinum, Gold, and Silver trophies specific to that game, along with achievement descriptions.
-
+1. **PS4-Style Startup Sequence & Live Dynamic Background:**
+   * Optional PlayStation cold-boot intro sequence (`SCREAMANGEL` brand reveal, open-source/MIT & copyright notice, smooth black-to-blue wave transition, and crystalline startup chime). Can be toggled off anytime in **Launcher Settings**.
+   * Smooth, GPU UV-interpolated dynamic backgrounds with per-game 1080p wallpapers, procedural PS4 silk ribbons, and floating PlayStation symbols.
+   * **Background & Theme Studio + 16:9 Image Crop Pop-up:** Customize colors, toggle wave & PS-symbol effects separately for System and Requirements backgrounds, or upload custom wallpaper images with an interactive 16:9 pan/zoom region selector and live preview — controllable via mouse, keyboard, and gamepad.
+2. **PS4 Dynamic Carousel & System Utility Cards:**
+   * **System Cards:** *Check for Updates*, *BIOS & Firmware Hub* (PCSX2 BIOS + PS3 PUP firmware installer / Virtual VSH), *Launcher Settings* (display mode, monitor-locked Hz selector, audio, sort order, controller prompts, startup intro, and theme customization), and *Requirements Hub* (smart emulator/engine detection, custom binary selector, and shader packages).
+   * **Sorting & Game Launch Choreography:** Sort games by **Release Year**, **Story Order**, or **Last Played**. Launching a game triggers a PS4-style shrink/pop glow animation, clean wallpaper hold, and a slide-in Force Close button.
+   * **Strict Per-Game Validation & In-RAM Game Music:** Prevents mismatched ISOs/folders per slot and extracts & normalizes each game's original menu music directly in RAM without creating copyrightable files on disk.
+3. **Top Function Bar & Profile Drawer:**
+   * PlayStation logo, custom/Kratos circular avatar, real-time Trophy Showcase, live clock, and active input indicator (Auto / PlayStation / Xbox / Keyboard).
+4. **Full Split-View Game Hub (Per-Game Integration):**
+   * **PCSX2 (`GOW 1 & 2`):** Internal resolution, renderer, aspect ratio, FXAA, widescreen patches, Memory Card slot manager, and HD texture packs.
+   * **PPSSPP (`Chains of Olympus & Ghost of Sparta`):** Rendering resolution, Vulkan/OpenGL, key remapping (`controls.ini`), and HD texture packs.
+   * **God of War III Remastered (`PS4`):** Resolution, target FPS, frame pacing, async readbacks, save & shader importer, live trophy toasts, and mod manager.
+   * **God of War: Ascension (`PS3`):** `PARAM.SFO` inspection, persistent RPCS3 directory linking, `config_*.yml` & `patch_config.yml` tuning (60 FPS, MLAA), and official Sony Update XML / `.pkg` installer.
 
 ---
 
 ## 🕹 Controls
 
-| Action | Keyboard Keys | Gamepad / PS Controller |
-| :--- | :---: | :---: |
-| **Switch Game** | `←` / `→` or `A` / `D` | D-Pad Left / Right |
-| **Start Game** | `Enter` or `Space` | `✕` (Cross / A) |
-| **Open Settings** | `S` or `Tab` | `△` (Triangle / Y) |
-| **Back / Exit** | `Escape` | `◯` (Circle / B) |
+| Action | Keyboard Keys | Gamepad / PS / Xbox Controller |
+| :--- | :---: | :--- |
+| **Switch Card** | `←` / `→` or `A` / `D` | D-Pad / Analog Left / Right |
+| **Launch / Confirm** | `Enter` or `Space` | `✕` / `A` |
+| **Open Game / Settings Hub** | `↓` or `S` | D-Pad / Analog Down |
+| **Open Top Profile Drawer** | `↑` or `W` | D-Pad / Analog Up |
+| **Sort Games** | On-screen Button / `Tab` | `□` / `X` (Secondary) |
+| **Back / Exit Prompt** | `Escape` | `◯` / `B` |
 
 ---
 

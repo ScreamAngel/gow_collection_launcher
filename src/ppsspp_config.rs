@@ -567,26 +567,31 @@ impl PpssppConfig {
 
         let backend_str = match self.graphics_backend {
             0 => "0 (OPENGL)",
-            1 => "1 (DIRECT3D11)",
+            1 => "1 (DIRECT3D9)",
+            2 => "2 (DIRECT3D11)",
             _ => "3 (VULKAN)",
         };
 
-        Self::replace_ini_key(&mut ini_content, "Graphics", "GraphicsBackend", backend_str);
-        Self::replace_ini_key(&mut ini_content, "Graphics", "InternalResolution", &self.internal_resolution.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "FullScreen", if self.fullscreen { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "VerticalSync", if self.vsync { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "LowLatencyPresent", if self.low_latency_present { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "AnisotropyLevel", &self.anisotropy_level.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "TextureFiltering", &self.texture_filtering.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "ReplaceTextures", if self.replace_textures { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "SaveNewTextures", if self.save_new_textures { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "TexScalingLevel", &self.tex_scaling_level.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "TexScalingType", &self.tex_scaling_type.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "TexDeposterize", if self.tex_deposterize { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "FrameSkip", &self.frame_skip.to_string());
-        Self::replace_ini_key(&mut ini_content, "Graphics", "AutoFrameSkip", if self.auto_frame_skip { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "ShaderCache", if self.shader_cache { "True" } else { "False" });
-        Self::replace_ini_key(&mut ini_content, "Graphics", "DisplayCropTo16x9", if self.display_crop_16_9 { "True" } else { "False" });
+        let patch_graphics_ini = |target_ini: &mut String| {
+            Self::replace_ini_key(target_ini, "Graphics", "GraphicsBackend", backend_str);
+            Self::replace_ini_key(target_ini, "Graphics", "InternalResolution", &self.internal_resolution.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "FullScreen", if self.fullscreen { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "VerticalSync", if self.vsync { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "LowLatencyPresent", if self.low_latency_present { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "AnisotropyLevel", &self.anisotropy_level.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "TextureFiltering", &self.texture_filtering.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "ReplaceTextures", if self.replace_textures { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "SaveNewTextures", if self.save_new_textures { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "TexScalingLevel", &self.tex_scaling_level.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "TexScalingType", &self.tex_scaling_type.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "TexDeposterize", if self.tex_deposterize { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "FrameSkip", &self.frame_skip.to_string());
+            Self::replace_ini_key(target_ini, "Graphics", "AutoFrameSkip", if self.auto_frame_skip { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "ShaderCache", if self.shader_cache { "True" } else { "False" });
+            Self::replace_ini_key(target_ini, "Graphics", "DisplayCropTo16x9", if self.display_crop_16_9 { "True" } else { "False" });
+        };
+
+        patch_graphics_ini(&mut ini_content);
 
         fs::write(&ini_path, &ini_content)
             .map_err(|e| format!("ppsspp.ini yazılamadı: {}", e))?;
@@ -599,35 +604,45 @@ impl PpssppConfig {
             String::new()
         };
 
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Up", &self.controls.up);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Down", &self.controls.down);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Left", &self.controls.left);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Right", &self.controls.right);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Triangle", &self.controls.triangle);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Square", &self.controls.square);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Circle", &self.controls.circle);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Cross", &self.controls.cross);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "L", &self.controls.l);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "R", &self.controls.r);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Start", &self.controls.start);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "Select", &self.controls.select);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "An.Up", &self.controls.an_up);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "An.Down", &self.controls.an_down);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "An.Left", &self.controls.an_left);
-        Self::replace_ini_key(&mut ctrl_content, "ControlMapping", "An.Right", &self.controls.an_right);
+        let patch_controls_ini = |target_ctrl: &mut String| {
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Up", &self.controls.up);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Down", &self.controls.down);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Left", &self.controls.left);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Right", &self.controls.right);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Triangle", &self.controls.triangle);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Square", &self.controls.square);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Circle", &self.controls.circle);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Cross", &self.controls.cross);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "L", &self.controls.l);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "R", &self.controls.r);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Start", &self.controls.start);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "Select", &self.controls.select);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "An.Up", &self.controls.an_up);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "An.Down", &self.controls.an_down);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "An.Left", &self.controls.an_left);
+            Self::replace_ini_key(target_ctrl, "ControlMapping", "An.Right", &self.controls.an_right);
+        };
+
+        patch_controls_ini(&mut ctrl_content);
 
         fs::write(&ctrl_path, &ctrl_content)
             .map_err(|e| format!("controls.ini yazılamadı: {}", e))?;
 
-        // 3. If game-specific ini exists, also synchronize it
-        if let Some(serial) = Self::get_serial_for_game(game_id) {
+        // 3. If game-specific ini exists across any regional serial, patch only matching keys without wiping overrides
+        for serial in Self::get_all_serials_for_game(game_id) {
             let game_ini = system_dir.join(format!("{}_ppsspp.ini", serial));
             if game_ini.is_file() {
-                let _ = fs::write(&game_ini, &ini_content);
+                if let Ok(mut g_ini) = fs::read_to_string(&game_ini) {
+                    patch_graphics_ini(&mut g_ini);
+                    let _ = fs::write(&game_ini, g_ini);
+                }
             }
             let game_ctrl = system_dir.join(format!("{}_controls.ini", serial));
             if game_ctrl.is_file() {
-                let _ = fs::write(&game_ctrl, &ctrl_content);
+                if let Ok(mut g_ctrl) = fs::read_to_string(&game_ctrl) {
+                    patch_controls_ini(&mut g_ctrl);
+                    let _ = fs::write(&game_ctrl, g_ctrl);
+                }
             }
         }
 

@@ -58,9 +58,21 @@ fn main() -> eframe::Result<()> {
         .with_title("God of War Collection")
         .with_min_inner_size([1024.0, 576.0])
         .with_resizable(true)
-        .with_decorations(!is_fullscreen)
-        .with_maximized(is_fullscreen)
         .with_fullscreen(is_fullscreen);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        viewport = viewport
+            .with_decorations(!is_fullscreen)
+            .with_maximized(is_fullscreen);
+    }
+
+    #[cfg(target_os = "windows")]
+    if !is_fullscreen {
+        viewport = viewport
+            .with_decorations(true)
+            .with_maximized(false);
+    }
 
     if !is_fullscreen {
         viewport = viewport.with_inner_size([1280.0, 720.0]);

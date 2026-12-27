@@ -475,8 +475,8 @@ impl Gow3Config {
         let candidate_dirs = [
             base_dir.to_path_buf(),
             base_dir.join(".."),
+            base_dir.join("gow3-linux"),
             base_dir.join("../gow3-linux"),
-            PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux"),
         ];
 
         for dir in &candidate_dirs {
@@ -762,28 +762,44 @@ impl Gow3Config {
     }
 
     fn replace_ini_key(content: &mut String, key: &str, val: &str) {
-        let pattern = format!("{}=", key);
-        if let Some(pos) = content.find(&pattern) {
-            if let Some(end) = content[pos..].find('\n') {
-                let prefix = &content[..pos];
-                let suffix = &content[pos + end..];
-                *content = format!("{}{}{}{}", prefix, pattern, val, suffix);
-                return;
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        for line in lines.iter_mut() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+                continue;
             }
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim() == key {
+                    *line = format!("{}={}", key, val);
+                    *content = lines.join("\n");
+                    if !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    return;
+                }
+            }
+        }
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
         }
         content.push_str(&format!("{}={}\n", key, val));
     }
 
     fn replace_or_insert_env(content: &mut String, var_name: &str, value: &str) {
-        let pattern_quote = format!("export {}=\"", var_name);
-        let pattern_noquote = format!("export {}=", var_name);
-
-        let match_idx = content.find(&pattern_quote).or_else(|| content.find(&pattern_noquote));
-        if let Some(idx) = match_idx {
-            if let Some(end) = content[idx..].find('\n') {
-                let prefix = &content[..idx];
-                let suffix = &content[idx + end..];
-                *content = format!("{}export {}=\"{}\"{}", prefix, var_name, value, suffix);
+        let prefix_export = format!("export {}=", var_name);
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        for line in lines.iter_mut() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with(&prefix_export) {
+                let indent = &line[..line.len() - trimmed.len()];
+                *line = format!("{}export {}=\"{}\"", indent, var_name, value);
+                *content = lines.join("\n");
+                if !content.ends_with('\n') {
+                    content.push('\n');
+                }
                 return;
             }
         }
@@ -792,6 +808,9 @@ impl Gow3Config {
         if let Some(idx) = content.find("exec ") {
             content.insert_str(idx, &insertion);
         } else {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
             content.push_str(&insertion);
         }
     }

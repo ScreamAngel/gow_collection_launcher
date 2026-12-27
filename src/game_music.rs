@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -38,6 +39,9 @@ pub struct GameMusicLoader {
     pending: HashSet<String>,
     tx: Sender<MusicDecodeResult>,
     rx: Receiver<MusicDecodeResult>,
+    #[allow(dead_code)]
+    ffmpeg_bootstrapping: Arc<AtomicBool>,
+    ffmpeg_ready_signal: Arc<AtomicBool>,
 }
 
 impl GameMusicLoader {
@@ -48,6 +52,8 @@ impl GameMusicLoader {
             pending: HashSet::new(),
             tx,
             rx,
+            ffmpeg_bootstrapping: Arc::new(AtomicBool::new(false)),
+            ffmpeg_ready_signal: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -97,11 +103,27 @@ impl GameMusicLoader {
                 }
             }
 
-            // Fallback: check sibling CUSA01715 next to GOW Hub
+            // Fallback: check local & sibling CUSA01715 directories next to GOW Hub
+            for cusa_cand in [
+                base_dir.join("CUSA01715"),
+                base_dir.join("games/CUSA01715"),
+                base_dir.join("gow3-linux/CUSA01715"),
+            ] {
+                if find_ps4_snd0(&cusa_cand).is_some() {
+                    return Some(cusa_cand);
+                }
+            }
             if let Some(parent) = base_dir.parent() {
-                let cusa = parent.join("CUSA01715");
-                if find_ps4_snd0(&cusa).is_some() {
-                    return Some(cusa);
+                for sub in ["CUSA01715", "gow3-linux/CUSA01715"] {
+                    let cusa = parent.join(sub);
+                    if find_ps4_snd0(&cusa).is_some() {
+                        return Some(cusa);
+                    }
+                }
+            }
+            if let Some(cfg_dir) = read_gow3_game_dir_from_launcher_dir(base_dir) {
+                if find_ps4_snd0(&cfg_dir).is_some() {
+                    return Some(cfg_dir);
                 }
             }
             return None;
@@ -147,6 +169,11 @@ impl GameMusicLoader {
         }
 
         self.pending.insert(key.clone());
+        #[cfg(windows)]
+        if platform != Platform::PS2 && find_ffmpeg_binary(base_dir).is_none() {
+            self.ensure_windows_ffmpeg_async(base_dir);
+        }
+
         let tx = self.tx.clone();
         let gid = game_id.to_string();
         let src = source_path.to_path_buf();
@@ -165,11 +192,83 @@ impl GameMusicLoader {
         None
     }
 
+    #[cfg(windows)]
+    fn ensure_windows_ffmpeg_async(&self, base_dir: &Path) {
+        if self.ffmpeg_bootstrapping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let base = base_dir.to_path_buf();
+        let ready_sig = self.ffmpeg_ready_signal.clone();
+        let boot_flag = self.ffmpeg_bootstrapping.clone();
+        std::thread::spawn(move || {
+            let ff_dir = base.join(".runtime/ffmpeg");
+            let temp_zip = ff_dir.join("ffmpeg_dl.zip");
+            let temp_ex = ff_dir.join("extract");
+            let _ = fs::create_dir_all(&temp_ex);
+
+            let url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+            crate::log_info!("[GameMusic] Windows için taşınabilir ffmpeg.exe indiriliyor (ATRAC3+/ATRAC9 desteği)...");
+
+            let Some(zip_str) = temp_zip.to_str() else {
+                boot_flag.store(false, Ordering::SeqCst);
+                let _ = fs::remove_dir_all(&temp_ex);
+                return;
+            };
+            let Some(ex_str) = temp_ex.to_str() else {
+                boot_flag.store(false, Ordering::SeqCst);
+                let _ = fs::remove_dir_all(&temp_ex);
+                return;
+            };
+
+            let mut curl_cmd = Command::new("curl");
+            crate::platform::hide_console_window(&mut curl_cmd);
+            let ok = curl_cmd
+                .args(["-fsSL", "--connect-timeout", "25", url, "-o", zip_str])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            let mut installed = false;
+            if ok && temp_zip.is_file() {
+                let mut tar_cmd = Command::new("tar");
+                crate::platform::hide_console_window(&mut tar_cmd);
+                let _ = tar_cmd
+                    .args(["-xf", zip_str, "-C", ex_str])
+                    .status();
+
+                if let Some(found_ff) = find_file_recursive(&temp_ex, "ffmpeg.exe") {
+                    let final_bin = ff_dir.join("ffmpeg.exe");
+                    if fs::copy(&found_ff, &final_bin).is_ok() {
+                        crate::log_info!("[GameMusic] Windows ffmpeg.exe başarıyla kuruldu: {}", final_bin.display());
+                        ready_sig.store(true, Ordering::SeqCst);
+                        installed = true;
+                    }
+                }
+            }
+            if !installed {
+                // Allow retry later if download/extract/copy failed
+                boot_flag.store(false, Ordering::SeqCst);
+            }
+
+            let _ = fs::remove_file(&temp_zip);
+            let _ = fs::remove_dir_all(&temp_ex);
+        });
+    }
+
     /// Removes any cached entries for `game_id` (e.g. when the user changes a game's ISO/folder path).
     pub fn invalidate_game(&mut self, game_id: &str) {
         let prefix = format!("{}|", game_id);
         self.cache.retain(|k, _| !k.starts_with(&prefix));
         self.pending.retain(|k| !k.starts_with(&prefix));
+    }
+
+    /// Purges failed (`None`) cache entries once portable `ffmpeg.exe` finishes installing and returns `true`.
+    pub fn poll_ffmpeg_ready(&mut self) -> bool {
+        if self.ffmpeg_ready_signal.swap(false, Ordering::SeqCst) {
+            self.cache.retain(|_, v| v.is_some());
+            return true;
+        }
+        false
     }
 
     /// Drains finished background decodes into the in-memory cache and returns them.
@@ -232,6 +331,44 @@ fn find_ps3_snd0_dir(path: &Path) -> Option<PathBuf> {
             None => break,
         };
     }
+    // Check 1 folder deeper if parent container folder was selected
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let sub = entry.path();
+                if sub.is_dir() {
+                    if let Some(ps3_game) = find_child_ci(&sub, "PS3_GAME").filter(|p| p.is_dir()) {
+                        if let Some(snd) = find_child_ci(&ps3_game, "SND0.AT3").filter(|p| p.is_file()) {
+                            return Some(snd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case(filename))
+                    .unwrap_or(false)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -270,10 +407,19 @@ pub fn extract_and_decode_in_memory(
 ) -> Option<Vec<u8>> {
     match platform {
         Platform::PSP => {
-            let raw = if source_path.is_file() {
-                read_iso9660_file(source_path, &["PSP_GAME", "SND0.AT3"])?
+            let is_disc_img = source_path.is_file()
+                && source_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("cso"))
+                    .unwrap_or(false);
+            let raw = if is_disc_img {
+                crate::scanner::read_disc_image_file(source_path, &["PSP_GAME", "SND0.AT3"])
+                    .or_else(|| read_iso9660_file(source_path, &["PSP_GAME", "SND0.AT3"]))?
             } else {
-                let p = find_psp_snd0_dir(source_path)?;
+                let p = find_psp_snd0_dir(source_path)
+                    .or_else(|| source_path.parent().and_then(find_psp_snd0_dir))
+                    .or_else(|| source_path.parent().and_then(|p| p.parent()).and_then(find_psp_snd0_dir))?;
                 fs::read(p).ok()?
             };
             let wav = decode_via_ffmpeg_pipe(&raw, base_dir)?;
@@ -291,7 +437,8 @@ pub fn extract_and_decode_in_memory(
                     .map(|e| e.eq_ignore_ascii_case("iso"))
                     .unwrap_or(false)
             {
-                read_iso9660_file(source_path, &["PS3_GAME", "SND0.AT3"])?
+                crate::scanner::read_disc_image_file(source_path, &["PS3_GAME", "SND0.AT3"])
+                    .or_else(|| read_iso9660_file(source_path, &["PS3_GAME", "SND0.AT3"]))?
             } else {
                 let p = find_ps3_snd0_dir(source_path)?;
                 fs::read(p).ok()?
@@ -837,7 +984,32 @@ fn normalize_pcm_s16le(pcm: &[u8]) -> Vec<u8> {
 /// Wraps raw signed 16-bit little-endian PCM bytes with a standard 44-byte RIFF/WAVE header in RAM
 /// after applying clip-free loudness normalization.
 pub fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let normalized = normalize_pcm_s16le(pcm);
+    let mut normalized = normalize_pcm_s16le(pcm);
+    // Apply smooth 35ms edge fades on the loop seam so 120s truncated loops never click/pop
+    let ch = (channels as usize).max(1);
+    let fade_frames = ((sample_rate as usize * 35) / 1000).min(normalized.len() / (2 * ch) / 4);
+    if fade_frames > 1 {
+        let total_frames = normalized.len() / (2 * ch);
+        for frame in 0..fade_frames {
+            let gain = (frame as f32) / (fade_frames as f32);
+            for c in 0..ch {
+                let idx = (frame * ch + c) * 2;
+                let s = i16::from_le_bytes([normalized[idx], normalized[idx + 1]]) as f32;
+                let out = (s * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                let b = out.to_le_bytes();
+                normalized[idx] = b[0];
+                normalized[idx + 1] = b[1];
+
+                let tail_frame = total_frames - 1 - frame;
+                let tidx = (tail_frame * ch + c) * 2;
+                let ts = i16::from_le_bytes([normalized[tidx], normalized[tidx + 1]]) as f32;
+                let tout = (ts * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                let tb = tout.to_le_bytes();
+                normalized[tidx] = tb[0];
+                normalized[tidx + 1] = tb[1];
+            }
+        }
+    }
     let bits_per_sample: u16 = 16;
     let byte_rate: u32 = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
     let block_align: u16 = channels * (bits_per_sample / 8);

@@ -80,6 +80,10 @@ pub struct GameItem {
     pub title: &'static str,
     pub subtitle: &'static str,
     pub release_year: &'static str,
+    /// Numeric release key (`YYYYMM`) used by "Çıkış Yılı" sorting.
+    pub release_order: u32,
+    /// Canonical Greek saga chronological order (1..=6) used by "Hikaye Yolu" sorting.
+    pub story_order: u8,
     pub developer: &'static str,
     pub platform: Platform,
     #[allow(dead_code)]
@@ -91,6 +95,29 @@ pub struct GameItem {
 }
 
 impl GameItem {
+    pub fn sorted_catalog(
+        mode: crate::config::GameSortMode,
+        stats: &std::collections::HashMap<String, crate::config::PerGamePlayStats>,
+    ) -> Vec<GameItem> {
+        let mut list = Self::get_catalog();
+        match mode {
+            crate::config::GameSortMode::ReleaseYear => {
+                list.sort_by_key(|g| g.release_order);
+            }
+            crate::config::GameSortMode::StoryOrder => {
+                list.sort_by_key(|g| g.story_order);
+            }
+            crate::config::GameSortMode::LastPlayed => {
+                list.sort_by(|a, b| {
+                    let ta = stats.get(a.id).map(|s| s.last_played_at).unwrap_or(0);
+                    let tb = stats.get(b.id).map(|s| s.last_played_at).unwrap_or(0);
+                    tb.cmp(&ta).then_with(|| a.release_order.cmp(&b.release_order))
+                });
+            }
+        }
+        list
+    }
+
     pub fn get_catalog() -> Vec<GameItem> {
         vec![
             GameItem {
@@ -98,6 +125,8 @@ impl GameItem {
                 title: "God of War",
                 subtitle: "Karanlık Bir Geçmiş, Tanrıların İhaneti ve Ares'in Sonu",
                 release_year: "2005",
+                release_order: 200503,
+                story_order: 3,
                 developer: "Santa Monica Studio",
                 platform: Platform::PS2,
                 cover_rel_path: "assets/covers/gow1_cover.png",
@@ -131,6 +160,8 @@ impl GameItem {
                 title: "God of War II",
                 subtitle: "Kader İpliklerini Yeniden Ören Savaş Tanrısı",
                 release_year: "2007",
+                release_order: 200703,
+                story_order: 5,
                 developer: "Santa Monica Studio",
                 platform: Platform::PS2,
                 cover_rel_path: "assets/covers/gow2_cover.png",
@@ -164,6 +195,8 @@ impl GameItem {
                 title: "God of War: Chains of Olympus",
                 subtitle: "Güneşin Kayboluşu ve Kratos'un En Acı Fedakarlığı",
                 release_year: "2008",
+                release_order: 200803,
+                story_order: 2,
                 developer: "Ready at Dawn / Santa Monica",
                 platform: Platform::PSP,
                 cover_rel_path: "assets/covers/gow_coo_cover.png",
@@ -197,6 +230,8 @@ impl GameItem {
                 title: "God of War III Remastered",
                 subtitle: "Sonunda Sadece Kaos Kalacak — Olimpos'un Çöküşü",
                 release_year: "2010 / 2015",
+                release_order: 201003,
+                story_order: 6,
                 developer: "Santa Monica Studio",
                 platform: Platform::PS4,
                 cover_rel_path: "assets/covers/gow3_cover.png",
@@ -230,6 +265,8 @@ impl GameItem {
                 title: "God of War: Ghost of Sparta",
                 subtitle: "Kayıp Kardeş Deimos ve Ölüm Tanrısı Thanatos",
                 release_year: "2010",
+                release_order: 201011,
+                story_order: 4,
                 developer: "Ready at Dawn / Santa Monica",
                 platform: Platform::PSP,
                 cover_rel_path: "assets/covers/gow_gos_cover.png",
@@ -263,6 +300,8 @@ impl GameItem {
                 title: "God of War: Ascension",
                 subtitle: "Kratos'un Ares'e Ettiği Kan Yemini ve Furia'ların Gazabı",
                 release_year: "2013",
+                release_order: 201303,
+                story_order: 1,
                 developer: "Santa Monica Studio",
                 platform: Platform::PS3,
                 cover_rel_path: "assets/covers/gow_a_cover.png",
@@ -324,7 +363,7 @@ impl GameItem {
                     let cfg_p = PathBuf::from(&config.game_path);
                     if !cfg_p.as_os_str().is_empty() && cfg_p.is_file() {
                         let file_name = cfg_p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
-                        if file_name.contains("gow3") || file_name.ends_with(".exe") {
+                        if file_name.contains("gow3-launcher") {
                             target_bin = Some(cfg_p);
                         }
                     }
@@ -338,24 +377,32 @@ impl GameItem {
                 }
             };
 
-            // If game_path points to an EBOOT.BIN or CUSA01715 directory, ensure launcher_config.json knows about it
+            // If game_path points to an EBOOT.BIN or CUSA01715 directory (never gow3-launcher itself!), sync launcher_config.json
             if !config.game_path.is_empty() {
                 let g_path = Path::new(&config.game_path);
-                let game_dir = if g_path.is_file() {
-                    g_path.parent()
-                } else {
-                    Some(g_path)
-                };
+                let is_launcher_file = g_path.is_file()
+                    && g_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_lowercase().contains("gow3-launcher"))
+                        .unwrap_or(false);
+                if !is_launcher_file {
+                    let game_dir = if g_path.is_file() {
+                        g_path.parent()
+                    } else {
+                        Some(g_path)
+                    };
 
-                if let (Some(g_dir), Some(l_parent)) = (game_dir, target_bin.parent()) {
-                    let cfg_path = l_parent.join("launcher_config.json");
-                    if cfg_path.is_file() {
-                        if let Ok(content) = std::fs::read_to_string(&cfg_path) {
-                            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&content) {
-                                let dir_str = g_dir.to_string_lossy().to_string();
-                                if val.get("game_dir").and_then(|v| v.as_str()) != Some(&dir_str) {
-                                    val["game_dir"] = serde_json::Value::String(dir_str);
-                                    let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&val).unwrap_or_default());
+                    if let (Some(g_dir), Some(l_parent)) = (game_dir, target_bin.parent()) {
+                        let cfg_path = l_parent.join("launcher_config.json");
+                        if cfg_path.is_file() {
+                            if let Ok(content) = std::fs::read_to_string(&cfg_path) {
+                                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&content) {
+                                    let dir_str = g_dir.to_string_lossy().to_string();
+                                    if val.get("game_dir").and_then(|v| v.as_str()) != Some(&dir_str) {
+                                        val["game_dir"] = serde_json::Value::String(dir_str);
+                                        let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&val).unwrap_or_default());
+                                    }
                                 }
                             }
                         }
@@ -399,7 +446,7 @@ impl GameItem {
         }
 
         let emu: String = if !config.emulator_bin.is_empty()
-            && (Path::new(&config.emulator_bin).exists() || which_binary(&config.emulator_bin))
+            && (Path::new(&config.emulator_bin).is_file() || which_binary(&config.emulator_bin))
         {
             config.emulator_bin.clone()
         } else {
@@ -424,16 +471,18 @@ impl GameItem {
             Command::new(&emu)
         };
 
-        // Custom args
-        let args = config.custom_args.split_whitespace();
-        for arg in args {
-            if arg != "--" {
+        // Custom args (match standalone "--" token rather than substring like "--fullscreen")
+        let mut has_double_dash = false;
+        for arg in config.custom_args.split_whitespace() {
+            if arg == "--" {
+                has_double_dash = true;
+            } else {
                 cmd.arg(arg);
             }
         }
 
-        // For PCSX2, if "--" separator was specified
-        if config.custom_args.contains("--") {
+        // For PCSX2, if standalone "--" separator was specified
+        if has_double_dash {
             cmd.arg("--");
         }
 
@@ -470,14 +519,25 @@ impl GameItem {
 
     /// Open GOW3 Advanced Launcher GUI
     pub fn open_gow3_advanced_launcher(base_dir: &Path, config: &GameConfig) -> Result<(), String> {
+        let is_launcher_file = |p: &Path| -> bool {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| {
+                        let low = s.to_lowercase();
+                        low.contains("gow3-launcher")
+                    })
+                    .unwrap_or(false)
+        };
+
         let target_bin = if !config.emulator_bin.is_empty() && Path::new(&config.emulator_bin).is_file() {
             PathBuf::from(&config.emulator_bin)
-        } else if !config.game_path.is_empty() && Path::new(&config.game_path).is_file() {
-            PathBuf::from(&config.game_path)
         } else if let Some(found) = crate::platform::find_gow3_launcher_binary(base_dir) {
             found
+        } else if !config.game_path.is_empty() && is_launcher_file(Path::new(&config.game_path)) {
+            PathBuf::from(&config.game_path)
         } else {
-            return Err("God of War III Launcher bulunamadı.".into());
+            return Err("God of War III Launcher (gow3-launcher) bulunamadı.".into());
         };
 
         let mut cmd = Command::new(&target_bin);

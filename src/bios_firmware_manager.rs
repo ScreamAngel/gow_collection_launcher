@@ -32,7 +32,11 @@ impl BiosFirmwareManager {
     // ----------------------------------------------------
 
     pub fn get_pcsx2_ini_path() -> Option<PathBuf> {
-        let pcsx2_dir = crate::platform::locate_pcsx2_config_dir()?;
+        Self::get_pcsx2_ini_path_with_custom(None)
+    }
+
+    pub fn get_pcsx2_ini_path_with_custom(custom_bin: Option<&str>) -> Option<PathBuf> {
+        let pcsx2_dir = crate::platform::locate_pcsx2_config_dir_with_custom(custom_bin)?;
         let candidates = [
             pcsx2_dir.join("inis/PCSX2.ini"),
             pcsx2_dir.join("PCSX2.ini"),
@@ -45,6 +49,74 @@ impl BiosFirmwareManager {
         }
 
         Some(pcsx2_dir.join("inis/PCSX2.ini"))
+    }
+
+    fn ensure_pcsx2_ini_content(ini_path: &Path) -> Result<String, String> {
+        if ini_path.is_file() {
+            fs::read_to_string(ini_path).map_err(|e| format!("PCSX2.ini okunamadı: {}", e))
+        } else {
+            if let Some(parent) = ini_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("PCSX2 ini klasörü oluşturulamadı: {}", e))?;
+            }
+            Ok("[Folders]\n\n[Filenames]\n\n[EmuCore]\n".to_string())
+        }
+    }
+
+    fn upsert_ini_section_key(content: &str, target_section: &str, key_prefixes: &[&str], key_name: &str, value: &str) -> String {
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        let header = format!("[{}]", target_section);
+        let mut section_start: Option<usize> = None;
+        let mut section_end = lines.len();
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if section_start.is_some() {
+                    section_end = idx;
+                    break;
+                }
+                if trimmed == header {
+                    section_start = Some(idx);
+                }
+            }
+        }
+
+        let new_line = if value.is_empty() {
+            format!("{} =", key_name)
+        } else {
+            format!("{} = {}", key_name, value)
+        };
+
+        if let Some(start) = section_start {
+            for idx in (start + 1)..section_end {
+                let trimmed = lines[idx].trim();
+                if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some((k, _)) = trimmed.split_once('=') {
+                    let kt = k.trim();
+                    if key_prefixes.iter().any(|p| kt.eq_ignore_ascii_case(p)) {
+                        lines[idx] = new_line;
+                        let mut out = lines.join("\n");
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        return out;
+                    }
+                }
+            }
+            lines.insert(section_end, new_line);
+        } else {
+            lines.push(header);
+            lines.push(new_line);
+        }
+
+        let mut out = lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out
     }
 
     pub fn find_default_pcsx2_bios_dir() -> Option<PathBuf> {
@@ -119,58 +191,21 @@ impl BiosFirmwareManager {
     }
 
     pub fn set_pcsx2_bios_dir(new_dir: &Path) -> Result<(), String> {
-        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2.ini bulunamadı")?;
-        if !ini_path.is_file() {
-            return Err("PCSX2.ini mevcut değil".into());
-        }
+        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2 dizini bulunamadı")?;
+        let mut content = Self::ensure_pcsx2_ini_content(&ini_path)?;
 
-        let content = fs::read_to_string(&ini_path).map_err(|e| format!("PCSX2.ini okunamadı: {}", e))?;
-        let mut new_lines = Vec::new();
-        let mut in_folders = false;
-        let mut in_filenames = false;
-        let mut replaced = false;
-
-        // Check if currently active bios file exists in new_dir
         let active_bios = Self::get_active_bios_name();
         let active_exists_in_new_dir = active_bios
             .as_ref()
             .map(|f| new_dir.join(f).is_file())
             .unwrap_or(false);
 
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_folders = trimmed == "[Folders]";
-                in_filenames = trimmed == "[Filenames]";
-                new_lines.push(line.to_string());
-                continue;
-            }
-
-            if in_folders && trimmed.starts_with("Bios =") {
-                new_lines.push(format!("Bios = {}", new_dir.to_string_lossy()));
-                replaced = true;
-                continue;
-            }
-
-            // If active BIOS file is not in the new directory, clear it so stale BIOS isn't active
-            if in_filenames && (trimmed.starts_with("BIOS =") || trimmed.starts_with("Bios =")) {
-                if active_exists_in_new_dir {
-                    new_lines.push(line.to_string());
-                } else {
-                    new_lines.push("BIOS =".to_string());
-                }
-                continue;
-            }
-
-            new_lines.push(line.to_string());
+        content = Self::upsert_ini_section_key(&content, "Folders", &["Bios"], "Bios", &new_dir.to_string_lossy());
+        if !active_exists_in_new_dir {
+            content = Self::upsert_ini_section_key(&content, "Filenames", &["BIOS", "Bios"], "BIOS", "");
         }
 
-        if !replaced {
-            new_lines.push("\n[Folders]".to_string());
-            new_lines.push(format!("Bios = {}", new_dir.to_string_lossy()));
-        }
-
-        fs::write(&ini_path, new_lines.join("\n")).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
+        fs::write(&ini_path, content).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
         Ok(())
     }
 
@@ -191,7 +226,10 @@ impl BiosFirmwareManager {
             .map(|s| s.to_lowercase())
             .unwrap_or_default();
 
-        if ext != "bin" && ext != "rom0" && ext != "rom1" && ext != "gz" && ext != "zip" {
+        if ext == "zip" || ext == "gz" {
+            return Err("Sıkıştırılmış BIOS arşivini (.zip/.gz) önce çıkartıp içindeki .bin / .rom0 / .rom1 dosyasını seçin.".into());
+        }
+        if ext != "bin" && ext != "rom0" && ext != "rom1" {
             return Err("Geçersiz BIOS dosya formatı. Desteklenen uzantılar: .bin, .rom0, .rom1".into());
         }
 
@@ -201,7 +239,13 @@ impl BiosFirmwareManager {
         }
 
         let dest_path = target_dir.join(&file_name);
-        fs::copy(src_path, &dest_path).map_err(|e| format!("BIOS dosyası kopyalanamadı: {}", e))?;
+        let same_file = match (fs::canonicalize(src_path), fs::canonicalize(&dest_path)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => dest_path.exists() && src_path == dest_path,
+        };
+        if !same_file {
+            fs::copy(src_path, &dest_path).map_err(|e| format!("BIOS dosyası kopyalanamadı: {}", e))?;
+        }
 
         // Automatically set as active BIOS in PCSX2.ini
         Self::set_active_bios(&file_name)?;
@@ -292,39 +336,10 @@ impl BiosFirmwareManager {
     }
 
     pub fn set_active_bios(filename: &str) -> Result<(), String> {
-        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2.ini dosyası bulunamadı")?;
-        if !ini_path.is_file() {
-            return Err("PCSX2.ini dosyası mevcut değil".into());
-        }
-
-        let content = fs::read_to_string(&ini_path).map_err(|e| format!("PCSX2.ini okunamadı: {}", e))?;
-        let mut new_lines = Vec::new();
-        let mut in_filenames = false;
-        let mut replaced = false;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_filenames = trimmed == "[Filenames]";
-                new_lines.push(line.to_string());
-                continue;
-            }
-
-            if in_filenames && (trimmed.starts_with("BIOS =") || trimmed.starts_with("Bios =")) {
-                new_lines.push(format!("BIOS = {}", filename));
-                replaced = true;
-                continue;
-            }
-
-            new_lines.push(line.to_string());
-        }
-
-        if !replaced {
-            new_lines.push("\n[Filenames]".to_string());
-            new_lines.push(format!("BIOS = {}", filename));
-        }
-
-        fs::write(&ini_path, new_lines.join("\n")).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
+        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2.ini dizini bulunamadı")?;
+        let mut content = Self::ensure_pcsx2_ini_content(&ini_path)?;
+        content = Self::upsert_ini_section_key(&content, "Filenames", &["BIOS", "Bios"], "BIOS", filename);
+        fs::write(&ini_path, content).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
         Ok(())
     }
 
@@ -348,47 +363,17 @@ impl BiosFirmwareManager {
     }
 
     pub fn set_fast_boot(enabled: bool) -> Result<(), String> {
-        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2.ini bulunamadı")?;
-        if !ini_path.is_file() {
-            return Err("PCSX2.ini mevcut değil".into());
-        }
-
-        let content = fs::read_to_string(&ini_path).map_err(|e| format!("PCSX2.ini okunamadı: {}", e))?;
-        let mut new_lines = Vec::new();
-        let mut in_emucore = false;
-        let mut replaced = false;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_emucore = trimmed == "[EmuCore]";
-                new_lines.push(line.to_string());
-                continue;
-            }
-
-            if in_emucore && trimmed.starts_with("EnableFastBoot =") {
-                new_lines.push(format!("EnableFastBoot = {}", enabled));
-                replaced = true;
-                continue;
-            }
-
-            new_lines.push(line.to_string());
-        }
-
-        if !replaced {
-            new_lines.push("\n[EmuCore]".to_string());
-            new_lines.push(format!("EnableFastBoot = {}", enabled));
-        }
-
-        fs::write(&ini_path, new_lines.join("\n")).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
+        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2 dizini bulunamadı")?;
+        let mut content = Self::ensure_pcsx2_ini_content(&ini_path)?;
+        let val = if enabled { "true" } else { "false" };
+        content = Self::upsert_ini_section_key(&content, "EmuCore", &["EnableFastBoot"], "EnableFastBoot", val);
+        fs::write(&ini_path, content).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
         Ok(())
     }
 
     pub fn apply_speedhack_profile(profile: Pcsx2SpeedProfile) -> Result<(), String> {
-        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2.ini bulunamadı")?;
-        if !ini_path.is_file() {
-            return Err("PCSX2.ini mevcut değil".into());
-        }
+        let ini_path = Self::get_pcsx2_ini_path().ok_or("PCSX2 dizini bulunamadı")?;
+        let mut content = Self::ensure_pcsx2_ini_content(&ini_path)?;
 
         let (ee_cycle_rate, ee_cycle_skip, vu_thread, vu1_instant, fast_cdvd) = match profile {
             Pcsx2SpeedProfile::SafeDefault => (0, 0, false, false, false),
@@ -396,58 +381,13 @@ impl BiosFirmwareManager {
             Pcsx2SpeedProfile::MaxPerformance => (1, 1, true, true, true),
         };
 
-        let content = fs::read_to_string(&ini_path).map_err(|e| format!("PCSX2.ini okunamadı: {}", e))?;
-        let mut new_lines = Vec::new();
-        let mut in_speedhacks = false;
-        let mut has_section = false;
+        content = Self::upsert_ini_section_key(&content, "EmuCore/Speedhacks", &["EECycleRate"], "EECycleRate", &ee_cycle_rate.to_string());
+        content = Self::upsert_ini_section_key(&content, "EmuCore/Speedhacks", &["EECycleSkip"], "EECycleSkip", &ee_cycle_skip.to_string());
+        content = Self::upsert_ini_section_key(&content, "EmuCore/Speedhacks", &["vuThread"], "vuThread", if vu_thread { "true" } else { "false" });
+        content = Self::upsert_ini_section_key(&content, "EmuCore/Speedhacks", &["vu1Instant"], "vu1Instant", if vu1_instant { "true" } else { "false" });
+        content = Self::upsert_ini_section_key(&content, "EmuCore/Speedhacks", &["fastCDVD"], "fastCDVD", if fast_cdvd { "true" } else { "false" });
 
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_speedhacks = trimmed == "[EmuCore/Speedhacks]";
-                if in_speedhacks {
-                    has_section = true;
-                }
-                new_lines.push(line.to_string());
-                continue;
-            }
-
-            if in_speedhacks {
-                if trimmed.starts_with("EECycleRate =") {
-                    new_lines.push(format!("EECycleRate = {}", ee_cycle_rate));
-                    continue;
-                }
-                if trimmed.starts_with("EECycleSkip =") {
-                    new_lines.push(format!("EECycleSkip = {}", ee_cycle_skip));
-                    continue;
-                }
-                if trimmed.starts_with("vuThread =") {
-                    new_lines.push(format!("vuThread = {}", vu_thread));
-                    continue;
-                }
-                if trimmed.starts_with("vu1Instant =") {
-                    new_lines.push(format!("vu1Instant = {}", vu1_instant));
-                    continue;
-                }
-                if trimmed.starts_with("fastCDVD =") {
-                    new_lines.push(format!("fastCDVD = {}", fast_cdvd));
-                    continue;
-                }
-            }
-
-            new_lines.push(line.to_string());
-        }
-
-        if !has_section {
-            new_lines.push("\n[EmuCore/Speedhacks]".to_string());
-            new_lines.push(format!("EECycleRate = {}", ee_cycle_rate));
-            new_lines.push(format!("EECycleSkip = {}", ee_cycle_skip));
-            new_lines.push(format!("vuThread = {}", vu_thread));
-            new_lines.push(format!("vu1Instant = {}", vu1_instant));
-            new_lines.push(format!("fastCDVD = {}", fast_cdvd));
-        }
-
-        fs::write(&ini_path, new_lines.join("\n")).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
+        fs::write(&ini_path, content).map_err(|e| format!("PCSX2.ini kaydedilemedi: {}", e))?;
         Ok(())
     }
 
@@ -471,11 +411,19 @@ impl BiosFirmwareManager {
                         if parts.len() >= 2 {
                             let ver_raw = parts[1].trim();
                             // e.g. "04.9000" -> "4.90"
-                            let ver_clean = ver_raw
-                                .trim_start_matches('0')
-                                .trim_end_matches('0')
-                                .trim_end_matches('.');
-                            let formatted = if ver_clean.is_empty() { "4.90".to_string() } else { ver_clean.to_string() };
+                            let formatted = if let Some((maj, min)) = ver_raw.split_once('.') {
+                                let maj_clean = maj.trim_start_matches('0');
+                                let maj_str = if maj_clean.is_empty() { "0" } else { maj_clean };
+                                let min_two: String = min.chars().take(2).collect();
+                                if min_two.is_empty() {
+                                    maj_str.to_string()
+                                } else {
+                                    format!("{}.{}", maj_str, min_two)
+                                }
+                            } else {
+                                ver_raw.trim_start_matches('0').to_string()
+                            };
+                            let formatted = if formatted.is_empty() { "4.90".to_string() } else { formatted };
                             return Ps3FirmwareInfo {
                                 is_installed: true,
                                 version_str: format!("v{}", formatted),
@@ -605,10 +553,40 @@ impl BiosFirmwareManager {
             }
 
             if let Ok(Some(status)) = child.try_wait() {
-                if status.success() {
-                    success = true;
-                } else {
-                    error_msg = format!("RPCS3 işlem çıkış kodu: {}", status);
+                // Re-scan logs after exit to catch errors written just before exit
+                for lp in &log_paths {
+                    let is_fresh = fs::metadata(lp)
+                        .and_then(|m| m.modified())
+                        .map(|mt| mt + std::time::Duration::from_secs(1) >= launch_time)
+                        .unwrap_or(false);
+                    if !is_fresh {
+                        continue;
+                    }
+                    if let Ok(log_content) = std::fs::read_to_string(lp) {
+                        if log_content.contains("Failed to install firmware")
+                            || log_content.contains("SIG: Thread terminated due to fatal error")
+                        {
+                            error_msg = "RPCS3 firmware kurulumunda hata tespit edildi.".into();
+                            break;
+                        }
+                        if log_content.contains("Successfully installed firmware")
+                            || log_content.contains("Firmware installed successfully")
+                            || log_content.contains("Firmware successfully installed")
+                            || log_content.contains("Installed firmware version")
+                        {
+                            success = true;
+                            break;
+                        }
+                    }
+                }
+                if error_msg.is_empty() && !success {
+                    if status.success() && Self::detect_ps3_firmware().is_installed {
+                        success = true;
+                    } else if status.success() {
+                        error_msg = "RPCS3 kapandı ancak firmware kurulumu doğrulanamadı.".into();
+                    } else {
+                        error_msg = format!("RPCS3 işlem çıkış kodu: {}", status);
+                    }
                 }
                 break;
             }
@@ -626,9 +604,17 @@ impl BiosFirmwareManager {
 
     /// Launches Virtual PS3 XMB / VSH environment
     pub fn launch_virtual_ps3_vsh() -> Result<std::process::Child, String> {
-        let rpcs3_dir = crate::platform::locate_rpcs3_config_dir();
+        Self::launch_virtual_ps3_vsh_with_bin(None)
+    }
+
+    pub fn launch_virtual_ps3_vsh_with_bin(rpcs3_bin_override: Option<&str>) -> Result<std::process::Child, String> {
+        let rpcs3_dir = crate::platform::locate_rpcs3_config_dir_with_custom(rpcs3_bin_override);
         let vsh_file = rpcs3_dir.join("dev_flash/vsh/module/vsh.self");
-        let rpcs3_bin = crate::platform::default_emulator_bin_str("rpcs3");
+        let rpcs3_bin = rpcs3_bin_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && (Path::new(s).is_file() || crate::platform::which_binary(s)))
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::platform::default_emulator_bin_str("rpcs3"));
 
         let mut cmd = Command::new(&rpcs3_bin);
         if vsh_file.is_file() {

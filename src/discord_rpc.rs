@@ -337,6 +337,12 @@ fn read_ipc_frame(stream: &mut DiscordIpcStream) -> Result<(u32, String), std::i
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
+    if len > 65_536 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Discord IPC frame exceeded 64KB limit",
+        ));
+    }
 
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload)?;
@@ -570,7 +576,14 @@ fn run_rpc_worker(rx: Receiver<RpcCommand>) {
                 if state_changed || last_sent_payload.as_deref() != Some(&activity_json) {
                     if send_ipc_frame(s, 1, &activity_json).is_ok() {
                         last_sent_payload = Some(activity_json);
-                        let _ = read_ipc_frame(s);
+                        #[cfg(unix)]
+                        if let Err(e) = read_ipc_frame(s) {
+                            if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut {
+                                stream = None;
+                                authenticated = false;
+                                last_sent_payload = None;
+                            }
+                        }
                     } else {
                         stream = None;
                         authenticated = false;
@@ -585,14 +598,25 @@ fn run_rpc_worker(rx: Receiver<RpcCommand>) {
 fn detect_chapter_from_log() -> Option<String> {
     let log_candidates = [
         PathBuf::from("gow3_log.txt"),
+        PathBuf::from("out/gow3_log.txt"),
+        PathBuf::from("gow3-linux/gow3_log.txt"),
         PathBuf::from("../gow3_log.txt"),
         PathBuf::from("../../gow3_log.txt"),
     ];
 
     for path in log_candidates {
         if path.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                for line in content.lines().rev().take(200) {
+            if let Ok(mut f) = std::fs::File::open(&path) {
+                use std::io::{Read, Seek, SeekFrom};
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                let tail_bytes = 32 * 1024_u64;
+                if len > tail_bytes {
+                    let _ = f.seek(SeekFrom::Start(len - tail_bytes));
+                }
+                let mut raw = Vec::new();
+                if f.read_to_end(&mut raw).is_ok() {
+                    let content = String::from_utf8_lossy(&raw);
+                    for line in content.lines().rev().take(200) {
                     if line.contains("WAD_STATS: WAD") || line.contains("/WAD/") || line.contains("LOAD_WAD") {
                         let upper = line.to_uppercase();
                         if upper.contains("POSEIDON") || upper.contains("OLYMP") {
@@ -617,6 +641,7 @@ fn detect_chapter_from_log() -> Option<String> {
                             return Some("Denge Zinciri (Chain of Balance)".to_string());
                         }
                     }
+                }
                 }
             }
         }

@@ -178,11 +178,9 @@ impl GamepadManager {
             for (_id, gamepad) in gilrs.gamepads() {
                 if gamepad.is_connected() {
                     let name = gamepad.name().to_string();
-                    let dev = Self::detect_device_type(&name);
                     self.connected_name = Some(name);
-                    if self.prompt_mode == ControllerPromptMode::Auto {
-                        self.active_device = dev;
-                    }
+                    // Only detect device type here when we have NO active device yet;
+                    // never overwrite Keyboard mode every frame while a controller stays plugged in.
                     return;
                 }
             }
@@ -199,6 +197,7 @@ impl GamepadManager {
             || lower.contains("ps4")
             || lower.contains("ps5")
             || lower.contains("ps3")
+            || lower == "wireless controller"
         {
             InputDeviceType::PlayStation
         } else {
@@ -227,6 +226,15 @@ impl GamepadManager {
         }
     }
 
+    /// Drain any queued gamepad events (called after game exit / focus return / boot intro)
+    pub fn flush_events(&mut self) {
+        if let Some(ref mut gilrs) = self.gilrs {
+            while gilrs.next_event().is_some() {}
+        }
+        self.held_action = None;
+        self.current_axis_dir = None;
+    }
+
     /// Poll events and extract discrete navigation actions with debounce and hold-to-repeat
     pub fn poll_actions(&mut self) -> Vec<GamepadNavAction> {
         let mut actions = Vec::new();
@@ -235,6 +243,7 @@ impl GamepadManager {
         };
 
         let now = Instant::now();
+        let mut disconnected_any = false;
 
         while let Some(Event { id, event, .. }) = gilrs.next_event() {
             let gamepad = gilrs.gamepad(id);
@@ -249,10 +258,9 @@ impl GamepadManager {
                 }
                 EventType::Disconnected => {
                     crate::log_info!("Gamepad bağlantısı kesildi: {}", name);
-                    self.connected_name = None;
-                    self.active_device = InputDeviceType::Keyboard;
                     self.held_action = None;
                     self.current_axis_dir = None;
+                    disconnected_any = true;
                 }
                 EventType::ButtonPressed(btn, _) => {
                     self.active_device = dev_type;
@@ -331,7 +339,7 @@ impl GamepadManager {
                             self.next_repeat = now + Duration::from_millis(320);
                             actions.push(dir);
                         }
-                    } else if (axis == Axis::LeftStickX || axis == Axis::DPadX) && val.abs() <= 0.35 {
+                    } else if (axis == Axis::LeftStickX || axis == Axis::DPadX) && val.abs() < 0.50 {
                         if self.current_axis_dir == Some(GamepadNavAction::Left)
                             || self.current_axis_dir == Some(GamepadNavAction::Right)
                         {
@@ -340,7 +348,7 @@ impl GamepadManager {
                             }
                             self.current_axis_dir = None;
                         }
-                    } else if (axis == Axis::LeftStickY || axis == Axis::DPadY) && val.abs() <= 0.35 {
+                    } else if (axis == Axis::LeftStickY || axis == Axis::DPadY) && val.abs() < 0.50 {
                         if self.current_axis_dir == Some(GamepadNavAction::Up)
                             || self.current_axis_dir == Some(GamepadNavAction::Down)
                         {
@@ -352,6 +360,13 @@ impl GamepadManager {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if disconnected_any {
+            self.refresh_connected();
+            if self.connected_name.is_none() {
+                self.active_device = InputDeviceType::Keyboard;
             }
         }
 

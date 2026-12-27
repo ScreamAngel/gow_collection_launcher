@@ -15,6 +15,7 @@ impl TextureStore {
         // 1. UI Icons
         store.load_texture(ctx, "update_card", &base_dir.join("assets/ui/update_card.png"));
         store.load_texture(ctx, "bios_card", &base_dir.join("assets/ui/bios_card.png"));
+        store.load_texture(ctx, "settings_card", &base_dir.join("assets/ui/settings_card.png"));
         store.load_texture(ctx, "requirements_card", &base_dir.join("assets/ui/requirements_card.png"));
         store.load_texture(ctx, "ps_logo", &base_dir.join("assets/ui/ps_logo.png"));
         store.load_texture(ctx, "kratos_avatar", &base_dir.join("assets/ui/kratos_avatar.png"));
@@ -105,6 +106,32 @@ impl TextureStore {
         } else {
             false
         }
+    }
+
+    pub fn reload_custom_bg(&mut self, ctx: &Context, bg_path: &Path) -> bool {
+        if let Some(tex) = Self::load_raw_texture(ctx, "custom_user_bg", bg_path) {
+            self.textures.insert("custom_user_bg".to_string(), tex);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_custom_bg(&mut self) {
+        self.textures.remove("custom_user_bg");
+    }
+
+    pub fn reload_custom_bg_preview(&mut self, ctx: &Context, bg_path: &Path) -> bool {
+        if let Some(tex) = Self::load_raw_texture(ctx, "custom_user_bg_preview", bg_path) {
+            self.textures.insert("custom_user_bg_preview".to_string(), tex);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_custom_bg_preview(&mut self) {
+        self.textures.remove("custom_user_bg_preview");
     }
 
     pub fn get(&self, key: &str) -> Option<&TextureHandle> {

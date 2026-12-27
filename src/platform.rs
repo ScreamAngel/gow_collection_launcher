@@ -136,6 +136,24 @@ pub fn cache_root_dir() -> PathBuf {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return (meta.permissions().mode() & 0o111) != 0;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Cross-platform executable lookup across PATH (handles `;` on Windows and `:` on Unix).
 pub fn which_binary_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
@@ -143,7 +161,8 @@ pub fn which_binary_path(name: &str) -> Option<PathBuf> {
     }
 
     let direct = Path::new(name);
-    if direct.is_file() {
+    let has_path_sep = name.contains('/') || name.contains('\\');
+    if has_path_sep && is_executable_file(direct) {
         return Some(direct.to_path_buf());
     }
 
@@ -168,7 +187,7 @@ pub fn which_binary_path(name: &str) -> Option<PathBuf> {
     };
 
     #[cfg(windows)]
-    {
+    if has_path_sep {
         for ext in &extensions {
             let candidate = PathBuf::from(format!("{}{}", name, ext));
             if candidate.is_file() {
@@ -191,7 +210,7 @@ pub fn which_binary_path(name: &str) -> Option<PathBuf> {
             #[cfg(not(windows))]
             {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -199,6 +218,30 @@ pub fn which_binary_path(name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Terminates a spawned process along with any wrapper/child descendants (e.g. `gamemoderun` or `gow3-launcher`).
+pub fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let mut tk = Command::new("taskkill");
+        hide_console_window(&mut tk);
+        let _ = tk.args(["/F", "/T", "/PID", &pid.to_string()]).output();
+    }
+    #[cfg(not(windows))]
+    {
+        if which_binary("pkill") {
+            let _ = Command::new("pkill").args(["-TERM", "-P", &pid.to_string()]).output();
+        }
+    }
+    let _ = child.kill();
+    #[cfg(not(windows))]
+    {
+        if which_binary("pkill") {
+            let _ = Command::new("pkill").args(["-KILL", "-P", &pid.to_string()]).output();
+        }
+    }
 }
 
 /// Returns true if a binary exists directly or on system PATH.
@@ -651,10 +694,23 @@ pub fn find_emulator_binary(emu_key: &str) -> Option<PathBuf> {
             _ => return None,
         };
 
+        let flatpak_id = match emu_key {
+            "pcsx2" => Some("net.pcsx2.PCSX2"),
+            "ppsspp" => Some("org.ppsspp.PPSSPP"),
+            "rpcs3" => Some("net.rpcs3.RPCS3"),
+            _ => None,
+        };
+
         for p in static_paths {
             let path = Path::new(p);
-            if path.is_file() {
+            if is_executable_file(path) {
                 return Some(path.to_path_buf());
+            }
+        }
+        if let (Some(home), Some(fid)) = (user_home_dir(), flatpak_id) {
+            let user_fp = home.join(".local/share/flatpak/exports/bin").join(fid);
+            if is_executable_file(&user_fp) {
+                return Some(user_fp);
             }
         }
         for name in bin_names {
@@ -714,9 +770,9 @@ pub fn find_gow3_launcher_binary(base_dir: &Path) -> Option<PathBuf> {
     {
         candidates.push(base_dir.join("../gow3-launcher"));
         candidates.push(base_dir.join("gow3-launcher"));
+        candidates.push(base_dir.join("gow3-linux/gow3-launcher"));
         candidates.push(base_dir.join("../gow3-linux/gow3-launcher"));
         candidates.push(base_dir.join("../gow3-launcher-v1.8.2/gow3-launcher"));
-        candidates.push(PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/gow3-launcher"));
     }
 
     candidates.into_iter().find(|p| p.is_file())
@@ -748,21 +804,23 @@ pub fn find_gow3_engine_binary(base_dir: &Path) -> Option<PathBuf> {
         candidates.push(base_dir.join("../bin/gow3-probe"));
         candidates.push(base_dir.join("gow3-probe"));
         candidates.push(base_dir.join("../gow3-probe"));
+        candidates.push(base_dir.join("gow3-linux/bin/gow3-probe"));
         candidates.push(base_dir.join("../gow3-linux/bin/gow3-probe"));
-        candidates.push(PathBuf::from("/home/screamangel/İndirilenler/GOW3 Emu Linux/bin/gow3-probe"));
+        if let Some(emu) = find_emulator_binary("shadps4") {
+            candidates.push(emu);
+        }
     }
 
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Resolves PCSX2 configuration directory across Linux and Windows (including portable installs).
-pub fn locate_pcsx2_config_dir() -> Option<PathBuf> {
+/// Resolves PCSX2 configuration directory across Linux and Windows (including custom portable installs).
+pub fn locate_pcsx2_config_dir_with_custom(custom_bin: Option<&str>) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
-        // Check portable PCSX2 directory next to detected executable
-        if let Some(exe) = find_emulator_binary("pcsx2") {
+        if let Some(exe) = custom_bin.filter(|s| !s.trim().is_empty()).map(PathBuf::from).or_else(|| find_emulator_binary("pcsx2")) {
             if let Some(parent) = exe.parent() {
                 if parent.join("portable.txt").is_file() || parent.join("inis").is_dir() {
                     candidates.push(parent.to_path_buf());
@@ -789,27 +847,36 @@ pub fn locate_pcsx2_config_dir() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
+        let _ = custom_bin;
         let home = user_home_dir()?;
         let standard_path = home.join(".config/PCSX2");
-        if standard_path.is_dir() {
+        let flatpak_path = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+        if standard_path.join("inis/PCSX2.ini").is_file() {
             return Some(standard_path);
         }
-        let flatpak_path = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
-        if flatpak_path.is_dir() {
+        if flatpak_path.join("inis/PCSX2.ini").is_file() || flatpak_path.is_dir() {
             return Some(flatpak_path);
+        }
+        if standard_path.is_dir() {
+            return Some(standard_path);
         }
         Some(standard_path)
     }
 }
 
+/// Resolves PCSX2 configuration directory across Linux and Windows (including portable installs).
+pub fn locate_pcsx2_config_dir() -> Option<PathBuf> {
+    locate_pcsx2_config_dir_with_custom(None)
+}
+
 /// Resolves PPSSPP configuration root (directory containing `PSP/SYSTEM/ppsspp.ini`) across Linux & Windows.
-pub fn locate_ppsspp_config_dir() -> Option<PathBuf> {
+pub fn locate_ppsspp_config_dir_with_custom(custom_bin: Option<&str>) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
         // Portable memstick folder next to PPSSPPWindows64.exe
-        if let Some(exe) = find_emulator_binary("ppsspp") {
+        if let Some(exe) = custom_bin.filter(|s| !s.trim().is_empty()).map(PathBuf::from).or_else(|| find_emulator_binary("ppsspp")) {
             if let Some(parent) = exe.parent() {
                 let memstick = parent.join("memstick");
                 if memstick.is_dir() {
@@ -834,27 +901,36 @@ pub fn locate_ppsspp_config_dir() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
+        let _ = custom_bin;
         let home = user_home_dir()?;
         let standard_path = home.join(".config/ppsspp");
-        if standard_path.is_dir() {
+        let flatpak_path = home.join(".var/app/org.ppsspp.PPSSPP/config/ppsspp");
+        if standard_path.join("PSP").is_dir() {
             return Some(standard_path);
         }
-        let flatpak_path = home.join(".var/app/org.ppsspp.PPSSPP/config/ppsspp");
-        if flatpak_path.is_dir() {
+        if flatpak_path.join("PSP").is_dir() || flatpak_path.is_dir() {
             return Some(flatpak_path);
+        }
+        if standard_path.is_dir() {
+            return Some(standard_path);
         }
         Some(standard_path)
     }
 }
 
+/// Resolves PPSSPP configuration root (directory containing `PSP/SYSTEM/ppsspp.ini`) across Linux & Windows.
+pub fn locate_ppsspp_config_dir() -> Option<PathBuf> {
+    locate_ppsspp_config_dir_with_custom(None)
+}
+
 /// Resolves RPCS3 root directory (containing `config.yml`, `custom_configs/`, `dev_flash/`, `dev_hdd0/`) across Linux & Windows.
-pub fn locate_rpcs3_config_dir() -> PathBuf {
+pub fn locate_rpcs3_config_dir_with_custom(custom_bin: Option<&str>) -> PathBuf {
     #[cfg(windows)]
     {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
         // On Windows, RPCS3 is commonly portable right next to rpcs3.exe!
-        if let Some(exe) = find_emulator_binary("rpcs3") {
+        if let Some(exe) = custom_bin.filter(|s| !s.trim().is_empty()).map(PathBuf::from).or_else(|| find_emulator_binary("rpcs3")) {
             if let Some(parent) = exe.parent() {
                 candidates.push(parent.to_path_buf());
             }
@@ -880,12 +956,21 @@ pub fn locate_rpcs3_config_dir() -> PathBuf {
 
     #[cfg(not(windows))]
     {
+        let _ = custom_bin;
         if let Some(home) = user_home_dir() {
             let std_dir = home.join(".config/rpcs3");
+            let flatpak_dir = home.join(".var/app/net.rpcs3.RPCS3/config/rpcs3");
+            let std_populated = std_dir.join("dev_flash").is_dir() || std_dir.join("config.yml").is_file() || std_dir.join("dev_hdd0").is_dir();
+            let fp_populated = flatpak_dir.join("dev_flash").is_dir() || flatpak_dir.join("config.yml").is_file() || flatpak_dir.join("dev_hdd0").is_dir();
+            if std_populated {
+                return std_dir;
+            }
+            if fp_populated {
+                return flatpak_dir;
+            }
             if std_dir.is_dir() {
                 return std_dir;
             }
-            let flatpak_dir = home.join(".var/app/net.rpcs3.RPCS3/config/rpcs3");
             if flatpak_dir.is_dir() {
                 return flatpak_dir;
             }
@@ -893,6 +978,11 @@ pub fn locate_rpcs3_config_dir() -> PathBuf {
         }
         std::env::temp_dir().join("rpcs3")
     }
+}
+
+/// Resolves RPCS3 root directory across Linux & Windows.
+pub fn locate_rpcs3_config_dir() -> PathBuf {
+    locate_rpcs3_config_dir_with_custom(None)
 }
 
 /// Resolves RPCS3 cache/log directory across Linux and Windows.
@@ -908,7 +998,17 @@ pub fn locate_rpcs3_cache_dir() -> PathBuf {
 
     #[cfg(not(windows))]
     {
-        cache_root_dir().join("rpcs3")
+        let std_cache = cache_root_dir().join("rpcs3");
+        if std_cache.join("RPCS3.log").is_file() || std_cache.is_dir() {
+            return std_cache;
+        }
+        if let Some(home) = user_home_dir() {
+            let flatpak_cache = home.join(".var/app/net.rpcs3.RPCS3/cache/rpcs3");
+            if flatpak_cache.join("RPCS3.log").is_file() || flatpak_cache.is_dir() {
+                return flatpak_cache;
+            }
+        }
+        std_cache
     }
 }
 

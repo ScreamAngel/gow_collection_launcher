@@ -14,6 +14,24 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub const SYSTEM_CARD_COUNT: usize = 4;
+
+/// Smoothly interpolates `current` toward `target` independently of frame rate (60..240+ Hz).
+#[inline]
+pub fn exp_smooth(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let alpha = 1.0 - (-rate * dt.max(0.0005)).exp();
+    current + (target - current) * alpha.clamp(0.0, 1.0)
+}
+
+pub enum UiDialogAction {
+    AvatarImage(PathBuf),
+    CustomBgImage(PathBuf),
+    Pcsx2BiosDir(PathBuf),
+    Pcsx2BiosImport(PathBuf),
+    Ps3PupFile(PathBuf),
+    Gow3ImportDir(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct BgFadeManager {
     pub displayed_index: usize,
@@ -35,11 +53,11 @@ impl BgFadeManager {
     }
 
     /// Maps carousel indices to their visual background group so cards sharing
-    /// the exact same background (0: Güncellemeleri Denetle, 1: BIOS & Firmware)
+    /// the exact same background (0: Güncellemeleri Denetle, 1: BIOS & Firmware, 2: Launcher Ayarları)
     /// switch seamlessly without fading to black.
     pub fn background_group(index: usize) -> usize {
         match index {
-            0 | 1 => 0,
+            0 | 1 | 2 => 0,
             other => other,
         }
     }
@@ -151,6 +169,86 @@ pub enum HubPathAction {
     ResetPath,
 }
 
+pub struct KeyboardNavRepeat {
+    pub left_next: Option<Instant>,
+    pub right_next: Option<Instant>,
+    pub up_next: Option<Instant>,
+    pub down_next: Option<Instant>,
+}
+
+impl KeyboardNavRepeat {
+    pub fn new() -> Self {
+        Self {
+            left_next: None,
+            right_next: None,
+            up_next: None,
+            down_next: None,
+        }
+    }
+
+    /// Fires once on initial key press (~310ms hold delay, then ~95ms smooth interval matching Gamepad speed).
+    pub fn poll_key_pair(ctx: &egui::Context, slot: &mut Option<Instant>, k1: egui::Key, k2: egui::Key) -> bool {
+        let down = ctx.input(|i| i.key_down(k1) || i.key_down(k2));
+        let fresh_press = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { key, pressed: true, repeat: false, .. }
+                        if *key == k1 || *key == k2
+                )
+            })
+        });
+
+        let now = Instant::now();
+        if fresh_press {
+            *slot = Some(now + std::time::Duration::from_millis(310));
+            return true;
+        }
+        if !down {
+            *slot = None;
+            return false;
+        }
+        match *slot {
+            None => {
+                // Key was already down prior to opening this context without a fresh press:
+                // arm hold timer instead of firing immediately across drawer boundaries!
+                *slot = Some(now + std::time::Duration::from_millis(310));
+                false
+            }
+            Some(next_at) if now >= next_at => {
+                *slot = Some(now + std::time::Duration::from_millis(95));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn poll_nav_vertical(&mut self, ctx: &egui::Context) -> i32 {
+        let up = Self::poll_key_pair(ctx, &mut self.up_next, egui::Key::ArrowUp, egui::Key::W);
+        let down = Self::poll_key_pair(ctx, &mut self.down_next, egui::Key::ArrowDown, egui::Key::S);
+        match (up, down) {
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn poll_nav_horizontal(&mut self, ctx: &egui::Context) -> i32 {
+        let left = Self::poll_key_pair(ctx, &mut self.left_next, egui::Key::ArrowLeft, egui::Key::A);
+        let right = Self::poll_key_pair(ctx, &mut self.right_next, egui::Key::ArrowRight, egui::Key::D);
+        match (left, right) {
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => 0,
+        }
+    }
+}
+
+pub enum CustomToolPickerResponse {
+    Selected { key: String, path: PathBuf },
+    Cancelled,
+}
+
 #[derive(Debug, Clone)]
 pub enum HubTaskProgress {
     Progress { percent: f32, msg: String },
@@ -180,6 +278,11 @@ pub struct LauncherHubApp {
     pub open_story: bool,
     pub open_trophies: bool,
     pub status_msg: Option<(String, bool)>,
+    pub status_msg_set_at: Option<Instant>,
+    pub last_seen_status_msg: Option<(String, bool)>,
+    pub popup_modal: Option<crate::ps4_ui::PopupModal>,
+    pub open_exit_confirm: bool,
+    pub exit_confirm_focus_yes: usize,
     pub should_exit: bool,
     pub initial_display_mode_applied: bool,
     pub pending_display_mode_sync: bool,
@@ -198,6 +301,21 @@ pub struct LauncherHubApp {
     pub anim_top_hub_progress: f32,
     pub top_hub_focus_idx: usize,
     pub top_hub_focus_col: usize,
+    pub top_hub_down_arm_guard: bool,
+    pub top_hub_up_arm_guard: bool,
+
+    // Dedicated Launcher Settings Drawer (Card 2) & Background Theme Preview Studio
+    pub launcher_settings_open: bool,
+    pub anim_launcher_settings_progress: f32,
+    pub launcher_settings_focus_idx: usize,
+    pub launcher_settings_focus_col: usize,
+    pub image_crop_modal: crate::ps4_ui::ImageCropModalState,
+    pub bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState,
+
+    pub last_frame_instant: Instant,
+    pub ui_dialog_tx: std::sync::mpsc::Sender<UiDialogAction>,
+    pub ui_dialog_rx: std::sync::mpsc::Receiver<UiDialogAction>,
+    pub kb_repeat: KeyboardNavRepeat,
     pub last_scroll_time: Instant,
 
     // PS4 Game Hub & Integrated Services
@@ -228,6 +346,10 @@ pub struct LauncherHubApp {
     pub requirements_focus_pane: HubFocusPane,
     pub dependency_tx: std::sync::mpsc::Sender<Result<String, String>>,
     pub dependency_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    pub pkg_guide_tx: std::sync::mpsc::Sender<crate::dependency_manager::PackageInstallOutcome>,
+    pub pkg_guide_rx: std::sync::mpsc::Receiver<crate::dependency_manager::PackageInstallOutcome>,
+    pub custom_tool_tx: std::sync::mpsc::Sender<CustomToolPickerResponse>,
+    pub custom_tool_rx: std::sync::mpsc::Receiver<CustomToolPickerResponse>,
     pub dependency_task_active: bool,
     pub dependency_task_name: String,
     pub requirements_cache: crate::dependency_manager::RequirementsStatusCache,
@@ -279,8 +401,8 @@ pub struct LauncherHubApp {
 
 impl LauncherHubApp {
     pub fn new(cc: &eframe::CreationContext<'_>, base_dir: PathBuf) -> Self {
-        let mut config = LauncherConfig::load(&base_dir);
-        let games = GameItem::get_catalog();
+        let config = LauncherConfig::load(&base_dir);
+        let games = GameItem::sorted_catalog(config.game_sort_mode, &config.per_game_stats);
         let mut textures = TextureStore::new(&cc.egui_ctx, &base_dir);
         if !config.user_avatar_path.is_empty() {
             let p = Path::new(&config.user_avatar_path);
@@ -288,19 +410,15 @@ impl LauncherHubApp {
                 textures.reload_avatar(&cc.egui_ctx, p);
             }
         }
+        if !config.background_theme.custom_image_path.trim().is_empty() {
+            let p = Path::new(&config.background_theme.custom_image_path);
+            if p.is_file() {
+                textures.reload_custom_bg(&cc.egui_ctx, p);
+            }
+        }
 
         // Ensure RPCS3 configuration is safe from excessive VRAM limits and corrupted cache
         crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
-
-        // Auto-heal gow_a game_path if moved
-        if let Some(cfg) = config.games.get_mut("gow_a") {
-            if !Path::new(&cfg.game_path).exists() {
-                let candidate = PathBuf::from("/home/screamangel/İndirilenler/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)");
-                if candidate.exists() {
-                    cfg.game_path = candidate.to_string_lossy().to_string();
-                }
-            }
-        }
 
         // Load God of War 3 external config for direct sync
         let (gow3_dir, gow3_cfg) = Gow3Config::locate_and_load(&base_dir);
@@ -340,7 +458,7 @@ impl LauncherHubApp {
             audio.play_calm_menu();
         }
 
-        let total_items = games.len() + 3; // Card 0: Güncelleme, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
+        let total_items = games.len() + SYSTEM_CARD_COUNT; // Card 0: Güncelleme, Card 1: BİOS & Firmware, Card 2: Gereksinimler, Card 3: Launcher Ayarları + Games
         // Start all cards uniform so the startup CardIntro grows all cards equally before popping the selected card!
         let current_card_scale = vec![0.90; total_items];
 
@@ -378,9 +496,12 @@ impl LauncherHubApp {
 
         let gamepad = crate::gamepad::GamepadManager::new(config.controller_prompt_mode);
         let (dependency_tx, dependency_rx) = std::sync::mpsc::channel();
+        let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
+        let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
         let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
+        let (ui_dialog_tx, ui_dialog_rx) = std::sync::mpsc::channel();
         let bios_open = std::env::var("OPEN_BIOS").is_ok() || (selected_index == 1 && std::env::var("OPEN_HUB").is_ok());
-        let req_open = std::env::var("OPEN_REQUIREMENTS").is_ok() || (selected_index == 2 && std::env::var("OPEN_HUB").is_ok());
+        let req_open = std::env::var("OPEN_REQUIREMENTS").is_ok() || (selected_index == 3 && std::env::var("OPEN_HUB").is_ok());
 
         let trophy_manager = std::sync::Arc::new(std::sync::Mutex::new(crate::trophy::TrophyManager::new(&base_dir)));
         let trophy_watcher = Some(crate::trophy::TrophyWatcherService::start(
@@ -399,6 +520,10 @@ impl LauncherHubApp {
         let gow_a_path = config.games.get("gow_a").map(|g| g.game_path.as_str()).unwrap_or("");
         let (ascension_sfo, ascension_rpcs3_cfg, ascension_patches) = Self::load_ascension_data(gow_a_path);
 
+        let mut requirements_cache = crate::dependency_manager::RequirementsStatusCache::new(&base_dir);
+        requirements_cache.refresh_with_custom(&base_dir, &config.custom_tool_bins);
+        let initial_bg_theme = config.background_theme.clone();
+
         let mut app = Self {
             base_dir: base_dir.clone(),
             config,
@@ -411,12 +536,12 @@ impl LauncherHubApp {
             theme: Ps4Theme::default(),
             audio,
             game_music: crate::game_music::GameMusicLoader::new(),
-            music_debounce_until: if selected_index >= 3 {
+            music_debounce_until: if selected_index >= SYSTEM_CARD_COUNT {
                 Some(Instant::now())
             } else {
                 None
             },
-            music_sync_needed: selected_index >= 3,
+            music_sync_needed: selected_index >= SYSTEM_CARD_COUNT,
             last_music_source_key: String::new(),
             textures,
             bg_fade,
@@ -425,6 +550,11 @@ impl LauncherHubApp {
             open_story: false,
             open_trophies: false,
             status_msg: None,
+            status_msg_set_at: None,
+            last_seen_status_msg: None,
+            popup_modal: None,
+            open_exit_confirm: false,
+            exit_confirm_focus_yes: 1,
             should_exit: false,
             start_time: Instant::now(),
             anim_scroll_x: 0.0,
@@ -433,6 +563,21 @@ impl LauncherHubApp {
             anim_top_hub_progress: if top_hub_open { 1.0 } else { 0.0 },
             top_hub_focus_idx: 0,
             top_hub_focus_col: 0,
+            top_hub_down_arm_guard: false,
+            top_hub_up_arm_guard: false,
+            launcher_settings_open: selected_index == 2 && std::env::var("OPEN_LAUNCHER_SETTINGS").is_ok(),
+            anim_launcher_settings_progress: if selected_index == 2 && std::env::var("OPEN_LAUNCHER_SETTINGS").is_ok() { 1.0 } else { 0.0 },
+            launcher_settings_focus_idx: 0,
+            launcher_settings_focus_col: 0,
+            image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
+            bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState {
+                draft: initial_bg_theme,
+                ..Default::default()
+            },
+            last_frame_instant: Instant::now(),
+            ui_dialog_tx,
+            ui_dialog_rx,
+            kb_repeat: KeyboardNavRepeat::new(),
             last_scroll_time: Instant::now(),
 
             hardware,
@@ -456,7 +601,7 @@ impl LauncherHubApp {
             game_transition: crate::ps4_ui::GameTransitionAnim::new(),
             startup_intro,
             import_in_progress: false,
-            import_source_path: crate::gow3_importer::Gow3Importer::get_best_source(&base_dir).map(|i| i.path),
+            import_source_path: None,
             import_rx: None,
             pending_launch_game: None,
 
@@ -468,9 +613,13 @@ impl LauncherHubApp {
             requirements_focus_pane: HubFocusPane::LeftTabs,
             dependency_tx,
             dependency_rx,
+            pkg_guide_tx,
+            pkg_guide_rx,
+            custom_tool_tx,
+            custom_tool_rx,
             dependency_task_active: false,
             dependency_task_name: String::new(),
-            requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
+            requirements_cache,
 
             trophy_manager,
             trophy_watcher,
@@ -515,18 +664,205 @@ impl LauncherHubApp {
         app
     }
 
+    pub fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+        let m = (msg.into(), is_err);
+        self.status_msg = Some(m.clone());
+        self.last_seen_status_msg = Some(m);
+        self.status_msg_set_at = Some(Instant::now());
+    }
+
+    pub fn show_popup(&mut self, popup: crate::ps4_ui::PopupModal) {
+        self.popup_modal = Some(popup);
+    }
+
+    pub fn is_pcsx2_installed(&self) -> bool {
+        crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "pcsx2").is_some()
+            || crate::platform::find_emulator_binary("pcsx2").is_some()
+    }
+
+    pub fn cycle_game_sort_mode(&mut self) {
+        let prev_game_id = if self.selected_index >= SYSTEM_CARD_COUNT {
+            self.games.get(self.selected_index - SYSTEM_CARD_COUNT).map(|g| g.id.to_string())
+        } else {
+            None
+        };
+        self.config.game_sort_mode = self.config.game_sort_mode.next();
+        self.games = GameItem::sorted_catalog(self.config.game_sort_mode, &self.config.per_game_stats);
+        if let Some(id) = prev_game_id {
+            if let Some(pos) = self.games.iter().position(|g| g.id == id) {
+                self.selected_index = pos + SYSTEM_CARD_COUNT;
+                self.bg_fade.set_target(self.selected_index);
+            }
+        }
+        let _ = self.config.save(&self.base_dir);
+        self.set_status(format!("Oyun sıralaması: {}", self.config.game_sort_mode.label()), false);
+    }
+
+    pub fn trigger_ui_dialog(&self, kind: &str) {
+        let tx = self.ui_dialog_tx.clone();
+        let kind = kind.to_string();
+        let pcsx2_dir = self.pcsx2_bios_dir.clone();
+        std::thread::spawn(move || match kind.as_str() {
+            "avatar" => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Resim Dosyaları", &["png", "jpg", "jpeg", "webp"])
+                    .set_title("Özel Profil Resmi Seç")
+                    .pick_file()
+                {
+                    let _ = tx.send(UiDialogAction::AvatarImage(file));
+                }
+            }
+            "custom_bg" => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Arka Plan Görseli", &["png", "jpg", "jpeg", "webp"])
+                    .set_title("Özel Arka Plan Görseli Seç")
+                    .pick_file()
+                {
+                    let _ = tx.send(UiDialogAction::CustomBgImage(file));
+                }
+            }
+            "bios_dir" => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("PCSX2 BIOS Klasörünü Seçin")
+                    .set_directory(&pcsx2_dir)
+                    .pick_folder()
+                {
+                    let _ = tx.send(UiDialogAction::Pcsx2BiosDir(folder));
+                }
+            }
+            "bios_import" => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("PCSX2 BIOS Dosyası Seçin (.bin, .rom0, .rom1)")
+                    .add_filter("PS2 BIOS Dumps", &["bin", "rom0", "rom1", "erom", "gz", "zip"])
+                    .pick_file()
+                {
+                    let _ = tx.send(UiDialogAction::Pcsx2BiosImport(file));
+                }
+            }
+            "ps3_pup" => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("PlayStation 3 Firmware / BIOS (.PUP) Seçin")
+                    .add_filter("PS3 Firmware (*.PUP)", &["PUP", "pup"])
+                    .pick_file()
+                {
+                    let _ = tx.send(UiDialogAction::Ps3PupFile(file));
+                }
+            }
+            "gow3_import" => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    let _ = tx.send(UiDialogAction::Gow3ImportDir(folder));
+                }
+            }
+            _ => {}
+        });
+    }
+
+    pub fn request_exit_flow(&mut self) {
+        if self.config.direct_exit_enabled {
+            self.should_exit = true;
+        } else {
+            self.top_hub_open = false;
+            self.launcher_settings_open = false;
+            self.open_exit_confirm = true;
+            self.exit_confirm_focus_yes = 1; // Safe default on "Hayır, Devam Et"
+        }
+    }
+
+    pub fn pick_custom_tool_binary(&mut self, item_idx: usize) {
+        let key = match item_idx {
+            0 => "pcsx2",
+            1 => "ppsspp",
+            2 => "gow3_launcher",
+            4 => "gow3_engine",
+            6 => "rpcs3",
+            _ => return,
+        }
+        .to_string();
+        let tx = self.custom_tool_tx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Çalıştırılabilir Dosya (.exe / Binary) Seçin");
+            if crate::platform::is_windows() {
+                dialog = dialog.add_filter("Çalıştırılabilir Dosyalar (*.exe)", &["exe", "EXE"]);
+            }
+            if let Some(path) = dialog.pick_file() {
+                let _ = tx.send(CustomToolPickerResponse::Selected { key, path });
+            } else {
+                let _ = tx.send(CustomToolPickerResponse::Cancelled);
+            }
+        });
+    }
+
+    pub fn apply_custom_tool_binary(&mut self, key: &str, path: &Path) {
+        let path_str = path.to_string_lossy().to_string();
+        self.config.custom_tool_bins.insert(key.to_string(), path_str.clone());
+        match key {
+            "pcsx2" => {
+                for gid in ["gow1", "gow2"] {
+                    self.config.games.entry(gid.to_string()).or_default().emulator_bin = path_str.clone();
+                }
+            }
+            "ppsspp" => {
+                for gid in ["gow_coo", "gow_gos"] {
+                    self.config.games.entry(gid.to_string()).or_default().emulator_bin = path_str.clone();
+                }
+            }
+            "rpcs3" => {
+                self.config.games.entry("gow_a".to_string()).or_default().emulator_bin = path_str.clone();
+            }
+            "gow3_launcher" => {
+                self.config.games.entry("gow3".to_string()).or_default().emulator_bin = path_str.clone();
+            }
+            _ => {}
+        }
+        let _ = self.config.save(&self.base_dir);
+        self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+        self.audio.play_confirm();
+        let msg = format!("Özel çalıştırıcı başarıyla tanımlandı:\n{}", path.display());
+        self.set_status("✓ Özel çalıştırıcı yolu kaydedildi.", false);
+        self.show_popup(crate::ps4_ui::PopupModal::success("Çalıştırıcı Tanımlandı", msg));
+    }
+
+    pub fn reset_custom_tool_binary(&mut self, item_idx: usize) {
+        let key = match item_idx {
+            0 => "pcsx2",
+            1 => "ppsspp",
+            2 => "gow3_launcher",
+            4 => "gow3_engine",
+            6 => "rpcs3",
+            _ => return,
+        };
+        self.config.custom_tool_bins.remove(key);
+        match key {
+            "pcsx2" => {
+                let def = crate::platform::default_emulator_bin_str("pcsx2");
+                for gid in ["gow1", "gow2"] {
+                    self.config.games.entry(gid.to_string()).or_default().emulator_bin = def.clone();
+                }
+            }
+            "ppsspp" => {
+                let def = crate::platform::default_emulator_bin_str("ppsspp");
+                for gid in ["gow_coo", "gow_gos"] {
+                    self.config.games.entry(gid.to_string()).or_default().emulator_bin = def.clone();
+                }
+            }
+            "rpcs3" => {
+                let def = crate::platform::default_emulator_bin_str("rpcs3");
+                self.config.games.entry("gow_a".to_string()).or_default().emulator_bin = def;
+            }
+            "gow3_launcher" => {
+                self.config.games.entry("gow3".to_string()).or_default().emulator_bin.clear();
+            }
+            _ => {}
+        }
+        let _ = self.config.save(&self.base_dir);
+        self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+        self.set_status("Özel çalıştırıcı yolu sıfırlandı.", false);
+    }
+
     fn apply_display_mode_viewport(&self, ctx: &egui::Context) {
         let want_fullscreen = self.config.display_mode == "Tam Ekran";
-        if want_fullscreen {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
-        }
+        Ps4Dashboard::apply_window_display_mode(ctx, want_fullscreen);
     }
 
     pub fn set_display_mode(&mut self, mode: &str, ctx: Option<&egui::Context>) {
@@ -557,9 +893,7 @@ impl LauncherHubApp {
     fn arm_fullscreen_restore_after_game(&mut self, ctx: &egui::Context) {
         if self.config.display_mode == "Tam Ekran" {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            Ps4Dashboard::apply_window_display_mode(ctx, true);
             self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
             self.last_fullscreen_restore_attempt = Some(Instant::now());
             crate::log_info!("Oyun kapandı: Launcher tam ekran modu geri yükleniyor.");
@@ -567,9 +901,6 @@ impl LauncherHubApp {
     }
 
     /// Enforces that when "Tam Ekran" is configured, the launcher NEVER drops into windowed mode.
-    /// - When another app/game/folder/browser is in front (unfocused), we NEVER steal focus or cover it,
-    ///   while still keeping our background window borderless & full-monitor-sized if the WM shrank it.
-    /// - Whenever the launcher has focus (or regains focus), we ensure true WM Fullscreen stays active.
     fn enforce_fullscreen_policy(&mut self, ctx: &egui::Context, allow_wm_fullscreen: bool) {
         if self.config.display_mode != "Tam Ekran" {
             self.pending_fullscreen_restore_until = None;
@@ -597,33 +928,34 @@ impl LauncherHubApp {
                 .map(|t| t.elapsed() >= std::time::Duration::from_millis(250))
                 .unwrap_or(true);
             if focus_just_returned || cooldown_ready {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                Ps4Dashboard::apply_window_display_mode(ctx, true);
                 self.last_fullscreen_restore_attempt = Some(Instant::now());
                 self.pending_fullscreen_restore_until = Some(Instant::now() + std::time::Duration::from_millis(800));
             }
         } else if !is_focused || !allow_wm_fullscreen {
-            // Another window (game, folder, browser, file dialog) is in front or active:
-            // DO NOT steal focus, just prevent the window from shrinking into a windowed box.
-            let shrank_below_monitor = match (monitor_size, inner_rect) {
-                (Some(mon), Some(rect)) => {
-                    rect.width() < mon.x * 0.95 || rect.height() < mon.y * 0.92
+            #[cfg(not(target_os = "windows"))]
+            {
+                let shrank_below_monitor = match (monitor_size, inner_rect) {
+                    (Some(mon), Some(rect)) => {
+                        rect.width() < mon.x * 0.95 || rect.height() < mon.y * 0.92
+                    }
+                    _ => false,
+                };
+                let cooldown_ready = self
+                    .last_fullscreen_restore_attempt
+                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                    .unwrap_or(true);
+                if shrank_below_monitor && cooldown_ready {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    if let Some(mon) = monitor_size {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(mon));
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    self.last_fullscreen_restore_attempt = Some(Instant::now());
                 }
-                _ => false,
-            };
-            let cooldown_ready = self
-                .last_fullscreen_restore_attempt
-                .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
-                .unwrap_or(true);
-            if shrank_below_monitor && cooldown_ready {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-                if let Some(mon) = monitor_size {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(mon));
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                self.last_fullscreen_restore_attempt = Some(Instant::now());
             }
+            #[cfg(target_os = "windows")]
+            let _ = (monitor_size, inner_rect);
         }
 
         if let Some(until) = self.pending_fullscreen_restore_until {
@@ -638,6 +970,83 @@ impl LauncherHubApp {
     fn handle_keyboard_inputs(&mut self, ctx: &egui::Context) {
         // Note: Display mode only changes when explicitly selected from Top Hub settings
         // so accidental hotkeys never drop the launcher out of Fullscreen.
+
+        // Modal Pop-up dialog dismissal (only Enter/Space executes action; Escape purely dismisses)
+        if let Some(ref mut popup) = self.popup_modal {
+            let confirm_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if confirm_pressed || esc_pressed {
+                let open_req = if confirm_pressed { popup.open_requirements_item } else { None };
+                self.popup_modal = None;
+                if confirm_pressed {
+                    self.audio.play_confirm();
+                } else {
+                    self.audio.play_back();
+                }
+                if let Some(req_item) = open_req {
+                    self.bios_hub_open = false;
+                    self.top_hub_open = false;
+                    self.hub_open = false;
+                    self.launcher_settings_open = false;
+                    self.requirements_hub_open = true;
+                    self.requirements_selected_item = req_item;
+                }
+            }
+            return;
+        }
+
+        // Pre-Preview Custom Image Crop Modal navigation (Keyboard)
+        if self.image_crop_modal.open {
+            let nav = self.kb_repeat.poll_nav_vertical(ctx);
+            let horiz = self.kb_repeat.poll_nav_horizontal(ctx);
+            let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            self.handle_image_crop_modal_nav(nav, horiz, confirm, cancel);
+            return;
+        }
+
+        // Background Theme Preview Studio modal navigation (Keyboard)
+        if self.bg_theme_modal.open {
+            let nav = self.kb_repeat.poll_nav_vertical(ctx);
+            let horiz = self.kb_repeat.poll_nav_horizontal(ctx);
+            let shoulder = if ctx.input(|i| i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::Q)) {
+                -1
+            } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::E)) {
+                1
+            } else {
+                0
+            };
+            let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            self.handle_bg_theme_modal_nav(Some(ctx), nav, horiz, shoulder, confirm, cancel);
+            return;
+        }
+
+        // Exit Confirmation Modal navigation ("Launcher kapatılsın mı?")
+        if self.open_exit_confirm {
+            if ctx.input(|i| {
+                i.key_pressed(egui::Key::ArrowLeft)
+                    || i.key_pressed(egui::Key::A)
+                    || i.key_pressed(egui::Key::ArrowRight)
+                    || i.key_pressed(egui::Key::D)
+                    || i.key_pressed(egui::Key::Tab)
+            }) {
+                self.exit_confirm_focus_yes = 1 - self.exit_confirm_focus_yes;
+                self.audio.play_nav();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                if self.exit_confirm_focus_yes == 0 {
+                    self.audio.play_back();
+                    self.should_exit = true;
+                } else {
+                    self.open_exit_confirm = false;
+                    self.audio.play_back();
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.open_exit_confirm = false;
+                self.audio.play_back();
+            }
+            return;
+        }
 
         // If listening for a key rebind target
         if let Some(target) = self.listening_key_target.clone() {
@@ -691,8 +1100,10 @@ impl LauncherHubApp {
 
             if let Some(key_str) = key_name {
                 if let Some(action) = target.strip_prefix("ppsspp:") {
-                    let cur_id = if self.selected_index > 0 && self.selected_index - 1 < self.games.len() {
-                        self.games[self.selected_index - 1].id
+                    let cur_id = if self.selected_index >= SYSTEM_CARD_COUNT
+                        && self.selected_index - SYSTEM_CARD_COUNT < self.games.len()
+                    {
+                        self.games[self.selected_index - SYSTEM_CARD_COUNT].id
                     } else {
                         "gow_coo"
                     };
@@ -709,6 +1120,14 @@ impl LauncherHubApp {
                     self.status_msg = Some((format!("'{}' tuşu '{}' olarak atandı ve kaydedildi!", target, key_str.to_uppercase()), false));
                 }
                 self.listening_key_target = None;
+            }
+            return;
+        }
+
+        // Prevent A/W/S/D/Space from navigating drawers while typing in any TextEdit
+        if ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
             }
             return;
         }
@@ -824,7 +1243,9 @@ impl LauncherHubApp {
                 }
                 HubFocusPane::RightContent => {
                     let total_bios_items = if self.bios_firmware_tab == 0 {
-                        2 + self.pcsx2_bios_list.len()
+                        3 + self.pcsx2_bios_list.len()
+                    } else if self.selected_ps3_pup_path.is_some() {
+                        3
                     } else {
                         2
                     };
@@ -858,10 +1279,16 @@ impl LauncherHubApp {
                         return;
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
-                        let max_cols = if self.bios_firmware_tab == 0 && self.bios_content_focus_idx == 0 {
-                            let default_dir = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir();
-                            if default_dir.as_ref() != Some(&self.pcsx2_bios_dir) { 3 } else { 2 }
-                        } else if self.bios_firmware_tab == 1 && self.bios_content_focus_idx == 0 {
+                        let max_cols = if self.bios_firmware_tab == 0 {
+                            if self.bios_content_focus_idx == 0 {
+                                let default_dir = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir();
+                                if default_dir.as_ref() != Some(&self.pcsx2_bios_dir) { 3 } else { 2 }
+                            } else if self.bios_content_focus_idx == self.pcsx2_bios_list.len() + 2 {
+                                3 // Speedhack presets
+                            } else {
+                                1
+                            }
+                        } else if self.bios_content_focus_idx == 0 && self.selected_ps3_pup_path.is_some() {
                             2
                         } else {
                             1
@@ -881,52 +1308,65 @@ impl LauncherHubApp {
             return;
         }
 
-        // If Top Hub is open (Full Keyboard & Gamepad Traversal)
+        // If Top Hub is open (Simplified 5-row Profile, Trophies & Shortcuts Drawer)
         if self.top_hub_open {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.top_hub_open = false;
+                self.top_hub_down_arm_guard = false;
+                self.top_hub_up_arm_guard = false;
                 self.audio.play_back();
                 return;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
-                if self.top_hub_focus_idx + 1 <= 10 {
+            let down_held = ctx.input(|i| i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S));
+            if !down_held {
+                self.top_hub_down_arm_guard = false;
+            }
+            let up_held = ctx.input(|i| i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W));
+            if !up_held {
+                self.top_hub_up_arm_guard = false;
+            }
+            if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.down_next, egui::Key::ArrowDown, egui::Key::S) {
+                self.top_hub_up_arm_guard = false;
+                if self.top_hub_focus_idx < 4 {
                     self.top_hub_focus_idx += 1;
-                    self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
-                        if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
-                    } else {
-                        0
-                    };
+                    self.top_hub_focus_col = 0;
+                    if self.top_hub_focus_idx == 4 {
+                        self.top_hub_down_arm_guard = true;
+                    }
                     self.audio.play_nav();
+                } else if !self.top_hub_down_arm_guard {
+                    // User released Down after reaching bottom row and pressed Down freshly -> close Top Hub
+                    self.top_hub_open = false;
+                    self.audio.play_back();
                 }
                 return;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+            let fresh_up_press = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { key, pressed: true, repeat: false, .. }
+                            if *key == egui::Key::ArrowUp || *key == egui::Key::W
+                    )
+                })
+            });
+            if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.up_next, egui::Key::ArrowUp, egui::Key::W) {
+                self.top_hub_down_arm_guard = false;
                 if self.top_hub_focus_idx > 0 {
                     self.top_hub_focus_idx -= 1;
-                    self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
-                        if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
-                    } else {
-                        0
-                    };
+                    self.top_hub_focus_col = 0;
+                    if self.top_hub_focus_idx == 0 {
+                        self.top_hub_up_arm_guard = true;
+                    }
                     self.audio.play_nav();
-                } else {
+                } else if fresh_up_press && !self.top_hub_up_arm_guard {
                     self.top_hub_open = false;
                     self.audio.play_back();
                 }
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
-                if self.top_hub_focus_idx == 4 {
-                    self.config.sfx_volume = (self.config.sfx_volume - 0.05).clamp(0.0, 1.0);
-                    self.audio.set_sfx_volume(self.config.sfx_volume);
-                    let _ = self.config.save(&self.base_dir);
-                    self.audio.play_nav();
-                } else if self.top_hub_focus_idx == 6 {
-                    self.config.music_volume = (self.config.music_volume - 0.05).clamp(0.0, 1.0);
-                    self.audio.set_music_volume(self.config.music_volume);
-                    let _ = self.config.save(&self.base_dir);
-                    self.audio.play_nav();
-                } else if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 8 {
+                if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 3 {
                     if self.top_hub_focus_col > 0 {
                         self.top_hub_focus_col -= 1;
                         self.audio.play_nav();
@@ -935,32 +1375,61 @@ impl LauncherHubApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
-                if self.top_hub_focus_idx == 4 {
-                    self.config.sfx_volume = (self.config.sfx_volume + 0.05).clamp(0.0, 1.0);
-                    self.audio.set_sfx_volume(self.config.sfx_volume);
-                    let _ = self.config.save(&self.base_dir);
-                    self.audio.play_nav();
-                } else if self.top_hub_focus_idx == 6 {
-                    self.config.music_volume = (self.config.music_volume + 0.05).clamp(0.0, 1.0);
-                    self.audio.set_music_volume(self.config.music_volume);
-                    let _ = self.config.save(&self.base_dir);
-                    self.audio.play_nav();
-                } else if self.top_hub_focus_idx == 0 {
+                if self.top_hub_focus_idx == 0 {
                     let max_c = if !self.config.user_avatar_path.is_empty() { 2 } else { 1 };
                     if self.top_hub_focus_col + 1 < max_c {
                         self.top_hub_focus_col += 1;
                         self.audio.play_nav();
                     }
-                } else if self.top_hub_focus_idx == 8 {
-                    if self.top_hub_focus_col < 1 {
-                        self.top_hub_focus_col = 1;
-                        self.audio.play_nav();
-                    }
+                } else if self.top_hub_focus_idx == 3 && self.top_hub_focus_col < 1 {
+                    self.top_hub_focus_col = 1;
+                    self.audio.play_nav();
                 }
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
                 self.activate_current_top_hub_item(Some(ctx));
+                return;
+            }
+            return;
+        }
+
+        // If Dedicated Launcher Settings Drawer (Card 2) is open
+        if self.launcher_settings_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace)) {
+                self.launcher_settings_open = false;
+                self.audio.play_back();
+                return;
+            }
+            if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.down_next, egui::Key::ArrowDown, egui::Key::S) {
+                if self.launcher_settings_focus_idx < 13 {
+                    self.launcher_settings_focus_idx += 1;
+                    self.sync_launcher_settings_col();
+                    self.audio.play_nav();
+                }
+                return;
+            }
+            if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.up_next, egui::Key::ArrowUp, egui::Key::W) {
+                if self.launcher_settings_focus_idx > 0 {
+                    self.launcher_settings_focus_idx -= 1;
+                    self.sync_launcher_settings_col();
+                    self.audio.play_nav();
+                } else {
+                    self.launcher_settings_open = false;
+                    self.audio.play_back();
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                self.step_launcher_settings_horizontal(-1);
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                self.step_launcher_settings_horizontal(1);
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                self.activate_current_launcher_settings_item(Some(ctx));
                 return;
             }
             return;
@@ -1090,23 +1559,41 @@ impl LauncherHubApp {
 
         // If on main carousel shelf:
         // Open Top Hub Drawer with Up Arrow or W
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { key, pressed: true, repeat: false, .. }
+                        if *key == egui::Key::ArrowUp || *key == egui::Key::W
+                )
+            })
+        }) {
             self.top_hub_open = true;
+            self.top_hub_focus_idx = 0;
+            self.top_hub_focus_col = 0;
+            self.top_hub_up_arm_guard = true;
+            self.kb_repeat.up_next = None;
+            self.last_scroll_time = Instant::now();
             self.audio.play_confirm();
             return;
         }
 
-        // Open Game Hub, BIOS Hub or Requirements Hub with Down Arrow or S
+        // Open Game Hub, Launcher Ayarları, BIOS Hub or Requirements Hub with Down Arrow or S
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
             if self.selected_index == 1 {
                 self.bios_hub_open = true;
                 self.audio.play_confirm();
                 return;
             } else if self.selected_index == 2 {
+                self.launcher_settings_open = true;
+                self.sync_launcher_settings_col();
+                self.audio.play_confirm();
+                return;
+            } else if self.selected_index == 3 {
                 self.requirements_hub_open = true;
                 self.audio.play_confirm();
                 return;
-            } else if self.selected_index >= 3 {
+            } else if self.selected_index >= SYSTEM_CARD_COUNT {
                 crate::log_info!("Aşağı yön tuşu / S basıldı: Game Hub açılıyor (Seçili Oyun İndeksi: {})", self.selected_index);
                 self.hub_open = true;
                 self.audio.play_confirm();
@@ -1114,11 +1601,11 @@ impl LauncherHubApp {
             }
         }
 
-        let total_items = self.games.len() + 3; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler + Games
+        let total_items = self.games.len() + SYSTEM_CARD_COUNT; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler, Card 3: Launcher Ayarları + Games
         let old_index = self.selected_index;
 
-        // Navigate left
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+        // Navigate left (smooth rate-limited repeat matching Gamepad speed)
+        if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.left_next, egui::Key::ArrowLeft, egui::Key::A) {
             if self.selected_index > 0 {
                 self.selected_index -= 1;
             } else {
@@ -1126,8 +1613,8 @@ impl LauncherHubApp {
             }
         }
 
-        // Navigate right
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+        // Navigate right (smooth rate-limited repeat matching Gamepad speed)
+        if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.right_next, egui::Key::ArrowRight, egui::Key::D) {
             if self.selected_index + 1 < total_items {
                 self.selected_index += 1;
             } else {
@@ -1151,10 +1638,10 @@ impl LauncherHubApp {
             self.audio.play_confirm();
         }
 
-        // Escape quits
+        // Escape respects "ESC / ○ / B ile direkt kapat" toggle
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.audio.play_back();
-            self.should_exit = true;
+            self.request_exit_flow();
         }
     }
 
@@ -1168,7 +1655,92 @@ impl LauncherHubApp {
         actions: &[crate::gamepad::GamepadNavAction],
         ctx: Option<&egui::Context>,
     ) {
+        if actions.is_empty() {
+            // Gamepad sticks/D-Pad released -> allow fresh Down-to-close in Top Hub
+            self.top_hub_down_arm_guard = false;
+            return;
+        }
         for action in actions {
+            if self.popup_modal.is_some() {
+                match action {
+                    crate::gamepad::GamepadNavAction::Confirm => {
+                        let open_req = self.popup_modal.as_ref().and_then(|p| p.open_requirements_item);
+                        self.popup_modal = None;
+                        self.audio.play_confirm();
+                        if let Some(req_item) = open_req {
+                            self.bios_hub_open = false;
+                            self.top_hub_open = false;
+                            self.hub_open = false;
+                            self.launcher_settings_open = false;
+                            self.requirements_hub_open = true;
+                            self.requirements_selected_item = req_item;
+                        }
+                    }
+                    crate::gamepad::GamepadNavAction::Cancel => {
+                        self.popup_modal = None;
+                        self.audio.play_back();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if self.image_crop_modal.open {
+                match action {
+                    crate::gamepad::GamepadNavAction::Up => self.handle_image_crop_modal_nav(-1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Down => self.handle_image_crop_modal_nav(1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Left => self.handle_image_crop_modal_nav(0, -1, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_image_crop_modal_nav(0, 1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_image_crop_modal_nav(0, 0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_image_crop_modal_nav(0, 0, false, true),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.bg_theme_modal.open {
+                match action {
+                    crate::gamepad::GamepadNavAction::Up => self.handle_bg_theme_modal_nav(ctx, -1, 0, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Down => self.handle_bg_theme_modal_nav(ctx, 1, 0, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Left => self.handle_bg_theme_modal_nav(ctx, 0, -1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_bg_theme_modal_nav(ctx, 0, 1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::TabPrev => self.handle_bg_theme_modal_nav(ctx, 0, 0, -1, false, false),
+                    crate::gamepad::GamepadNavAction::TabNext => self.handle_bg_theme_modal_nav(ctx, 0, 0, 1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_bg_theme_modal_nav(ctx, 0, 0, 0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_bg_theme_modal_nav(ctx, 0, 0, 0, false, true),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.open_story || self.open_trophies {
+                if matches!(action, crate::gamepad::GamepadNavAction::Cancel) {
+                    self.open_story = false;
+                    self.open_trophies = false;
+                    self.audio.play_back();
+                }
+                continue;
+            }
+            if self.open_exit_confirm {
+                match action {
+                    crate::gamepad::GamepadNavAction::Left | crate::gamepad::GamepadNavAction::Right => {
+                        self.exit_confirm_focus_yes = 1 - self.exit_confirm_focus_yes;
+                        self.audio.play_nav();
+                    }
+                    crate::gamepad::GamepadNavAction::Confirm => {
+                        if self.exit_confirm_focus_yes == 0 {
+                            self.audio.play_back();
+                            self.should_exit = true;
+                        } else {
+                            self.open_exit_confirm = false;
+                            self.audio.play_back();
+                        }
+                    }
+                    crate::gamepad::GamepadNavAction::Cancel => {
+                        self.open_exit_confirm = false;
+                        self.audio.play_back();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match action {
                 crate::gamepad::GamepadNavAction::Cancel => {
                     if self.listening_key_target.is_some() {
@@ -1185,6 +1757,10 @@ impl LauncherHubApp {
                         self.audio.play_back();
                     } else if self.top_hub_open {
                         self.top_hub_open = false;
+                        self.top_hub_down_arm_guard = false;
+                        self.audio.play_back();
+                    } else if self.launcher_settings_open {
+                        self.launcher_settings_open = false;
                         self.audio.play_back();
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::RightContent {
@@ -1212,7 +1788,7 @@ impl LauncherHubApp {
                         }
                     } else {
                         self.audio.play_back();
-                        self.should_exit = true;
+                        self.request_exit_flow();
                     }
                 }
                 crate::gamepad::GamepadNavAction::Settings => {
@@ -1220,7 +1796,7 @@ impl LauncherHubApp {
                     self.audio.play_confirm();
                 }
                 crate::gamepad::GamepadNavAction::Secondary => {
-                    if self.selected_index >= 3 {
+                    if self.selected_index >= SYSTEM_CARD_COUNT {
                         self.open_story = !self.open_story;
                         self.audio.play_confirm();
                     }
@@ -1240,6 +1816,8 @@ impl LauncherHubApp {
                     } else if self.hub_open {
                         if self.hub_tab > 0 {
                             self.hub_tab -= 1;
+                            self.hub_content_focus_idx = 0;
+                            self.hub_content_focus_col = 0;
                             self.status_msg = None;
                             self.audio.play_nav();
                         }
@@ -1259,13 +1837,17 @@ impl LauncherHubApp {
                         self.requirements_category = (self.requirements_category + 1) % 4;
                         self.audio.play_nav();
                     } else if self.hub_open {
-                        if self.hub_tab + 1 < 6 {
+                        let max_tabs = self.get_current_game_hub_tab_count();
+                        if self.hub_tab + 1 < max_tabs {
                             self.hub_tab += 1;
+                            self.hub_content_focus_idx = 0;
+                            self.hub_content_focus_col = 0;
                             self.status_msg = None;
                             self.audio.play_nav();
                         }
                     } else if self.open_settings {
-                        if self.settings_tab + 1 < 6 {
+                        let max_stabs = if self.get_current_game_id() == "gow3" { 4 } else { 6 };
+                        if self.settings_tab + 1 < max_stabs {
                             self.settings_tab += 1;
                             self.audio.play_nav();
                         }
@@ -1273,22 +1855,14 @@ impl LauncherHubApp {
                 }
                 crate::gamepad::GamepadNavAction::Left => {
                     if self.top_hub_open {
-                        if self.top_hub_focus_idx == 4 {
-                            self.config.sfx_volume = (self.config.sfx_volume - 0.05).clamp(0.0, 1.0);
-                            self.audio.set_sfx_volume(self.config.sfx_volume);
-                            let _ = self.config.save(&self.base_dir);
-                            self.audio.play_nav();
-                        } else if self.top_hub_focus_idx == 6 {
-                            self.config.music_volume = (self.config.music_volume - 0.05).clamp(0.0, 1.0);
-                            self.audio.set_music_volume(self.config.music_volume);
-                            let _ = self.config.save(&self.base_dir);
-                            self.audio.play_nav();
-                        } else if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 8 {
+                        if self.top_hub_focus_idx == 0 || self.top_hub_focus_idx == 3 {
                             if self.top_hub_focus_col > 0 {
                                 self.top_hub_focus_col -= 1;
                                 self.audio.play_nav();
                             }
                         }
+                    } else if self.launcher_settings_open {
+                        self.step_launcher_settings_horizontal(-1);
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::RightContent {
                             if self.bios_content_focus_col > 0 {
@@ -1332,8 +1906,8 @@ impl LauncherHubApp {
                             self.settings_tab -= 1;
                             self.audio.play_nav();
                         }
-                    } else if !self.top_hub_open {
-                        let total_items = self.games.len() + 3;
+                    } else if !self.top_hub_open && !self.launcher_settings_open {
+                        let total_items = self.games.len() + SYSTEM_CARD_COUNT;
                         if self.selected_index > 0 {
                             self.selected_index -= 1;
                         } else {
@@ -1345,28 +1919,18 @@ impl LauncherHubApp {
                 }
                 crate::gamepad::GamepadNavAction::Right => {
                     if self.top_hub_open {
-                        if self.top_hub_focus_idx == 4 {
-                            self.config.sfx_volume = (self.config.sfx_volume + 0.05).clamp(0.0, 1.0);
-                            self.audio.set_sfx_volume(self.config.sfx_volume);
-                            let _ = self.config.save(&self.base_dir);
-                            self.audio.play_nav();
-                        } else if self.top_hub_focus_idx == 6 {
-                            self.config.music_volume = (self.config.music_volume + 0.05).clamp(0.0, 1.0);
-                            self.audio.set_music_volume(self.config.music_volume);
-                            let _ = self.config.save(&self.base_dir);
-                            self.audio.play_nav();
-                        } else if self.top_hub_focus_idx == 0 {
+                        if self.top_hub_focus_idx == 0 {
                             let max_c = if !self.config.user_avatar_path.is_empty() { 2 } else { 1 };
                             if self.top_hub_focus_col + 1 < max_c {
                                 self.top_hub_focus_col += 1;
                                 self.audio.play_nav();
                             }
-                        } else if self.top_hub_focus_idx == 8 {
-                            if self.top_hub_focus_col < 1 {
-                                self.top_hub_focus_col = 1;
-                                self.audio.play_nav();
-                            }
+                        } else if self.top_hub_focus_idx == 3 && self.top_hub_focus_col < 1 {
+                            self.top_hub_focus_col = 1;
+                            self.audio.play_nav();
                         }
+                    } else if self.launcher_settings_open {
+                        self.step_launcher_settings_horizontal(1);
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::LeftTabs {
                             self.bios_focus_pane = HubFocusPane::RightContent;
@@ -1375,9 +1939,17 @@ impl LauncherHubApp {
                             self.audio.play_confirm();
                         } else {
                             let max_cols = if self.bios_firmware_tab == 0 {
-                                if self.bios_content_focus_idx == 0 { 3 } else { 1 }
-                            } else {
+                                if self.bios_content_focus_idx == 0 {
+                                    3
+                                } else if self.bios_content_focus_idx == self.pcsx2_bios_list.len() + 2 {
+                                    3
+                                } else {
+                                    1
+                                }
+                            } else if self.bios_content_focus_idx == 0 && self.selected_ps3_pup_path.is_some() {
                                 2
+                            } else {
+                                1
                             };
                             if self.bios_content_focus_col + 1 < max_cols {
                                 self.bios_content_focus_col += 1;
@@ -1409,8 +1981,8 @@ impl LauncherHubApp {
                             self.settings_tab += 1;
                             self.audio.play_nav();
                         }
-                    } else if !self.top_hub_open {
-                        let total_items = self.games.len() + 3;
+                    } else if !self.top_hub_open && !self.launcher_settings_open {
+                        let total_items = self.games.len() + SYSTEM_CARD_COUNT;
                         if self.selected_index + 1 < total_items {
                             self.selected_index += 1;
                         } else {
@@ -1421,15 +1993,21 @@ impl LauncherHubApp {
                     }
                 }
                 crate::gamepad::GamepadNavAction::Up => {
+                    self.top_hub_down_arm_guard = false;
                     if self.top_hub_open {
                         if self.top_hub_focus_idx > 0 {
                             self.top_hub_focus_idx -= 1;
-                            self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
-                                if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
-                            } else {
-                                0
-                            };
+                            self.top_hub_focus_col = 0;
                             self.audio.play_nav();
+                        }
+                    } else if self.launcher_settings_open {
+                        if self.launcher_settings_focus_idx > 0 {
+                            self.launcher_settings_focus_idx -= 1;
+                            self.sync_launcher_settings_col();
+                            self.audio.play_nav();
+                        } else {
+                            self.launcher_settings_open = false;
+                            self.audio.play_back();
                         }
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::RightContent {
@@ -1482,21 +2060,31 @@ impl LauncherHubApp {
                 }
                 crate::gamepad::GamepadNavAction::Down => {
                     if self.top_hub_open {
-                        if self.top_hub_focus_idx + 1 < 11 {
+                        if self.top_hub_focus_idx < 4 {
                             self.top_hub_focus_idx += 1;
-                            self.top_hub_focus_col = if self.top_hub_focus_idx == 8 {
-                                if self.config.display_mode == "Tam Ekran" { 1 } else { 0 }
-                            } else {
-                                0
-                            };
+                            self.top_hub_focus_col = 0;
+                            if self.top_hub_focus_idx == 4 {
+                                self.top_hub_down_arm_guard = true;
+                            }
+                            self.audio.play_nav();
+                        } else if !self.top_hub_down_arm_guard {
+                            self.top_hub_open = false;
+                            self.audio.play_back();
+                        }
+                    } else if self.launcher_settings_open {
+                        if self.launcher_settings_focus_idx < 13 {
+                            self.launcher_settings_focus_idx += 1;
+                            self.sync_launcher_settings_col();
                             self.audio.play_nav();
                         }
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::RightContent {
                             let max_items = if self.bios_firmware_tab == 0 {
-                                self.pcsx2_bios_list.len() + 2
+                                self.pcsx2_bios_list.len() + 3
+                            } else if self.selected_ps3_pup_path.is_some() {
+                                3
                             } else {
-                                1
+                                2
                             };
                             if self.bios_content_focus_idx + 1 < max_items {
                                 self.bios_content_focus_idx += 1;
@@ -1537,9 +2125,13 @@ impl LauncherHubApp {
                             self.bios_hub_open = true;
                             self.audio.play_confirm();
                         } else if self.selected_index == 2 {
+                            self.launcher_settings_open = true;
+                            self.sync_launcher_settings_col();
+                            self.audio.play_confirm();
+                        } else if self.selected_index == 3 {
                             self.requirements_hub_open = true;
                             self.audio.play_confirm();
-                        } else if self.selected_index >= 3 {
+                        } else if self.selected_index >= SYSTEM_CARD_COUNT {
                             self.hub_open = true;
                             self.hub_focus_pane = HubFocusPane::LeftTabs;
                             self.hub_content_focus_idx = 0;
@@ -1551,6 +2143,8 @@ impl LauncherHubApp {
                 crate::gamepad::GamepadNavAction::Confirm => {
                     if self.top_hub_open {
                         self.activate_current_top_hub_item(ctx);
+                    } else if self.launcher_settings_open {
+                        self.activate_current_launcher_settings_item(ctx);
                     } else if self.bios_hub_open {
                         if self.bios_focus_pane == HubFocusPane::LeftTabs {
                             self.bios_focus_pane = HubFocusPane::RightContent;
@@ -1577,7 +2171,7 @@ impl LauncherHubApp {
                         } else {
                             self.activate_current_hub_item();
                         }
-                    } else if !self.top_hub_open && !self.open_settings {
+                    } else if !self.top_hub_open && !self.launcher_settings_open && !self.open_settings {
                         self.launch_selected();
                     }
                 }
@@ -1592,37 +2186,49 @@ impl LauncherHubApp {
         self.audio.play_confirm();
         match item_idx {
             0 => {
-                crate::dependency_manager::DependencyManager::open_install_pcsx2(self.dependency_tx.clone());
+                crate::dependency_manager::DependencyManager::install_emulator_smart(
+                    "pcsx2",
+                    self.pkg_guide_tx.clone(),
+                    self.dependency_tx.clone(),
+                );
             }
             1 => {
-                crate::dependency_manager::DependencyManager::open_install_ppsspp(self.dependency_tx.clone());
+                crate::dependency_manager::DependencyManager::install_emulator_smart(
+                    "ppsspp",
+                    self.pkg_guide_tx.clone(),
+                    self.dependency_tx.clone(),
+                );
             }
             2 => {
                 self.dependency_task_active = true;
                 self.dependency_task_name = "ScreamAngel GOW3 Launcher".into();
-                self.status_msg = Some(("GOW3 Launcher GitHub'dan indiriliyor...".into(), false));
+                self.set_status("GOW3 Launcher GitHub'dan indiriliyor...", false);
                 crate::dependency_manager::DependencyManager::start_download_gow3_launcher(&self.base_dir, self.dependency_tx.clone());
             }
             3 => {
                 self.dependency_task_active = true;
                 self.dependency_task_name = "Python 3.11".into();
-                self.status_msg = Some(("Python 3.11 taşınabilir paketi indiriliyor...".into(), false));
+                self.set_status("Python 3.11 taşınabilir paketi indiriliyor...", false);
                 crate::dependency_manager::DependencyManager::start_download_python(&self.base_dir, self.dependency_tx.clone());
             }
             4 => {
                 self.dependency_task_active = true;
                 self.dependency_task_name = "GOW3 Motoru".into();
-                self.status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
+                self.set_status("GOW3 oyun motoru indiriliyor...", false);
                 crate::dependency_manager::DependencyManager::start_download_engine(&self.base_dir, self.dependency_tx.clone());
             }
             5 => {
                 self.dependency_task_active = true;
                 self.dependency_task_name = "Shader Paketi".into();
-                self.status_msg = Some(("Shader arşivi indiriliyor ve açılıyor...".into(), false));
+                self.set_status("Shader arşivi indiriliyor ve açılıyor...", false);
                 crate::dependency_manager::DependencyManager::start_download_shaders(&self.base_dir, self.dependency_tx.clone());
             }
             6 => {
-                crate::dependency_manager::DependencyManager::open_install_rpcs3(self.dependency_tx.clone());
+                crate::dependency_manager::DependencyManager::install_emulator_smart(
+                    "rpcs3",
+                    self.pkg_guide_tx.clone(),
+                    self.dependency_tx.clone(),
+                );
             }
             _ => {}
         }
@@ -1630,13 +2236,16 @@ impl LauncherHubApp {
 
     pub fn on_selection_changed(&mut self) {
         self.bg_fade.set_target(self.selected_index);
-        if self.selected_index >= 3 {
-            let game_idx = self.selected_index - 3;
+        if self.selected_index >= SYSTEM_CARD_COUNT {
+            let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
             if let Some(game) = self.games.get(game_idx) {
                 self.config.last_selected_id = game.id.to_string();
                 let _ = self.config.save(&self.base_dir);
             }
         }
+        self.hub_tab = 0;
+        self.hub_content_focus_idx = 0;
+        self.hub_content_focus_col = 0;
         // Debounce dynamic per-game music switching (150ms) so fast scrolling stays smooth
         self.music_debounce_until = Some(Instant::now() + std::time::Duration::from_millis(150));
         self.music_sync_needed = true;
@@ -1650,12 +2259,12 @@ impl LauncherHubApp {
             return;
         }
 
-        if self.selected_index < 3 {
+        if self.selected_index < SYSTEM_CARD_COUNT {
             self.audio.play_calm_menu();
             return;
         }
 
-        let game_idx = self.selected_index - 3;
+        let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
         let Some(game) = self.games.get(game_idx).cloned() else {
             self.audio.play_calm_menu();
             return;
@@ -1720,6 +2329,11 @@ impl LauncherHubApp {
             return;
         }
 
+        if self.launcher_settings_open {
+            self.discord_rpc.set_special_card("Launcher Ayarları", "Ekran, Hz, Ses & Kontrolcü");
+            return;
+        }
+
         if self.bios_hub_open {
             self.discord_rpc.set_special_card("BİOS ve Firmware", "PCSX2 ve RPCS3 Çekirdek Yönetimi");
             return;
@@ -1732,8 +2346,8 @@ impl LauncherHubApp {
         }
 
         if self.hub_open {
-            if self.selected_index >= 3 {
-                let game_idx = self.selected_index - 3;
+            if self.selected_index >= SYSTEM_CARD_COUNT {
+                let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
                 if let Some(game) = self.games.get(game_idx) {
                     let tab_name = self.get_hub_tab_name(game, self.hub_tab);
                     self.discord_rpc.set_game_hub(game.id, game.title, game.platform.name(), &tab_name);
@@ -1742,14 +2356,16 @@ impl LauncherHubApp {
             }
         }
 
-        if self.selected_index >= 3 {
-            let game_idx = self.selected_index - 3;
+        if self.selected_index >= SYSTEM_CARD_COUNT {
+            let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
             if let Some(game) = self.games.get(game_idx) {
                 self.discord_rpc.set_menu_game(game.id, game.title, game.platform.name());
             }
         } else if self.selected_index == 1 {
             self.discord_rpc.set_special_card("BİOS ve Firmware", "PCSX2 ve RPCS3 Çekirdek Yönetimi");
         } else if self.selected_index == 2 {
+            self.discord_rpc.set_special_card("Launcher Ayarları", "Sistem ve Görüntü Tercihleri");
+        } else if self.selected_index == 3 {
             self.discord_rpc.set_special_card("Gereksinimler", "Emülatör ve Bağımlılık Merkezi");
         } else {
             self.discord_rpc.set_special_card("Güncellemeleri Denetle", "Sistem Güncelleme Kontrolü");
@@ -1841,6 +2457,285 @@ impl LauncherHubApp {
         }
     }
 
+    pub fn confirm_image_crop_to_preview(&mut self) {
+        if !self.bg_theme_modal.open && !self.image_crop_modal.reopen_preview_on_cancel {
+            self.bg_theme_modal.draft = self.config.background_theme.clone();
+        }
+        self.bg_theme_modal.draft.custom_image_path = self.image_crop_modal.image_path.to_string_lossy().to_string();
+        self.bg_theme_modal.draft.custom_image_crop_zoom = self.image_crop_modal.crop_zoom.clamp(1.0, 3.0);
+        self.bg_theme_modal.draft.custom_image_crop_offset_x = self.image_crop_modal.crop_offset_x.clamp(-1.0, 1.0);
+        self.bg_theme_modal.draft.custom_image_crop_offset_y = self.image_crop_modal.crop_offset_y.clamp(-1.0, 1.0);
+        self.bg_theme_modal.has_unsaved_preview_tex = true;
+        self.bg_theme_modal.preview_discovery = false;
+        self.bg_theme_modal.focus_idx = 2;
+        self.bg_theme_modal.focus_col = 1;
+        self.image_crop_modal.open = false;
+        self.image_crop_modal.reopen_preview_on_cancel = false;
+        self.bg_theme_modal.open = true;
+    }
+
+    pub fn cancel_image_crop_modal(&mut self) {
+        let reopen_preview = self.image_crop_modal.reopen_preview_on_cancel;
+        self.image_crop_modal.open = false;
+        self.image_crop_modal.reopen_preview_on_cancel = false;
+        if reopen_preview {
+            self.bg_theme_modal.open = true;
+        } else {
+            self.textures.clear_custom_bg_preview();
+        }
+    }
+
+    pub fn open_image_crop_for_draft(&mut self, ctx: Option<&egui::Context>) {
+        let p_str = self.bg_theme_modal.draft.custom_image_path.trim().to_string();
+        if p_str.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&p_str);
+        if let Some(c) = ctx {
+            if self.textures.get("custom_user_bg_preview").is_none() {
+                let _ = self.textures.reload_custom_bg_preview(c, &path);
+            }
+        }
+        self.image_crop_modal.image_path = path;
+        self.image_crop_modal.crop_zoom = self.bg_theme_modal.draft.custom_image_crop_zoom.clamp(1.0, 3.0);
+        self.image_crop_modal.crop_offset_x = self.bg_theme_modal.draft.custom_image_crop_offset_x.clamp(-1.0, 1.0);
+        self.image_crop_modal.crop_offset_y = self.bg_theme_modal.draft.custom_image_crop_offset_y.clamp(-1.0, 1.0);
+        self.image_crop_modal.focus_idx = 3;
+        self.image_crop_modal.focus_col = 0;
+        self.image_crop_modal.reopen_preview_on_cancel = true;
+        self.bg_theme_modal.open = false;
+        self.image_crop_modal.open = true;
+    }
+
+    pub fn apply_and_save_bg_theme_modal(&mut self, ctx: Option<&egui::Context>) {
+        self.config.background_theme = self.bg_theme_modal.draft.clone();
+        if self.config.background_theme.custom_image_path.trim().is_empty() {
+            self.textures.clear_custom_bg();
+        } else if let Some(c) = ctx {
+            let p = Path::new(&self.config.background_theme.custom_image_path);
+            let _ = self.textures.reload_custom_bg(c, p);
+        }
+        self.textures.clear_custom_bg_preview();
+        self.bg_theme_modal.has_unsaved_preview_tex = false;
+        self.bg_theme_modal.open = false;
+        let _ = self.config.save(&self.base_dir);
+        self.set_status("✓ Arka plan ve tema ayarları başarıyla kaydedildi!", false);
+    }
+
+    pub fn cancel_bg_theme_modal(&mut self) {
+        self.textures.clear_custom_bg_preview();
+        self.bg_theme_modal.has_unsaved_preview_tex = false;
+        self.bg_theme_modal.open = false;
+    }
+
+    pub fn handle_image_crop_modal_nav(&mut self, nav: i32, horiz: i32, confirm: bool, cancel: bool) {
+        if cancel {
+            self.audio.play_back();
+            self.cancel_image_crop_modal();
+            return;
+        }
+        if nav != 0 {
+            let idx = (self.image_crop_modal.focus_idx as i32 + nav).rem_euclid(4) as usize;
+            self.image_crop_modal.focus_idx = idx;
+            if idx == 3 && self.image_crop_modal.focus_col > 2 {
+                self.image_crop_modal.focus_col = 0;
+            }
+            self.audio.play_nav();
+        }
+        if horiz != 0 {
+            match self.image_crop_modal.focus_idx {
+                0 => {
+                    self.image_crop_modal.crop_zoom =
+                        (self.image_crop_modal.crop_zoom + horiz as f32 * 0.10).clamp(1.0, 3.0);
+                    self.audio.play_nav();
+                }
+                1 => {
+                    self.image_crop_modal.crop_offset_x =
+                        (self.image_crop_modal.crop_offset_x + horiz as f32 * 0.08).clamp(-1.0, 1.0);
+                    self.audio.play_nav();
+                }
+                2 => {
+                    self.image_crop_modal.crop_offset_y =
+                        (self.image_crop_modal.crop_offset_y + horiz as f32 * 0.08).clamp(-1.0, 1.0);
+                    self.audio.play_nav();
+                }
+                3 => {
+                    // Footer visual order left->right: [Reset(1), Cancel(2), Confirm(0)]
+                    self.image_crop_modal.focus_col =
+                        (self.image_crop_modal.focus_col as i32 + horiz).rem_euclid(3) as usize;
+                    self.audio.play_nav();
+                }
+                _ => {}
+            }
+        }
+        if confirm {
+            match self.image_crop_modal.focus_idx {
+                0..=2 => {
+                    self.audio.play_confirm();
+                    self.confirm_image_crop_to_preview();
+                }
+                3 => match self.image_crop_modal.focus_col {
+                    0 => {
+                        self.audio.play_confirm();
+                        self.confirm_image_crop_to_preview();
+                    }
+                    1 => {
+                        self.audio.play_nav();
+                        self.image_crop_modal.crop_zoom = 1.0;
+                        self.image_crop_modal.crop_offset_x = 0.0;
+                        self.image_crop_modal.crop_offset_y = 0.0;
+                    }
+                    _ => {
+                        self.audio.play_back();
+                        self.cancel_image_crop_modal();
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    pub fn handle_bg_theme_modal_nav(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        nav: i32,
+        horiz: i32,
+        shoulder: i32,
+        confirm: bool,
+        cancel: bool,
+    ) {
+        if cancel {
+            self.audio.play_back();
+            self.cancel_bg_theme_modal();
+            return;
+        }
+        if shoulder != 0 {
+            self.bg_theme_modal.preview_discovery = shoulder > 0;
+            self.audio.play_nav();
+        }
+        let max_col_for_row = |row: usize, has_img: bool| -> usize {
+            match row {
+                0 => 1,
+                1 => crate::config::BackgroundThemeConfig::PRESETS.len(),
+                2 => if has_img { 2 } else { 0 },
+                8 => 2,
+                _ => 0,
+            }
+        };
+        let has_img = !self.bg_theme_modal.draft.custom_image_path.trim().is_empty();
+
+        if nav != 0 {
+            let new_row = (self.bg_theme_modal.focus_idx as i32 + nav).rem_euclid(9) as usize;
+            self.bg_theme_modal.focus_idx = new_row;
+            let mc = max_col_for_row(new_row, has_img);
+            if self.bg_theme_modal.focus_col > mc {
+                self.bg_theme_modal.focus_col = mc;
+            }
+            match new_row {
+                1..=4 => self.bg_theme_modal.preview_discovery = false,
+                5..=7 => self.bg_theme_modal.preview_discovery = true,
+                0 => self.bg_theme_modal.preview_discovery = self.bg_theme_modal.focus_col == 1,
+                _ => {}
+            }
+            self.audio.play_nav();
+        }
+        if horiz != 0 {
+            let mc = max_col_for_row(self.bg_theme_modal.focus_idx, has_img);
+            if mc > 0 {
+                let n = (mc + 1) as i32;
+                let new_col = (self.bg_theme_modal.focus_col as i32 + horiz).rem_euclid(n) as usize;
+                self.bg_theme_modal.focus_col = new_col;
+                if self.bg_theme_modal.focus_idx == 0 {
+                    self.bg_theme_modal.preview_discovery = new_col == 1;
+                }
+                self.audio.play_nav();
+            }
+        }
+        if confirm {
+            let row = self.bg_theme_modal.focus_idx;
+            let col = self.bg_theme_modal.focus_col;
+            match row {
+                0 => {
+                    self.bg_theme_modal.preview_discovery = col == 1;
+                    self.audio.play_confirm();
+                }
+                1 => {
+                    let presets = crate::config::BackgroundThemeConfig::PRESETS;
+                    if let Some(&(id, _, _, _)) = presets.get(col) {
+                        self.bg_theme_modal.draft.color_preset = id.to_string();
+                    } else {
+                        self.bg_theme_modal.draft.color_preset = "custom_rgb".to_string();
+                    }
+                    self.bg_theme_modal.preview_discovery = false;
+                    self.audio.play_confirm();
+                }
+                2 => match col {
+                    0 => {
+                        self.audio.play_confirm();
+                        self.trigger_ui_dialog("custom_bg");
+                    }
+                    1 if has_img => {
+                        self.audio.play_confirm();
+                        self.open_image_crop_for_draft(ctx);
+                    }
+                    2 if has_img => {
+                        self.audio.play_back();
+                        self.bg_theme_modal.draft.custom_image_path.clear();
+                        self.bg_theme_modal.draft.custom_image_crop_zoom = 1.0;
+                        self.bg_theme_modal.draft.custom_image_crop_offset_x = 0.0;
+                        self.bg_theme_modal.draft.custom_image_crop_offset_y = 0.0;
+                        self.bg_theme_modal.has_unsaved_preview_tex = false;
+                        self.bg_theme_modal.focus_col = 0;
+                        self.textures.clear_custom_bg_preview();
+                    }
+                    _ => {}
+                },
+                3 => {
+                    self.bg_theme_modal.draft.normal_waves_enabled = !self.bg_theme_modal.draft.normal_waves_enabled;
+                    self.bg_theme_modal.preview_discovery = false;
+                    self.audio.play_confirm();
+                }
+                4 => {
+                    self.bg_theme_modal.draft.normal_ps_symbols_enabled = !self.bg_theme_modal.draft.normal_ps_symbols_enabled;
+                    self.bg_theme_modal.preview_discovery = false;
+                    self.audio.play_confirm();
+                }
+                5 => {
+                    self.bg_theme_modal.draft.apply_image_to_discovery = !self.bg_theme_modal.draft.apply_image_to_discovery;
+                    self.bg_theme_modal.preview_discovery = true;
+                    self.audio.play_confirm();
+                }
+                6 => {
+                    self.bg_theme_modal.draft.discovery_waves_enabled = !self.bg_theme_modal.draft.discovery_waves_enabled;
+                    self.bg_theme_modal.preview_discovery = true;
+                    self.audio.play_confirm();
+                }
+                7 => {
+                    self.bg_theme_modal.draft.discovery_ps_symbols_enabled = !self.bg_theme_modal.draft.discovery_ps_symbols_enabled;
+                    self.bg_theme_modal.preview_discovery = true;
+                    self.audio.play_confirm();
+                }
+                8 => match col {
+                    0 => {
+                        self.audio.play_confirm();
+                        self.apply_and_save_bg_theme_modal(ctx);
+                    }
+                    1 => {
+                        self.audio.play_back();
+                        self.bg_theme_modal.draft = crate::config::BackgroundThemeConfig::default();
+                        self.bg_theme_modal.has_unsaved_preview_tex = false;
+                        self.textures.clear_custom_bg_preview();
+                    }
+                    _ => {
+                        self.audio.play_back();
+                        self.cancel_bg_theme_modal();
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
     pub fn launch_selected(&mut self) {
         if self.game_transition.is_launching_or_running() || self.running_game.is_some() {
             return;
@@ -1849,10 +2744,9 @@ impl LauncherHubApp {
         if self.selected_index == 0 {
             // Check for Updates action
             self.audio.play_confirm();
-            self.status_msg = Some((
-                "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.4 — God of War Collection)".to_string(),
-                false,
-            ));
+            let msg = "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.5 — God of War Collection)".to_string();
+            self.set_status(&msg, false);
+            self.show_popup(crate::ps4_ui::PopupModal::success("Güncelleme Kontrolü", msg));
             return;
         }
 
@@ -1864,24 +2758,80 @@ impl LauncherHubApp {
         }
 
         if self.selected_index == 2 {
+            // Open Launcher Ayarları Drawer
+            self.launcher_settings_open = true;
+            self.sync_launcher_settings_col();
+            self.audio.play_confirm();
+            return;
+        }
+
+        if self.selected_index == 3 {
             // Open Requirements Hub
             self.requirements_hub_open = true;
             self.audio.play_confirm();
             return;
         }
 
-        let game_idx = self.selected_index - 3;
-        if let Some(game) = self.games.get(game_idx) {
-            let cfg = self.config.games.entry(game.id.to_string()).or_default();
-            let status = game.link_status(cfg, &self.base_dir);
+        let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
+        if let Some(game) = self.games.get(game_idx).cloned() {
+            let status = {
+                let cfg = self.config.games.entry(game.id.to_string()).or_default();
+                game.link_status(cfg, &self.base_dir)
+            };
 
             if status != crate::scanner::GameLinkStatus::Ready {
                 self.audio.play_confirm();
-                self.status_msg = Some((
+                self.set_status(
                     format!("{} için dosya yolu tanımlanmamış. Lütfen geçerli oyun dosyasını veya klasörünü seçin.", game.title),
                     false,
-                ));
+                );
                 self.trigger_file_picker(game.id);
+                return;
+            }
+
+            let cfg = self.config.games.entry(game.id.to_string()).or_default().clone();
+
+            // Pre-flight check: verify required emulator / GOW3 launcher exists before running launch animation
+            let (req_item_idx, missing_tool_msg): (Option<usize>, Option<String>) = match game.platform {
+                crate::game::Platform::PS2 => {
+                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
+                        || self.is_pcsx2_installed();
+                    if ok { (None, None) } else {
+                        (Some(0), Some("PCSX2 emülatörü sistemde bulunamadı!\n\nGod of War (PS2) oyunlarını başlatabilmek için Gereksinimler Merkezinden PCSX2'yi kurabilir veya elinizdeki çalıştırıcı (.exe / binary) dosyasını seçebilirsiniz.".into()))
+                    }
+                }
+                crate::game::Platform::PSP => {
+                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
+                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "ppsspp").is_some()
+                        || crate::platform::find_emulator_binary("ppsspp").is_some();
+                    if ok { (None, None) } else {
+                        (Some(1), Some("PPSSPP emülatörü sistemde bulunamadı!\n\nPSP oyunlarını başlatabilmek için Gereksinimler Merkezinden PPSSPP'yi kurabilir veya hazır çalıştırıcı dosyanızı seçebilirsiniz.".into()))
+                    }
+                }
+                crate::game::Platform::PS3 => {
+                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
+                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "rpcs3").is_some()
+                        || crate::platform::find_emulator_binary("rpcs3").is_some();
+                    if ok { (None, None) } else {
+                        (Some(6), Some("RPCS3 (PlayStation 3) emülatörü sistemde bulunamadı!\n\nGod of War: Ascension'ı başlatabilmek için Gereksinimler Merkezinden RPCS3'ü kurabilir veya elinizdeki dosyayı seçebilirsiniz.".into()))
+                    }
+                }
+                crate::game::Platform::PS4 => {
+                    let ok = (!cfg.emulator_bin.is_empty() && Path::new(&cfg.emulator_bin).is_file())
+                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "gow3_launcher").is_some()
+                        || crate::platform::find_gow3_launcher_binary(&self.base_dir).is_some();
+                    if ok { (None, None) } else {
+                        (Some(2), Some("God of War III Launcher (gow3-launcher) bulunamadı!\n\nOyunu başlatabilmek için Gereksinimler Merkezinden indirip kurabilir veya elinizdeki çalıştırıcı dosyasını seçebilirsiniz.".into()))
+                    }
+                }
+            };
+
+            if let (Some(req_idx), Some(msg)) = (req_item_idx, missing_tool_msg) {
+                self.audio.play_back();
+                self.set_status("Gerekli emülatör / çalıştırıcı bulunamadı.", true);
+                let mut popup = crate::ps4_ui::PopupModal::error("Emülatör / Launcher Bulunamadı", msg);
+                popup.open_requirements_item = Some(req_idx);
+                self.show_popup(popup);
                 return;
             }
 
@@ -1901,15 +2851,15 @@ impl LauncherHubApp {
     }
 
     pub fn execute_game_launch(&mut self, game_idx: usize) {
-        if let Some(game) = self.games.get(game_idx) {
+        if let Some(game) = self.games.get(game_idx).cloned() {
             if game.id == "gow_a" {
                 crate::rpcs3_config::Ps3UpdateEngine::ensure_rpcs3_memory_safety();
             }
-            let cfg = self.config.games.entry(game.id.to_string()).or_default();
+            let cfg = self.config.games.entry(game.id.to_string()).or_default().clone();
             if !self.game_transition.is_launching() {
                 self.audio.play_launch();
             }
-            match game.launch(cfg, &self.base_dir) {
+            match game.launch(&cfg, &self.base_dir) {
                 Ok(child) => {
                     self.audio.pause_bgm();
                     self.pending_fullscreen_restore_until = None;
@@ -1956,7 +2906,16 @@ impl LauncherHubApp {
                         self.game_transition.start_return();
                     }
                     self.audio.play_back();
-                    self.status_msg = Some((e, true));
+                    let req_idx = match game.platform {
+                        crate::game::Platform::PS2 => Some(0),
+                        crate::game::Platform::PSP => Some(1),
+                        crate::game::Platform::PS3 => Some(6),
+                        crate::game::Platform::PS4 => Some(2),
+                    };
+                    self.set_status(&e, true);
+                    let mut pop = crate::ps4_ui::PopupModal::error(format!("{} Başlatılamadı", game.title), e);
+                    pop.open_requirements_item = req_idx;
+                    self.show_popup(pop);
                 }
             }
         }
@@ -2049,8 +3008,8 @@ impl LauncherHubApp {
     }
 
     pub fn get_current_game_id(&self) -> &str {
-        if self.selected_index >= 3 && self.selected_index - 3 < self.games.len() {
-            self.games[self.selected_index - 3].id
+        if self.selected_index >= SYSTEM_CARD_COUNT && self.selected_index - SYSTEM_CARD_COUNT < self.games.len() {
+            self.games[self.selected_index - SYSTEM_CARD_COUNT].id
         } else {
             ""
         }
@@ -2091,7 +3050,7 @@ impl LauncherHubApp {
                 } else if game_id == "gow_coo" || game_id == "gow_gos" {
                     8
                 } else if game_id == "gow3" {
-                    8
+                    9
                 } else {
                     3
                 }
@@ -2140,7 +3099,7 @@ impl LauncherHubApp {
                 match self.hub_content_focus_idx {
                     0 => 1,
                     1 => {
-                        let has_path = self.games.get(self.selected_index.saturating_sub(3)).map_or(false, |g| {
+                        let has_path = self.games.get(self.selected_index.saturating_sub(SYSTEM_CARD_COUNT)).map_or(false, |g| {
                             self.config.games.get(g.id).map_or(false, |c| !c.game_path.is_empty())
                         });
                         if game_id == "gow3" {
@@ -2258,14 +3217,15 @@ impl LauncherHubApp {
                     }
                 } else if game_id == "gow3" {
                     match self.hub_content_focus_idx {
-                        0 => 1, // Async Readbacks
-                        1 => 1, // Delta Time Lock
-                        2 => 1, // Skip Cinematics
-                        3 => 1, // VRAM GC Budget (slider)
-                        4 => 1, // Python dependency
-                        5 => 1, // Engine dependency
-                        6 => 1, // Shaders dependency
-                        7 => 2, // Import saves/shaders (col 0: Import, col 1: Pick)
+                        0 => 1, // Delta Time
+                        1 => 1, // Vulkan Readback
+                        2 => 1, // Async Readbacks
+                        3 => 1, // DMEM (slider)
+                        4 => 1, // VRAM GC Budget (slider)
+                        5 => 1, // Python dependency
+                        6 => 1, // Engine dependency
+                        7 => 1, // Shaders dependency
+                        8 => 2, // Import saves/shaders (col 0: Import, col 1: Pick)
                         _ => 1,
                     }
                 } else {
@@ -2332,7 +3292,7 @@ impl LauncherHubApp {
             }
         } else if self.hub_tab == 2 {
             if game_id == "gow3" {
-                return self.hub_content_focus_idx == 3;
+                return matches!(self.hub_content_focus_idx, 3 | 4);
             } else if game_id == "gow_a" {
                 return matches!(self.hub_content_focus_idx, 1 | 9);
             }
@@ -2364,6 +3324,15 @@ impl LauncherHubApp {
             self.audio.play_nav();
         } else if self.hub_tab == 2 {
             if game_id == "gow3" && self.hub_content_focus_idx == 3 {
+                if let Some((dir, gow_c)) = &mut self.gow3_config {
+                    let cur = gow_c.dmem_mb as i64;
+                    let next = (cur + direction as i64 * 256).clamp(1024, 16384) as u64;
+                    gow_c.dmem_mb = next;
+                    let _ = gow_c.save_sync(dir);
+                    self.audio.play_nav();
+                    self.status_msg = Some((format!("GOW3 DMEM Havuzu: {} MB", next), false));
+                }
+            } else if game_id == "gow3" && self.hub_content_focus_idx == 4 {
                 if let Some((dir, gow_c)) = &mut self.gow3_config {
                     let cur = gow_c.vram_gc_budget_mb as i64;
                     let next = (cur + direction as i64 * 256).clamp(512, 16384) as u64;
@@ -2796,7 +3765,7 @@ impl LauncherHubApp {
                         if self.hub_content_focus_col < presets.len() {
                             let chosen = presets[self.hub_content_focus_col];
                             if let Some((dir, gow_c)) = &mut self.gow3_config {
-                                gow_c.graphic_preset = chosen.to_string();
+                                gow_c.apply_preset(chosen);
                                 let _ = gow_c.save_sync(dir);
                                 self.audio.play_confirm();
                                 self.status_msg = Some((format!("Ön ayar '{}' uygulandı!", chosen), false));
@@ -2823,6 +3792,7 @@ impl LauncherHubApp {
                         let _ = self.config.save(&self.base_dir);
                         self.audio.play_confirm();
                     }
+                    #[cfg(not(windows))]
                     6 => {
                         let cur = self.config.games.entry("gow3".to_string()).or_default().gamemode_enabled;
                         self.config.games.entry("gow3".to_string()).or_default().gamemode_enabled = !cur;
@@ -2830,6 +3800,8 @@ impl LauncherHubApp {
                         self.audio.play_confirm();
                         self.status_msg = Some((format!("GameMode {}: Oyun başlatılırken {} kullanılacak.", if !cur { "AÇIK" } else { "KAPALI" }, if !cur { crate::platform::gamemode_engine_name() } else { "standart mod" }), false));
                     }
+                    #[cfg(windows)]
+                    6 => {}
                     7 => {
                         if self.hub_content_focus_col == 0 {
                             if let Some((gow3_dir, _)) = &self.gow3_config {
@@ -2852,9 +3824,7 @@ impl LauncherHubApp {
                             }
                         } else {
                             self.audio.play_confirm();
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                self.import_source_path = Some(folder);
-                            }
+                            self.trigger_ui_dialog("gow3_import");
                         }
                     }
                     8 => {
@@ -3208,54 +4178,69 @@ impl LauncherHubApp {
                     _ => {}
                 }
             } else if game_id == "gow3" {
-                if let Some((dir, gow_c)) = &mut self.gow3_config {
-                    match self.hub_content_focus_idx {
-                        0 => {
+                match self.hub_content_focus_idx {
+                    0 => {
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
                             gow_c.patch_delta_time = !gow_c.patch_delta_time;
                             let _ = gow_c.save_sync(dir);
                             self.audio.play_confirm();
                             self.status_msg = Some((format!("Delta Time Düzeltmesi: {}", if gow_c.patch_delta_time { "AÇIK" } else { "KAPALI" }), false));
                         }
-                        1 => {
+                    }
+                    1 => {
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
                             gow_c.patch_readbacks = !gow_c.patch_readbacks;
                             let _ = gow_c.save_sync(dir);
                             self.audio.play_confirm();
                             self.status_msg = Some((format!("Vulkan Readback Düzeltmesi: {}", if gow_c.patch_readbacks { "AÇIK" } else { "KAPALI" }), false));
                         }
-                        2 => {
+                    }
+                    2 => {
+                        if let Some((dir, gow_c)) = &mut self.gow3_config {
                             gow_c.async_readbacks = !gow_c.async_readbacks;
                             let _ = gow_c.save_sync(dir);
                             self.audio.play_confirm();
                             self.status_msg = Some((format!("Eşzamansız Geri Okuma (Async Readbacks): {}", if gow_c.async_readbacks { "AÇIK" } else { "KAPALI" }), false));
                         }
-                        3 => {
-                            self.step_slider(1);
-                        }
-                        4 => {
-                            let py_status = crate::dependency_manager::DependencyManager::check_python(&self.base_dir);
-                            if !matches!(py_status, crate::dependency_manager::DependencyStatus::Ready(_)) {
-                                self.audio.play_confirm();
-                                let (tx, _rx) = std::sync::mpsc::channel();
-                                crate::dependency_manager::DependencyManager::start_download_python(&self.base_dir, tx);
-                                self.status_msg = Some(("Python taşınabilir paketi arka planda indiriliyor...".into(), false));
-                            }
-                        }
-                        5 => {
-                            let eng_status = crate::dependency_manager::DependencyManager::check_engine(&self.base_dir);
-                            if !matches!(eng_status, crate::dependency_manager::DependencyStatus::Ready(_)) {
-                                self.audio.play_confirm();
-                                let (tx, _rx) = std::sync::mpsc::channel();
-                                crate::dependency_manager::DependencyManager::start_download_engine(&self.base_dir, tx);
-                                self.status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
-                            }
-                        }
-                        6 => {
+                    }
+                    3 | 4 => {
+                        self.step_slider(1);
+                    }
+                    5 => {
+                        let py_status = crate::dependency_manager::DependencyManager::check_python(&self.base_dir);
+                        if !matches!(py_status, crate::dependency_manager::DependencyStatus::Ready(_))
+                            && !self.dependency_task_active
+                        {
                             self.audio.play_confirm();
-                            let (tx, _rx) = std::sync::mpsc::channel();
-                            crate::dependency_manager::DependencyManager::start_download_shaders(&self.base_dir, tx);
+                            self.dependency_task_active = true;
+                            self.dependency_task_name = "Python 3.11".into();
+                            crate::dependency_manager::DependencyManager::start_download_python(&self.base_dir, self.dependency_tx.clone());
+                            self.status_msg = Some(("Python taşınabilir paketi arka planda indiriliyor...".into(), false));
+                        }
+                    }
+                    6 => {
+                        let eng_status = crate::dependency_manager::DependencyManager::check_engine(&self.base_dir);
+                        if !matches!(eng_status, crate::dependency_manager::DependencyStatus::Ready(_))
+                            && !self.dependency_task_active
+                        {
+                            self.audio.play_confirm();
+                            self.dependency_task_active = true;
+                            self.dependency_task_name = "GOW3 Motoru".into();
+                            crate::dependency_manager::DependencyManager::start_download_engine(&self.base_dir, self.dependency_tx.clone());
+                            self.status_msg = Some(("GOW3 oyun motoru indiriliyor...".into(), false));
+                        }
+                    }
+                    7 => {
+                        if !self.dependency_task_active {
+                            self.audio.play_confirm();
+                            self.dependency_task_active = true;
+                            self.dependency_task_name = "Shader Paketi".into();
+                            crate::dependency_manager::DependencyManager::start_download_shaders(&self.base_dir, self.dependency_tx.clone());
                             self.status_msg = Some(("Shader önbelleği açılıyor ve kuruluyor...".into(), false));
                         }
-                        7 => {
+                    }
+                    8 => {
+                        if let Some((dir, _)) = &self.gow3_config {
                             if self.hub_content_focus_col == 0 {
                                 if !self.import_in_progress {
                                     if self.import_source_path.is_none() {
@@ -3275,13 +4260,11 @@ impl LauncherHubApp {
                                 }
                             } else {
                                 self.audio.play_confirm();
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    self.import_source_path = Some(folder);
-                                }
+                                self.trigger_ui_dialog("gow3_import");
                             }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         } else if self.hub_tab == 3 {
@@ -3498,31 +4481,11 @@ impl LauncherHubApp {
                 match self.bios_content_focus_col {
                     0 => {
                         self.audio.play_nav();
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&folder);
-                            self.pcsx2_bios_dir = folder.clone();
-                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&folder);
-                            self.status_msg = Some((format!("PCSX2 BIOS klasörü '{}' olarak ayarlandı.", folder.display()), false));
-                        }
+                        self.trigger_ui_dialog("bios_dir");
                     }
                     1 => {
                         self.audio.play_nav();
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("PlayStation 2 BIOS", &["bin", "rom0", "rom1", "erom"])
-                            .set_title("Dışarıdan BIOS Dosyası Seç")
-                            .pick_file()
-                        {
-                            match crate::bios_firmware_manager::BiosFirmwareManager::import_pcsx2_bios_file(&file) {
-                                Ok(imported_name) => {
-                                    self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
-                                    self.audio.play_confirm();
-                                    self.status_msg = Some((format!("BIOS dosyası '{}' başarıyla eklendi!", imported_name), false));
-                                }
-                                Err(e) => {
-                                    self.status_msg = Some((e, true));
-                                }
-                            }
-                        }
+                        self.trigger_ui_dialog("bios_import");
                     }
                     2 => {
                         if let Some(def) = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir() {
@@ -3536,33 +4499,99 @@ impl LauncherHubApp {
                     _ => {}
                 }
             } else if self.bios_content_focus_idx <= self.pcsx2_bios_list.len() {
+                if !self.is_pcsx2_installed() {
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "BIOS dosyaları klasörden listelendi; ancak aktif BIOS seçimi yapabilmek için sistemde PCSX2 kurulu olmalı veya Gereksinimler Merkezinden .exe / çalıştırıcı dosyası seçilmiş olmalıdır.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                    return;
+                }
                 let item_idx = self.bios_content_focus_idx - 1;
                 if let Some(item) = self.pcsx2_bios_list.get(item_idx) {
                     let fn_name = item.filename.clone();
                     let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_active_bios(&fn_name);
                     self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
                     self.audio.play_confirm();
-                    self.status_msg = Some((format!("✓ Aktif PCSX2 BIOS: {}", fn_name), false));
+                    self.set_status(format!("✓ Aktif PCSX2 BIOS: {}", fn_name), false);
                 }
-            } else {
+            } else if self.bios_content_focus_idx == self.pcsx2_bios_list.len() + 1 {
+                if !self.is_pcsx2_installed() {
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "Fast Boot ayarını uygulayabilmek için önce PCSX2 emülatörünü kurmalı veya Gereksinimler Merkezinden göstermelisiniz.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                    return;
+                }
                 self.pcsx2_fast_boot = !self.pcsx2_fast_boot;
                 let _ = crate::bios_firmware_manager::BiosFirmwareManager::set_fast_boot(self.pcsx2_fast_boot);
                 self.audio.play_confirm();
-                self.status_msg = Some((format!("PCSX2 Fast Boot: {}", if self.pcsx2_fast_boot { "AÇIK" } else { "KAPALI" }), false));
+                self.set_status(format!("PCSX2 Fast Boot: {}", if self.pcsx2_fast_boot { "AÇIK" } else { "KAPALI" }), false);
+            } else {
+                if !self.is_pcsx2_installed() {
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "Hızlandırma profili uygulayabilmek için önce PCSX2 emülatörünü kurmalı veya Gereksinimler Merkezinden seçmelisiniz.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                    return;
+                }
+                let profile = match self.bios_content_focus_col {
+                    0 => crate::bios_firmware_manager::Pcsx2SpeedProfile::SafeDefault,
+                    1 => crate::bios_firmware_manager::Pcsx2SpeedProfile::BalancedMtvu,
+                    _ => crate::bios_firmware_manager::Pcsx2SpeedProfile::MaxPerformance,
+                };
+                self.audio.play_confirm();
+                self.apply_pcsx2_speed_profile(profile);
             }
         } else {
+            let has_pup = self.selected_ps3_pup_path.is_some();
             if self.bios_content_focus_idx == 0 {
                 if self.bios_content_focus_col == 0 {
                     self.audio.play_confirm();
-                    self.start_pup_download_and_install();
-                } else {
-                    if let Some(pup_file) = rfd::FileDialog::new()
-                        .add_filter("PlayStation 3 Update Package", &["PUP", "pup"])
-                        .set_title("PS3UPDAT.PUP Dosyasını Seç")
-                        .pick_file()
-                    {
-                        self.audio.play_confirm();
-                        self.install_local_pup_file(pup_file);
+                    self.trigger_ui_dialog("ps3_pup");
+                } else if has_pup {
+                    self.selected_ps3_pup_path = None;
+                    self.audio.play_back();
+                    self.set_status("Seçili .PUP dosyası temizlendi.", false);
+                }
+            } else if has_pup && self.bios_content_focus_idx == 1 {
+                if let Some(file) = self.selected_ps3_pup_path.clone() {
+                    self.audio.play_confirm();
+                    self.install_local_pup_file(file);
+                }
+            } else {
+                self.audio.play_confirm();
+                let rpcs3_bin = self
+                    .config
+                    .games
+                    .get("gow_a")
+                    .map(|g| g.emulator_bin.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                match crate::bios_firmware_manager::BiosFirmwareManager::launch_virtual_ps3_vsh_with_bin(rpcs3_bin) {
+                    Ok(child) => {
+                        self.audio.pause_bgm();
+                        self.set_status("🎮 Sanal PlayStation 3 (XMB/VSH) başarıyla başlatıldı!", false);
+                        self.running_game = Some(RunningProcessInfo {
+                            child,
+                            game_title: "PlayStation 3 XMB / VSH".into(),
+                            game_id: "ps3_vsh".into(),
+                            start_time: Instant::now(),
+                            gamemode_guard: crate::platform::LinuxGameModeGuard::acquire(false),
+                        });
+                        self.game_transition.enter_running();
+                    }
+                    Err(e) => {
+                        self.audio.play_back();
+                        self.set_status(format!("Sanal PS3 başlatılamadı: {}", e), true);
+                        self.show_popup(crate::ps4_ui::PopupModal::error("Sanal PS3 Başlatılamadı", e));
                     }
                 }
             }
@@ -3574,23 +4603,7 @@ impl LauncherHubApp {
         match self.top_hub_focus_idx {
             0 => {
                 if self.top_hub_focus_col == 0 {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Resim Dosyaları", &["png", "jpg", "jpeg", "webp"])
-                        .set_title("Özel Profil Resmi Seç")
-                        .pick_file()
-                    {
-                        let path_str = file.to_string_lossy().to_string();
-                        if let Some(c) = ctx {
-                            if self.textures.reload_avatar(c, &file) {
-                                self.config.user_avatar_path = path_str;
-                                let _ = self.config.save(&self.base_dir);
-                                self.status_msg = Some(("Profil resmi başarıyla güncellendi!".to_string(), false));
-                            }
-                        } else {
-                            self.config.user_avatar_path = path_str;
-                            let _ = self.config.save(&self.base_dir);
-                        }
-                    }
+                    self.trigger_ui_dialog("avatar");
                 } else {
                     self.config.user_avatar_path.clear();
                     let _ = self.config.save(&self.base_dir);
@@ -3606,16 +4619,177 @@ impl LauncherHubApp {
                 self.open_trophies = true;
             }
             3 => {
+                self.top_hub_open = false;
+                if self.top_hub_focus_col == 0 {
+                    self.launcher_settings_open = true;
+                    self.sync_launcher_settings_col();
+                } else {
+                    self.bios_hub_open = true;
+                }
+            }
+            4 => {
+                self.request_exit_flow();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sync_launcher_settings_col(&mut self) {
+        self.launcher_settings_focus_col = match self.launcher_settings_focus_idx {
+            0 => if self.config.display_mode == "Tam Ekran" { 1 } else { 0 },
+            1 => {
+                let eff = self.config.effective_refresh_hz(self.hardware.refresh_rate_hz);
+                LauncherConfig::REFRESH_RATE_OPTIONS
+                    .iter()
+                    .position(|&hz| hz == eff)
+                    .unwrap_or(0)
+            }
+            9 => match self.config.controller_prompt_mode {
+                crate::gamepad::ControllerPromptMode::PlayStation => 1,
+                crate::gamepad::ControllerPromptMode::Xbox => 2,
+                crate::gamepad::ControllerPromptMode::Keyboard => 3,
+                crate::gamepad::ControllerPromptMode::Auto => 0,
+            },
+            10 => {
+                if self.config.background_theme.color_preset == "custom_rgb" {
+                    crate::config::BackgroundThemeConfig::PRESETS.len()
+                } else {
+                    crate::config::BackgroundThemeConfig::PRESETS
+                        .iter()
+                        .position(|&(id, _, _, _)| id == self.config.background_theme.color_preset)
+                        .unwrap_or(0)
+                }
+            }
+            _ => 0,
+        };
+    }
+
+    pub fn step_launcher_settings_horizontal(&mut self, dir: i32) {
+        match self.launcher_settings_focus_idx {
+            0 => {
+                self.launcher_settings_focus_col = if dir > 0 { 1 } else { 0 };
+                self.audio.play_nav();
+            }
+            1 => {
+                let opts = LauncherConfig::available_refresh_options(self.hardware.refresh_rate_hz);
+                if dir > 0 && self.launcher_settings_focus_col + 1 < opts.len() {
+                    self.launcher_settings_focus_col += 1;
+                    self.audio.play_nav();
+                } else if dir < 0 && self.launcher_settings_focus_col > 0 {
+                    self.launcher_settings_focus_col -= 1;
+                    self.audio.play_nav();
+                }
+            }
+            6 => {
+                let delta = (dir as f32) * 0.05;
+                self.config.sfx_volume = (self.config.sfx_volume + delta).clamp(0.0, 1.0);
+                self.audio.set_sfx_volume(self.config.sfx_volume);
+                let _ = self.config.save(&self.base_dir);
+                self.audio.play_nav();
+            }
+            8 => {
+                let delta = (dir as f32) * 0.05;
+                self.config.music_volume = (self.config.music_volume + delta).clamp(0.0, 1.0);
+                self.audio.set_music_volume(self.config.music_volume);
+                let _ = self.config.save(&self.base_dir);
+                self.audio.play_nav();
+            }
+            9 => {
+                if dir > 0 && self.launcher_settings_focus_col < 3 {
+                    self.launcher_settings_focus_col += 1;
+                    self.audio.play_nav();
+                } else if dir < 0 && self.launcher_settings_focus_col > 0 {
+                    self.launcher_settings_focus_col -= 1;
+                    self.audio.play_nav();
+                }
+            }
+            10 => {
+                let max_c = crate::config::BackgroundThemeConfig::PRESETS.len();
+                if dir > 0 && self.launcher_settings_focus_col < max_c {
+                    self.launcher_settings_focus_col += 1;
+                    self.audio.play_nav();
+                } else if dir < 0 && self.launcher_settings_focus_col > 0 {
+                    self.launcher_settings_focus_col -= 1;
+                    self.audio.play_nav();
+                }
+            }
+            13 => {
+                let max_c = if !self.config.background_theme.custom_image_path.trim().is_empty() { 2 } else { 1 };
+                if dir > 0 && self.launcher_settings_focus_col < max_c {
+                    self.launcher_settings_focus_col += 1;
+                    self.audio.play_nav();
+                } else if dir < 0 && self.launcher_settings_focus_col > 0 {
+                    self.launcher_settings_focus_col -= 1;
+                    self.audio.play_nav();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn activate_current_launcher_settings_item(&mut self, ctx: Option<&egui::Context>) {
+        match self.launcher_settings_focus_idx {
+            0 => {
+                self.audio.play_confirm();
+                let mode = if self.launcher_settings_focus_col == 1 { "Tam Ekran" } else { "Pencereli" };
+                self.set_display_mode(mode, ctx);
+                self.set_status(format!("Görüntüleme modu '{}' olarak ayarlandı.", self.config.display_mode), false);
+            }
+            1 => {
+                let detected_hz = self.hardware.refresh_rate_hz.max(60);
+                let opts = LauncherConfig::available_refresh_options(detected_hz);
+                if let Some(&(hz, unlocked)) = opts.get(self.launcher_settings_focus_col) {
+                    if unlocked {
+                        self.audio.play_confirm();
+                        self.config.target_refresh_hz = hz;
+                        let _ = self.config.save(&self.base_dir);
+                        self.set_status(format!("Arayüz yenileme hızı {} Hz olarak ayarlandı.", hz), false);
+                    } else {
+                        self.audio.play_back();
+                        self.set_status(
+                            format!("{} Hz kilitli: Algılanan ekranınız en fazla {} Hz destekliyor.", hz, detected_hz),
+                            true,
+                        );
+                    }
+                }
+            }
+            2 => {
+                self.audio.play_confirm();
+                self.config.startup_intro_enabled = !self.config.startup_intro_enabled;
+                let _ = self.config.save(&self.base_dir);
+                self.set_status(
+                    format!(
+                        "Açılış animasyonu {}.",
+                        if self.config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
+                    ),
+                    false,
+                );
+            }
+            3 => {
+                self.audio.play_confirm();
+                self.config.direct_exit_enabled = !self.config.direct_exit_enabled;
+                let _ = self.config.save(&self.base_dir);
+                self.set_status(
+                    format!(
+                        "Doğrudan çıkış {}.",
+                        if self.config.direct_exit_enabled { "AÇIK" } else { "KAPALI (Onay Sorulacak)" }
+                    ),
+                    false,
+                );
+            }
+            4 => {
+                self.audio.play_confirm();
+                self.cycle_game_sort_mode();
+            }
+            5 => {
+                self.audio.play_confirm();
                 self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
                 self.audio.sfx_enabled = self.config.sound_effects_enabled;
                 let _ = self.config.save(&self.base_dir);
             }
-            4 => {
-                self.config.sfx_volume = (self.config.sfx_volume + 0.1).clamp(0.0, 1.0);
-                self.audio.set_sfx_volume(self.config.sfx_volume);
-                let _ = self.config.save(&self.base_dir);
-            }
-            5 => {
+            6 => self.step_launcher_settings_horizontal(1),
+            7 => {
+                self.audio.play_confirm();
                 self.config.music_enabled = !self.config.music_enabled;
                 self.audio.set_music_enabled(self.config.music_enabled);
                 if self.config.music_enabled {
@@ -3623,33 +4797,64 @@ impl LauncherHubApp {
                 }
                 let _ = self.config.save(&self.base_dir);
             }
-            6 => {
-                self.config.music_volume = (self.config.music_volume + 0.1).clamp(0.0, 1.0);
-                self.audio.set_music_volume(self.config.music_volume);
-                let _ = self.config.save(&self.base_dir);
-            }
-            7 => {
-                self.top_hub_open = false;
-                self.bios_hub_open = true;
-            }
-            8 => {
-                let mode = if self.top_hub_focus_col == 1 { "Tam Ekran" } else { "Pencereli" };
-                self.set_display_mode(mode, ctx);
-                self.status_msg = Some((format!("Görüntüleme modu '{}' olarak ayarlandı.", self.config.display_mode), false));
-            }
+            8 => self.step_launcher_settings_horizontal(1),
             9 => {
-                self.config.startup_intro_enabled = !self.config.startup_intro_enabled;
-                let _ = self.config.save(&self.base_dir);
-                self.status_msg = Some((
-                    format!(
-                        "Açılış animasyonu {}.",
-                        if self.config.startup_intro_enabled { "AÇIK" } else { "KAPALI (Doğrudan Ana Ekran)" }
-                    ),
-                    false,
-                ));
+                self.audio.play_confirm();
+                let modes = [
+                    (crate::gamepad::ControllerPromptMode::Auto, "Otomatik"),
+                    (crate::gamepad::ControllerPromptMode::PlayStation, "PlayStation"),
+                    (crate::gamepad::ControllerPromptMode::Xbox, "Xbox"),
+                    (crate::gamepad::ControllerPromptMode::Keyboard, "Klavye"),
+                ];
+                if let Some(&(m, label)) = modes.get(self.launcher_settings_focus_col) {
+                    self.config.controller_prompt_mode = m;
+                    self.gamepad.prompt_mode = m;
+                    let _ = self.config.save(&self.base_dir);
+                    self.set_status(format!("Kontrolcü ikonları '{}' olarak ayarlandı.", label), false);
+                }
             }
             10 => {
-                self.top_hub_open = false;
+                self.audio.play_confirm();
+                if let Some(&(id, label, _, _)) = crate::config::BackgroundThemeConfig::PRESETS.get(self.launcher_settings_focus_col) {
+                    self.config.background_theme.color_preset = id.to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    self.set_status(format!("Arka plan teması '{}' olarak ayarlandı.", label), false);
+                } else {
+                    self.config.background_theme.color_preset = "custom_rgb".to_string();
+                    let _ = self.config.save(&self.base_dir);
+                    self.set_status("Özel RGB tema modu seçildi.", false);
+                }
+            }
+            11 => {
+                self.audio.play_confirm();
+                self.config.background_theme.normal_waves_enabled = !self.config.background_theme.normal_waves_enabled;
+                let _ = self.config.save(&self.base_dir);
+            }
+            12 => {
+                self.audio.play_confirm();
+                self.config.background_theme.normal_ps_symbols_enabled = !self.config.background_theme.normal_ps_symbols_enabled;
+                let _ = self.config.save(&self.base_dir);
+            }
+            13 => {
+                if self.launcher_settings_focus_col == 0 {
+                    self.audio.play_confirm();
+                    self.trigger_ui_dialog("custom_bg");
+                } else if self.launcher_settings_focus_col == 1 {
+                    self.audio.play_confirm();
+                    self.bg_theme_modal.draft = self.config.background_theme.clone();
+                    self.bg_theme_modal.has_unsaved_preview_tex = false;
+                    self.bg_theme_modal.preview_discovery = false;
+                    self.bg_theme_modal.focus_idx = 0;
+                    self.bg_theme_modal.focus_col = 0;
+                    self.bg_theme_modal.open = true;
+                } else {
+                    self.audio.play_back();
+                    self.config.background_theme.custom_image_path.clear();
+                    self.textures.clear_custom_bg();
+                    self.textures.clear_custom_bg_preview();
+                    let _ = self.config.save(&self.base_dir);
+                    self.set_status("Özel arka plan görseli kaldırıldı.", false);
+                }
             }
             _ => {}
         }
@@ -3657,8 +4862,8 @@ impl LauncherHubApp {
 
     /// Handles drag & drop files and folders dropped directly onto the window
     pub fn handle_dropped_path(&mut self, path: PathBuf) {
-        let target_game_id: Option<String> = if self.selected_index >= 3 {
-            let cur_id = self.games[self.selected_index - 3].id;
+        let target_game_id: Option<String> = if self.selected_index >= SYSTEM_CARD_COUNT {
+            let cur_id = self.games[self.selected_index - SYSTEM_CARD_COUNT].id;
             if crate::scanner::validate_game_path_for_id(cur_id, &path).is_ok() {
                 Some(cur_id.to_string())
             } else {
@@ -3673,7 +4878,11 @@ impl LauncherHubApp {
             match crate::scanner::validate_game_path_for_id(&game_id, &path) {
                 Ok(valid_path) => {
                     self.config.games.entry(game_id.clone()).or_default().game_path = valid_path.to_string_lossy().to_string();
+                    crate::scanner::invalidate_link_status_cache();
                     let _ = self.config.save(&self.base_dir);
+                    if game_id == "gow_a" {
+                        self.reload_ascension_metadata();
+                    }
                     self.game_music.invalidate_game(&game_id);
                     self.sync_selected_game_music();
                     self.audio.play_confirm();
@@ -3684,7 +4893,8 @@ impl LauncherHubApp {
                 }
                 Err(err) => {
                     self.audio.play_back();
-                    self.status_msg = Some((err, true));
+                    self.set_status(&err, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Uyumsuz Oyun Dosyası", err));
                 }
             }
         } else {
@@ -3774,6 +4984,7 @@ impl LauncherHubApp {
     pub fn reset_game_path(&mut self, game_id: &str) {
         if let Some(cfg) = self.config.games.get_mut(game_id) {
             cfg.game_path.clear();
+            crate::scanner::invalidate_link_status_cache();
             let _ = self.config.save(&self.base_dir);
             self.audio.play_confirm();
             self.status_msg = Some(("Oyun dosya yolu bağlantısı sıfırlandı.".into(), false));
@@ -3789,8 +5000,6 @@ impl LauncherHubApp {
         let sfo_candidates = [
             p.join("PS3_GAME/PARAM.SFO"),
             p.join("PARAM.SFO"),
-            PathBuf::from("/home/screamangel/İndirilenler/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)/PS3_GAME/PARAM.SFO"),
-            PathBuf::from("/home/screamangel/Belgeler/gowa/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)/PS3_GAME/PARAM.SFO"),
         ];
 
         let mut disc_sfo_opt = None;
@@ -4239,6 +5448,10 @@ impl LauncherHubApp {
 }
 
 impl eframe::App for LauncherHubApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [4.0 / 255.0, 8.0 / 255.0, 18.0 / 255.0, 1.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let prev_hub_open = self.hub_open;
         let prev_hub_tab = self.hub_tab;
@@ -4290,6 +5503,23 @@ impl eframe::App for LauncherHubApp {
             }
         }
 
+        // Auto-expire transient green/red status messages after 4.5 seconds
+        if self.status_msg != self.last_seen_status_msg {
+            self.last_seen_status_msg = self.status_msg.clone();
+            self.status_msg_set_at = if self.status_msg.is_some() {
+                Some(Instant::now())
+            } else {
+                None
+            };
+        }
+        if let Some(set_at) = self.status_msg_set_at {
+            if set_at.elapsed() >= std::time::Duration::from_secs(4) {
+                self.status_msg = None;
+                self.last_seen_status_msg = None;
+                self.status_msg_set_at = None;
+            }
+        }
+
         // Poll Firmware Tasks
         while let Ok(msg) = self.fw_task_rx.try_recv() {
             match msg {
@@ -4302,13 +5532,15 @@ impl eframe::App for LauncherHubApp {
                     self.fw_task_active = false;
                     self.fw_progress_pct = 100.0;
                     self.ps3_firmware_info = crate::bios_firmware_manager::BiosFirmwareManager::detect_ps3_firmware();
-                    self.status_msg = Some((msg, false));
+                    self.set_status(&msg, false);
+                    self.show_popup(crate::ps4_ui::PopupModal::success("PS3 Firmware Kurulumu Tamamlandı", msg));
                     self.audio.play_confirm();
                     ctx.request_repaint();
                 }
                 HubTaskProgress::Error(err) => {
                     self.fw_task_active = false;
-                    self.status_msg = Some((err, true));
+                    self.set_status(&err, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Firmware Kurulum Hatası", err));
                     self.audio.play_back();
                     ctx.request_repaint();
                 }
@@ -4328,13 +5560,15 @@ impl eframe::App for LauncherHubApp {
                     self.pkg_progress_pct = 100.0;
                     self.reload_ascension_metadata();
                     self.check_ascension_updates_async();
-                    self.status_msg = Some((msg, false));
+                    self.set_status(&msg, false);
+                    self.show_popup(crate::ps4_ui::PopupModal::success("Ascension Güncellemesi Tamamlandı", msg));
                     self.audio.play_confirm();
                     ctx.request_repaint();
                 }
                 HubTaskProgress::Error(err) => {
                     self.pkg_download_active = false;
-                    self.status_msg = Some((err, true));
+                    self.set_status(&err, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Ascension Güncelleme Hatası", err));
                     self.audio.play_back();
                     ctx.request_repaint();
                 }
@@ -4367,6 +5601,7 @@ impl eframe::App for LauncherHubApp {
                 FilePickerResponse::Selected { game_id, path } => {
                     let game_title = self.games.iter().find(|g| g.id == game_id).map(|g| g.title).unwrap_or("Oyun");
                     self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
+                    crate::scanner::invalidate_link_status_cache();
                     let _ = self.config.save(&self.base_dir);
                     if game_id == "gow_a" {
                         self.reload_ascension_metadata();
@@ -4382,11 +5617,13 @@ impl eframe::App for LauncherHubApp {
                 }
                 FilePickerResponse::Invalid { game_id: _, error } => {
                     self.audio.play_back();
-                    self.status_msg = Some((error, true));
+                    self.set_status(&error, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Geçersiz Oyun Dosyası", error));
                     ctx.request_repaint();
                 }
                 FilePickerResponse::AutoScanSuccess { game_id, path } => {
                     self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
+                    crate::scanner::invalidate_link_status_cache();
                     let _ = self.config.save(&self.base_dir);
                     self.game_music.invalidate_game(&game_id);
                     self.sync_selected_game_music();
@@ -4434,7 +5671,103 @@ impl eframe::App for LauncherHubApp {
         // ----------------------------------------------------
         // PROCESS LIFECYCLE & MINIMALIST RUNNING OVERLAY
         // ----------------------------------------------------
-        let frame_dt = ui.input(|i| i.stable_dt).min(0.05).max(0.001);
+        let frame_now = Instant::now();
+        let frame_dt = frame_now
+            .duration_since(self.last_frame_instant)
+            .as_secs_f32()
+            .clamp(0.0005, 0.05);
+        self.last_frame_instant = frame_now;
+
+        while let Ok(dlg) = self.ui_dialog_rx.try_recv() {
+            match dlg {
+                UiDialogAction::AvatarImage(path) => {
+                    let path_str = path.to_string_lossy().to_string();
+                    if self.textures.reload_avatar(ui.ctx(), &path) {
+                        self.config.user_avatar_path = path_str;
+                        let _ = self.config.save(&self.base_dir);
+                        self.audio.play_confirm();
+                        self.set_status("Profil resmi başarıyla güncellendi!", false);
+                    } else {
+                        self.audio.play_back();
+                        self.set_status("Resim dosyası yüklenemedi. Lütfen geçerli bir resim seçin.", true);
+                    }
+                }
+                UiDialogAction::CustomBgImage(path) => {
+                    if self.textures.reload_custom_bg_preview(ui.ctx(), &path) {
+                        let was_preview_open = self.bg_theme_modal.open;
+                        if !was_preview_open {
+                            self.bg_theme_modal.draft = self.config.background_theme.clone();
+                        }
+                        let path_str = path.to_string_lossy().to_string();
+                        let same_existing = self.bg_theme_modal.draft.custom_image_path == path_str;
+                        self.image_crop_modal.image_path = path;
+                        self.image_crop_modal.crop_zoom = if same_existing {
+                            self.bg_theme_modal.draft.custom_image_crop_zoom.clamp(1.0, 3.0)
+                        } else {
+                            1.0
+                        };
+                        self.image_crop_modal.crop_offset_x = if same_existing {
+                            self.bg_theme_modal.draft.custom_image_crop_offset_x.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.image_crop_modal.crop_offset_y = if same_existing {
+                            self.bg_theme_modal.draft.custom_image_crop_offset_y.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.image_crop_modal.focus_idx = 3;
+                        self.image_crop_modal.focus_col = 0;
+                        self.image_crop_modal.reopen_preview_on_cancel = was_preview_open;
+                        self.bg_theme_modal.open = false;
+                        self.image_crop_modal.open = true;
+                        self.audio.play_confirm();
+                    } else {
+                        self.audio.play_back();
+                        self.set_status("Arka plan görseli yüklenemedi. Lütfen geçerli bir resim seçin.", true);
+                    }
+                }
+                UiDialogAction::Pcsx2BiosDir(folder) => {
+                    if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&folder) {
+                        self.audio.play_back();
+                        self.status_msg = Some((format!("BIOS klasörü değiştirilemedi: {}", e), true));
+                    } else {
+                        self.pcsx2_bios_dir = folder;
+                        self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                        self.last_bios_scan_time = Instant::now();
+                        self.audio.play_confirm();
+                        if self.pcsx2_bios_list.is_empty() {
+                            self.status_msg = Some(("⚠️ Seçilen klasörde herhangi bir PCSX2 BIOS dosyası bulunamadı!".into(), true));
+                        } else {
+                            self.status_msg = Some((format!("⚡ PCSX2 BIOS klasörü başarıyla güncellendi ({} BIOS bulundu)!", self.pcsx2_bios_list.len()), false));
+                        }
+                    }
+                }
+                UiDialogAction::Pcsx2BiosImport(file) => {
+                    match crate::bios_firmware_manager::BiosFirmwareManager::import_pcsx2_bios_file(&file) {
+                        Ok(filename) => {
+                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
+                            self.last_bios_scan_time = Instant::now();
+                            self.audio.play_confirm();
+                            self.status_msg = Some((format!("⚡ BIOS başarıyla içe aktarıldı ve aktif edildi: {}", filename), false));
+                        }
+                        Err(e) => {
+                            self.audio.play_back();
+                            self.status_msg = Some((format!("BIOS eklenemedi: {}", e), true));
+                        }
+                    }
+                }
+                UiDialogAction::Ps3PupFile(file) => {
+                    self.selected_ps3_pup_path = Some(file);
+                    self.status_msg = Some(("PS3 PUP dosyası seçildi. Kurulum için 'Kur' butonuna basınız.".into(), false));
+                }
+                UiDialogAction::Gow3ImportDir(folder) => {
+                    self.import_source_path = Some(folder);
+                }
+            }
+            ctx.request_repaint();
+        }
+
         let frame_elapsed_sec = self.start_time.elapsed().as_secs_f32();
         let mut transition_updated_this_frame = false;
 
@@ -4443,25 +5776,44 @@ impl eframe::App for LauncherHubApp {
                 Ok(Some(status)) => {
                     crate::log_info!("Oyun süreci kapandı (Oyun: {}, Çıkış Kodu: {:?})", proc.game_title, status);
                     let title = proc.game_title.clone();
+                    let gid = proc.game_id.clone();
                     let elapsed = proc.start_time.elapsed().as_secs();
+                    let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
                     self.config.total_play_time_seconds = self.config.total_play_time_seconds.saturating_add(elapsed);
-                    self.config.last_played_game = title.clone();
+                    if gid != "ps3_vsh" {
+                        self.config.last_played_game = title.clone();
+                        let gstats = self.config.per_game_stats.entry(gid).or_default();
+                        gstats.play_time_seconds = gstats.play_time_seconds.saturating_add(elapsed);
+                        gstats.last_played_at = now_ts;
+                        if self.config.game_sort_mode == crate::config::GameSortMode::LastPlayed {
+                            self.games = GameItem::sorted_catalog(self.config.game_sort_mode, &self.config.per_game_stats);
+                        }
+                    }
                     let _ = self.config.save(&self.base_dir);
                     self.running_game = None;
+                    self.gamepad.flush_events();
                     self.audio.resume_bgm();
                     self.update_discord_rpc();
                     self.arm_fullscreen_restore_after_game(&ctx);
                     self.game_transition.start_return();
-                    self.status_msg = Some((format!("{} süreci kapandı. Launcher aktifleşti.", title), false));
+                    self.set_status(format!("{} süreci kapandı. Launcher aktifleşti.", title), false);
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {
                     crate::log_warn!("Oyun süreci kontrol hatası: {}", e);
                     let elapsed = proc.start_time.elapsed().as_secs();
+                    let gid = proc.game_id.clone();
+                    let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
                     self.config.total_play_time_seconds = self.config.total_play_time_seconds.saturating_add(elapsed);
-                    self.config.last_played_game = proc.game_title.clone();
+                    if gid != "ps3_vsh" {
+                        self.config.last_played_game = proc.game_title.clone();
+                        let gstats = self.config.per_game_stats.entry(gid).or_default();
+                        gstats.play_time_seconds = gstats.play_time_seconds.saturating_add(elapsed);
+                        gstats.last_played_at = now_ts;
+                    }
                     let _ = self.config.save(&self.base_dir);
                     self.running_game = None;
+                    self.gamepad.flush_events();
                     self.audio.resume_bgm();
                     self.update_discord_rpc();
                     self.arm_fullscreen_restore_after_game(&ctx);
@@ -4487,7 +5839,7 @@ impl eframe::App for LauncherHubApp {
                         );
 
                         if clicked_kill {
-                            let _ = proc.child.kill();
+                            crate::platform::kill_process_tree(&mut proc.child);
                             crate::log_info!("Oyun kullanıcı komutuyla zorla kapatıldı.");
                         }
 
@@ -4495,14 +5847,18 @@ impl eframe::App for LauncherHubApp {
                         self.enforce_fullscreen_policy(&ctx, false);
                         self.was_window_focused = false;
 
+                        // Render live in-game Trophy Toast overlay while the game runs!
+                        let has_live_toast = self.render_active_trophy_toast(&ctx, None, true);
+
                         if self.game_transition.timer < crate::ps4_ui::GameTransitionAnim::BUTTON_ENTER_SEC + 0.12
                             || hovered
                             || clicked_kill
+                            || has_live_toast
                         {
                             ui.ctx().request_repaint();
                         } else {
-                            // Low-power poll once the entrance animation settles (~0% CPU/GPU)
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                            // Poll periodically so newly earned trophies appear promptly in-game
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                         }
                         return;
                     }
@@ -4513,32 +5869,71 @@ impl eframe::App for LauncherHubApp {
         // Background dependency task receiver
         if let Ok(res) = self.dependency_rx.try_recv() {
             self.dependency_task_active = false;
-            self.requirements_cache.refresh(&self.base_dir);
+            self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
             match res {
                 Ok(msg) => {
-                    self.status_msg = Some((msg, false));
+                    self.set_status(&msg, false);
+                    // Avoid double-popup if Linux guide popup was just opened via pkg_guide_rx
+                    if self.popup_modal.is_none() {
+                        self.show_popup(crate::ps4_ui::PopupModal::success("İşlem Tamamlandı", msg));
+                    }
                     self.audio.play_confirm();
                 }
                 Err(err) => {
-                    self.status_msg = Some((err, true));
+                    self.set_status(&err, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Kurulum / İndirme Hatası", err));
                     self.audio.play_back();
                 }
+            }
+        }
+
+        while let Ok(outcome) = self.pkg_guide_rx.try_recv() {
+            self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+            match outcome {
+                crate::dependency_manager::PackageInstallOutcome::ReadyMsg(msg) => {
+                    self.set_status(&msg, false);
+                    self.show_popup(crate::ps4_ui::PopupModal::success("Emülatör Hazır", msg));
+                    self.audio.play_confirm();
+                }
+                crate::dependency_manager::PackageInstallOutcome::CommandGuide { title, summary, commands, open_url } => {
+                    let mut p = crate::ps4_ui::PopupModal::info(title, summary);
+                    p.copy_command = Some(commands);
+                    p.open_url = open_url;
+                    self.show_popup(p);
+                }
+            }
+        }
+
+        while let Ok(msg) = self.custom_tool_rx.try_recv() {
+            match msg {
+                CustomToolPickerResponse::Selected { key, path } => {
+                    self.apply_custom_tool_binary(&key, &path);
+                }
+                CustomToolPickerResponse::Cancelled => {}
             }
         }
 
         // Poll connected gamepad status
         self.gamepad.refresh_connected();
 
-        // Check if any keyboard key was pressed to update glyphs to Keyboard mode
+        // Check if any keyboard key was actually pressed (ignore Key Release events)
         let any_key = ctx.input(|i| {
-            !i.events.is_empty() && i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))
+            !i.events.is_empty()
+                && i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
         });
         if any_key {
             self.gamepad.on_keyboard_used();
         }
 
+        let prev_focused = self.was_window_focused;
         // Enforce Fullscreen policy whenever "Tam Ekran" is configured (without stealing focus from foreground apps)
         self.enforce_fullscreen_policy(&ctx, true);
+        let is_window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if !prev_focused && is_window_focused {
+            self.gamepad.flush_events();
+        }
 
         // ----------------------------------------------------
         // OPTIONAL PS4-STYLE COLD-BOOT STARTUP INTRO (Stages 1–4)
@@ -4597,19 +5992,29 @@ impl eframe::App for LauncherHubApp {
                     screen_rect,
                     frame_elapsed_sec,
                     &self.startup_intro,
+                    &self.config.background_theme,
                 );
                 ctx.request_repaint();
                 return;
             }
         }
 
-        // Poll gamepad & keyboard navigation (paused while startup intro or launch transition plays)
+        // Poll gamepad & keyboard navigation (paused while startup intro, launch transition, or backgrounded window)
         if !self.game_transition.is_launching() && !self.startup_intro.is_active() {
-            let pad_actions = self.gamepad.poll_actions();
-            if !pad_actions.is_empty() {
-                self.handle_gamepad_inputs_with_ctx(&pad_actions, Some(&ctx));
+            if is_window_focused {
+                let pad_actions = self.gamepad.poll_actions();
+                if pad_actions.is_empty() {
+                    self.top_hub_down_arm_guard = false;
+                } else {
+                    self.handle_gamepad_inputs_with_ctx(&pad_actions, Some(&ctx));
+                }
+            } else {
+                self.gamepad.flush_events();
+                self.top_hub_down_arm_guard = false;
             }
             self.handle_keyboard_inputs(&ctx);
+        } else if !self.startup_intro.is_active() {
+            self.gamepad.flush_events();
         }
 
         let dt = frame_dt;
@@ -4625,9 +6030,13 @@ impl eframe::App for LauncherHubApp {
         }
 
         // Poll completed in-RAM game music extractions & handle debounced track switching
+        if self.game_music.poll_ffmpeg_ready() {
+            self.last_music_source_key.clear();
+            self.sync_selected_game_music();
+        }
         let decoded_tracks = self.game_music.poll_completed();
-        if !decoded_tracks.is_empty() && self.selected_index >= 3 {
-            if let Some(sel_game) = self.games.get(self.selected_index - 3) {
+        if !decoded_tracks.is_empty() && self.selected_index >= SYSTEM_CARD_COUNT {
+            if let Some(sel_game) = self.games.get(self.selected_index - SYSTEM_CARD_COUNT) {
                 if decoded_tracks.iter().any(|r| r.game_id == sel_game.id) {
                     self.sync_selected_game_music();
                 }
@@ -4643,9 +6052,9 @@ impl eframe::App for LauncherHubApp {
                 self.music_debounce_until = None;
                 self.sync_selected_game_music();
             }
-        } else if self.selected_index >= 3 && self.running_game.is_none() {
+        } else if self.selected_index >= SYSTEM_CARD_COUNT && self.running_game.is_none() {
             // Auto-detect if the user just linked/edited this game's ISO or folder path in Settings/Hub
-            if let Some(sel_game) = self.games.get(self.selected_index - 3) {
+            if let Some(sel_game) = self.games.get(self.selected_index - SYSTEM_CARD_COUNT) {
                 let path_str = self
                     .config
                     .games
@@ -4674,11 +6083,8 @@ impl eframe::App for LauncherHubApp {
             return;
         }
 
-        // 1. Dynamic Hero Card Sizing & Spring/LERP Animation (Square 1:1.04 format)
-        let base_w = (screen_rect.width() * 0.215).clamp(260.0, 280.0);
-        let base_h = base_w * 1.04;
-        let card_h = base_h;
-        let card_gap = 26.0;
+        // 1. Dynamic Responsive Hero Card Sizing (supports 1024x576 windowed through 4K fullscreen)
+        let (base_w, card_h, card_gap) = Ps4Dashboard::compute_hero_card_size(screen_rect);
 
         // Smooth scale for cards (stays uniform during CardIntro until all cards grow to normal size,
         // then smoothly blooms the selected card to focal 1.15x right as the blue frame appears!)
@@ -4693,7 +6099,7 @@ impl eframe::App for LauncherHubApp {
             } else {
                 0.90
             };
-            self.current_card_scale[i] += (target_scale - self.current_card_scale[i]) * (dt * 14.0).min(1.0);
+            self.current_card_scale[i] = exp_smooth(self.current_card_scale[i], target_scale, 14.0, dt);
         }
 
         // Cumulative target scroll position so selected card aligns perfectly at focus position
@@ -4702,23 +6108,23 @@ impl eframe::App for LauncherHubApp {
             let w = base_w * self.current_card_scale.get(i).copied().unwrap_or(1.0);
             target_scroll += w + card_gap;
         }
-        self.anim_scroll_x += (target_scroll - self.anim_scroll_x) * (dt * 13.0).min(1.0);
+        self.anim_scroll_x = exp_smooth(self.anim_scroll_x, target_scroll, 13.0, dt);
 
-        // Currently selected game index (if not System cards 0, 1 or 2)
-        let current_game_idx = if self.selected_index >= 3 {
-            Some(self.selected_index - 3)
+        // Currently selected game index (if not System cards 0..SYSTEM_CARD_COUNT)
+        let current_game_idx = if self.selected_index >= SYSTEM_CARD_COUNT {
+            Some(self.selected_index - SYSTEM_CARD_COUNT)
         } else {
             None
         };
 
         // Smooth Background Fade Through Black
-        let displayed_game_idx = if self.bg_fade.displayed_index >= 3 {
-            Some(self.bg_fade.displayed_index - 3)
+        let displayed_game_idx = if self.bg_fade.displayed_index >= SYSTEM_CARD_COUNT {
+            Some(self.bg_fade.displayed_index - SYSTEM_CARD_COUNT)
         } else {
             None
         };
         let displayed_game_ref = displayed_game_idx.and_then(|idx| self.games.get(idx));
-        let is_discovery = self.bg_fade.displayed_index == 2;
+        let is_discovery = self.bg_fade.displayed_index == 3;
         let black_overlay_opacity = self.bg_fade.black_opacity();
 
         // 1. Dynamic Background (Zero dark bands - fully clean cinematic background)
@@ -4731,26 +6137,30 @@ impl eframe::App for LauncherHubApp {
             black_overlay_opacity,
             &self.textures,
             &self.theme,
+            &self.config.background_theme,
         );
 
         // 2. PS4 Top Function Bar + 3. Hero Focus Carousel + 4. Minimalist Details HUD
-        // All fade cleanly to invisible during launch and grow smoothly back in on game exit.
-        let top_height = 56.0;
+        let top_height = if screen_rect.height() < 760.0 { 48.0 } else { 54.0 };
         let top_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), top_height));
-        let unlocked_trophies_count = self.trophy_manager.lock().map(|m| m.db.unlocked_count()).unwrap_or(0);
+        let unlocked_trophies_count = self
+            .trophy_manager
+            .lock()
+            .map(|m| m.db.unlocked_count())
+            .unwrap_or(0);
 
-        let carousel_top = top_height + 6.0;
-        let carousel_h = card_h * 1.15 + 60.0;
+        let carousel_top = top_height + 4.0;
+        let carousel_h = card_h * 1.15 + (if screen_rect.height() < 760.0 { 46.0 } else { 56.0 });
         let carousel_rect = Rect::from_min_size(
             Pos2::new(screen_rect.min.x, carousel_top),
             Vec2::new(screen_rect.width(), carousel_h),
         );
 
-        let info_y = carousel_rect.max.y + 10.0;
-        let footer_h = 32.0;
+        let info_y = carousel_rect.max.y + 6.0;
+        let footer_h = if screen_rect.height() < 700.0 { 28.0 } else { 32.0 };
         let info_rect = Rect::from_min_max(
             Pos2::new(screen_rect.min.x, info_y),
-            Pos2::new(screen_rect.max.x, screen_rect.max.y - footer_h - 4.0),
+            Pos2::new(screen_rect.max.x, (screen_rect.max.y - footer_h - 4.0).max(info_y + 40.0)),
         );
 
         let current_game_item = current_game_idx.and_then(|idx| self.games.get(idx).cloned());
@@ -4769,6 +6179,8 @@ impl eframe::App for LauncherHubApp {
         let mut clicked_start = false;
         let mut out_browse_game: Option<String> = None;
         let mut launched_card_rect: Option<Rect> = None;
+        let mut out_request_exit = false;
+        let mut out_cycle_sort = false;
         let prev_idx = self.selected_index;
 
         if chrome_alpha > 0.005 {
@@ -4784,8 +6196,9 @@ impl eframe::App for LauncherHubApp {
                     &self.textures,
                     &self.theme,
                     &mut self.top_hub_open,
-                    &mut self.open_bios_firmware_modal,
-                    &mut self.should_exit,
+                    &mut self.bios_hub_open,
+                    &mut out_request_exit,
+                    &mut out_cycle_sort,
                     unlocked_trophies_count,
                 );
             });
@@ -4799,6 +6212,8 @@ impl eframe::App for LauncherHubApp {
                 Ps4Dashboard::render_ps4_carousel(
                     ui,
                     carousel_rect,
+                    base_w,
+                    card_gap,
                     &self.games,
                     self.selected_index,
                     &mut self.selected_index,
@@ -4831,6 +6246,7 @@ impl eframe::App for LauncherHubApp {
                     self.selected_index,
                     current_game_item.as_ref(),
                     game_cfg_opt.as_ref(),
+                    &self.config,
                     &self.base_dir,
                     &mut self.audio,
                     &self.theme,
@@ -4839,9 +6255,18 @@ impl eframe::App for LauncherHubApp {
                     &mut self.hub_open,
                     &mut self.requirements_hub_open,
                     &mut self.bios_hub_open,
+                    &mut self.launcher_settings_open,
                     &mut self.status_msg,
+                    &mut out_cycle_sort,
                 );
             });
+        }
+
+        if out_cycle_sort {
+            self.cycle_game_sort_mode();
+        }
+        if out_request_exit {
+            self.request_exit_flow();
         }
 
         // Paint luminous cyan shockwave ripples at full opacity even while cards fade to transparent!
@@ -4879,27 +6304,41 @@ impl eframe::App for LauncherHubApp {
                     self.requirements_hub_open = false;
                     self.audio.play_back();
                     self.last_scroll_time = Instant::now();
+                } else if self.launcher_settings_open {
+                    self.launcher_settings_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
                 } else if !self.top_hub_open {
                     self.top_hub_open = true;
+                    self.top_hub_focus_idx = 0;
+                    self.top_hub_focus_col = 0;
+                    self.top_hub_up_arm_guard = true;
                     self.audio.play_confirm();
                     self.last_scroll_time = Instant::now();
                 }
             } else if scroll_y < -15.0 {
                 // Scroll DOWN gesture
                 if self.top_hub_open {
-                    self.top_hub_open = false;
-                    self.audio.play_back();
-                    self.last_scroll_time = Instant::now();
-                } else if !self.hub_open && !self.requirements_hub_open && !self.bios_hub_open {
+                    if scroll_y < -40.0 && self.last_scroll_time.elapsed().as_millis() > 450 {
+                        self.top_hub_open = false;
+                        self.audio.play_back();
+                        self.last_scroll_time = Instant::now();
+                    }
+                } else if !self.hub_open && !self.requirements_hub_open && !self.bios_hub_open && !self.launcher_settings_open {
                     if self.selected_index == 1 {
                         crate::log_info!("Mouse aşağı scroll: BIOS Hub açılıyor");
                         self.bios_hub_open = true;
                         self.audio.play_confirm();
                     } else if self.selected_index == 2 {
+                        crate::log_info!("Mouse aşağı scroll: Launcher Ayarları açılıyor");
+                        self.launcher_settings_open = true;
+                        self.sync_launcher_settings_col();
+                        self.audio.play_confirm();
+                    } else if self.selected_index == 3 {
                         crate::log_info!("Mouse aşağı scroll: Gereksinimler Hub açılıyor");
                         self.requirements_hub_open = true;
                         self.audio.play_confirm();
-                    } else if self.selected_index >= 3 {
+                    } else if self.selected_index >= SYSTEM_CARD_COUNT {
                         crate::log_info!("Mouse aşağı scroll: Game Hub açılıyor (Seçili Oyun: {})", self.selected_index);
                         self.hub_open = true;
                         self.audio.play_confirm();
@@ -4920,36 +6359,38 @@ impl eframe::App for LauncherHubApp {
             }
         }
 
-        // Animate Game Hub Progress
+        // Frame-rate-independent exponential drawer smoothing
         let target_hub = if self.hub_open { 1.0 } else { 0.0 };
-        self.anim_hub_progress += (target_hub - self.anim_hub_progress) * (dt * 12.0).min(1.0);
+        self.anim_hub_progress = exp_smooth(self.anim_hub_progress, target_hub, 12.0, dt);
 
-        // Animate Requirements Hub Progress
         let target_req = if self.requirements_hub_open { 1.0 } else { 0.0 };
-        self.anim_requirements_hub_progress += (target_req - self.anim_requirements_hub_progress) * (dt * 12.0).min(1.0);
+        self.anim_requirements_hub_progress = exp_smooth(self.anim_requirements_hub_progress, target_req, 12.0, dt);
 
-        // Animate BIOS Hub Progress
         let target_bios = if self.bios_hub_open { 1.0 } else { 0.0 };
-        self.anim_bios_hub_progress += (target_bios - self.anim_bios_hub_progress) * (dt * 12.0).min(1.0);
+        self.anim_bios_hub_progress = exp_smooth(self.anim_bios_hub_progress, target_bios, 12.0, dt);
 
-        // Animate Top Hub Progress
+        let target_ls = if self.launcher_settings_open { 1.0 } else { 0.0 };
+        self.anim_launcher_settings_progress = exp_smooth(self.anim_launcher_settings_progress, target_ls, 12.0, dt);
+
         let target_top = if self.top_hub_open { 1.0 } else { 0.0 };
-        self.anim_top_hub_progress += (target_top - self.anim_top_hub_progress) * (dt * 14.0).min(1.0);
+        self.anim_top_hub_progress = exp_smooth(self.anim_top_hub_progress, target_top, 14.0, dt);
 
         if clicked_start {
             self.launch_selected();
         }
 
-        // 5. PS4 Top Utility & Profile Hub Drawer
+        // 5. PS4 Top Utility & Profile Hub Drawer (Simplified)
+        let mut top_hub_req_exit = false;
+        let mut top_hub_open_settings = false;
         if self.anim_top_hub_progress > 0.001 {
-            let drawer_h = (screen_rect.height() * 0.76).max(420.0);
+            let drawer_h = (screen_rect.height() * 0.72).min(screen_rect.height() - footer_h).max(260.0);
             let slide_y = (self.anim_top_hub_progress - 1.0) * drawer_h;
             let drawer_rect = Rect::from_min_size(
                 Pos2::new(screen_rect.min.x, screen_rect.min.y + slide_y),
                 Vec2::new(screen_rect.width(), drawer_h),
             );
 
-            let mut out_avatar_path = None;
+            let mut out_request_avatar_picker = false;
             let mut out_reset_avatar = false;
 
             Ps4Dashboard::render_top_hub_drawer(
@@ -4962,28 +6403,20 @@ impl eframe::App for LauncherHubApp {
                 &self.theme,
                 &self.textures,
                 &mut self.top_hub_open,
-                &mut self.should_exit,
+                &mut top_hub_req_exit,
                 &mut self.status_msg,
                 &self.trophy_manager,
                 &mut self.open_trophies,
                 &mut self.bios_hub_open,
-                &mut out_avatar_path,
+                &mut top_hub_open_settings,
+                &mut out_request_avatar_picker,
                 &mut out_reset_avatar,
                 self.top_hub_focus_idx,
                 self.top_hub_focus_col,
             );
 
-            if let Some(path) = out_avatar_path {
-                let path_str = path.to_string_lossy().to_string();
-                if self.textures.reload_avatar(ui.ctx(), &path) {
-                    self.config.user_avatar_path = path_str;
-                    let _ = self.config.save(&self.base_dir);
-                    self.audio.play_confirm();
-                    self.status_msg = Some(("Profil resmi başarıyla güncellendi!".to_string(), false));
-                } else {
-                    self.audio.play_back();
-                    self.status_msg = Some(("Resim dosyası yüklenemedi. Lütfen geçerli bir resim seçin.".to_string(), true));
-                }
+            if out_request_avatar_picker {
+                self.trigger_ui_dialog("avatar");
             }
 
             if out_reset_avatar {
@@ -4992,14 +6425,132 @@ impl eframe::App for LauncherHubApp {
                 let default_avatar = self.base_dir.join("assets/ui/kratos_avatar.png");
                 let _ = self.textures.reload_avatar(ui.ctx(), &default_avatar);
                 self.audio.play_confirm();
-                self.status_msg = Some(("Profil resmi varsayılana sıfırlandı.".to_string(), false));
+                self.set_status("Profil resmi varsayılana sıfırlandı.", false);
+            }
+        }
+        if top_hub_open_settings {
+            self.top_hub_open = false;
+            self.launcher_settings_open = true;
+            self.sync_launcher_settings_col();
+        }
+        if top_hub_req_exit {
+            self.request_exit_flow();
+        }
+
+        // 5.5. Dedicated Launcher Settings Drawer (Card 2 — Ekran, Yenileme Hızı Hz, Ses, Kontrolcü & Tema)
+        let mut settings_cycle_sort = false;
+        let mut settings_pick_bg = false;
+        let mut settings_open_bg_studio = false;
+        let mut settings_clear_bg = false;
+        if self.anim_launcher_settings_progress > 0.005 {
+            let ls_h = (screen_rect.height() - top_height - footer_h).max(220.0);
+            let slide_offset = (1.0 - self.anim_launcher_settings_progress) * ls_h;
+            let target_top = top_height + slide_offset;
+            let target_bottom = (target_top + ls_h).min(screen_rect.max.y + ls_h);
+            let ls_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.min.x, target_top),
+                Pos2::new(screen_rect.max.x, target_bottom),
+            );
+            Ps4Dashboard::render_launcher_settings_drawer(
+                ui,
+                ls_rect,
+                &mut self.config,
+                &self.hardware,
+                &mut self.gamepad,
+                &self.base_dir,
+                &mut self.audio,
+                &self.theme,
+                &mut self.launcher_settings_open,
+                &mut self.status_msg,
+                &mut settings_cycle_sort,
+                &mut settings_pick_bg,
+                &mut settings_open_bg_studio,
+                &mut settings_clear_bg,
+                self.launcher_settings_focus_idx,
+                self.launcher_settings_focus_col,
+            );
+        }
+        if settings_cycle_sort {
+            self.cycle_game_sort_mode();
+        }
+        if settings_pick_bg {
+            self.trigger_ui_dialog("custom_bg");
+        }
+        if settings_open_bg_studio {
+            self.bg_theme_modal.draft = self.config.background_theme.clone();
+            self.bg_theme_modal.has_unsaved_preview_tex = false;
+            self.bg_theme_modal.preview_discovery = false;
+            self.bg_theme_modal.focus_idx = 0;
+            self.bg_theme_modal.focus_col = 0;
+            self.bg_theme_modal.open = true;
+        }
+        if settings_clear_bg {
+            self.config.background_theme.custom_image_path.clear();
+            self.config.background_theme.custom_image_crop_zoom = 1.0;
+            self.config.background_theme.custom_image_crop_offset_x = 0.0;
+            self.config.background_theme.custom_image_crop_offset_y = 0.0;
+            self.textures.clear_custom_bg();
+            self.textures.clear_custom_bg_preview();
+            let _ = self.config.save(&self.base_dir);
+            self.set_status("Özel arka plan görseli kaldırıldı.", false);
+        }
+
+        // 5.55. Pre-Preview Image Crop / Region Selection Pop-up
+        let mut crop_modal_action = crate::ps4_ui::ImageCropModalAction::None;
+        Ps4Dashboard::render_image_crop_modal(
+            &ctx,
+            &mut self.image_crop_modal,
+            &self.textures,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut crop_modal_action,
+        );
+        match crop_modal_action {
+            crate::ps4_ui::ImageCropModalAction::None => {}
+            crate::ps4_ui::ImageCropModalAction::ConfirmAndOpenPreview => {
+                self.confirm_image_crop_to_preview();
+            }
+            crate::ps4_ui::ImageCropModalAction::Cancel => {
+                self.cancel_image_crop_modal();
+            }
+        }
+
+        // 5.6. Live-Preview Background & Theme Customization Pop-up
+        let mut bg_modal_action = crate::ps4_ui::BackgroundThemeModalAction::None;
+        Ps4Dashboard::render_background_theme_modal(
+            &ctx,
+            &mut self.bg_theme_modal,
+            elapsed_sec,
+            &self.textures,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut bg_modal_action,
+        );
+        match bg_modal_action {
+            crate::ps4_ui::BackgroundThemeModalAction::None => {}
+            crate::ps4_ui::BackgroundThemeModalAction::PickImage => {
+                self.trigger_ui_dialog("custom_bg");
+            }
+            crate::ps4_ui::BackgroundThemeModalAction::OpenCrop => {
+                self.open_image_crop_for_draft(Some(&ctx));
+            }
+            crate::ps4_ui::BackgroundThemeModalAction::ClearImage => {
+                self.textures.clear_custom_bg_preview();
+            }
+            crate::ps4_ui::BackgroundThemeModalAction::SaveAndApply => {
+                self.apply_and_save_bg_theme_modal(Some(&ctx));
+            }
+            crate::ps4_ui::BackgroundThemeModalAction::Cancel => {
+                self.cancel_bg_theme_modal();
             }
         }
 
         // 6. Dedicated Requirements Hub Drawer (Bottom slide-up)
-        let mut clicked_req_action = false;
+        let mut req_action = crate::ps4_ui::RequirementsHubAction::None;
         if self.anim_requirements_hub_progress > 0.005 {
-            let req_hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+            let req_hub_h = (screen_rect.height() - top_height - footer_h).max(200.0);
             let slide_offset = (1.0 - self.anim_requirements_hub_progress) * req_hub_h;
             let target_top = top_height + slide_offset;
             let target_bottom = (target_top + req_hub_h).min(screen_rect.max.y + req_hub_h);
@@ -5014,28 +6565,50 @@ impl eframe::App for LauncherHubApp {
                 req_hub_rect,
                 &mut self.requirements_selected_item,
                 &self.requirements_cache,
+                &self.config.custom_tool_bins,
                 &mut self.audio,
                 &self.theme,
                 &self.gamepad.glyphs(),
                 &mut self.requirements_hub_open,
-                &mut self.status_msg,
+                &self.status_msg,
                 &self.dependency_tx,
                 self.dependency_task_active,
                 &self.dependency_task_name,
-                &mut clicked_req_action,
+                &mut req_action,
                 self.requirements_focus_pane,
             );
         }
 
         if self.requirements_hub_open && self.anim_requirements_hub_progress > 0.98 {
             if self.requirements_cache.last_checked.elapsed() > std::time::Duration::from_secs(5) && !self.dependency_task_active {
-                self.requirements_cache.refresh(&self.base_dir);
+                self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
             }
         }
 
-        if clicked_req_action {
-            self.execute_requirement_action(self.requirements_selected_item);
-            self.requirements_cache.refresh(&self.base_dir);
+        match req_action {
+            crate::ps4_ui::RequirementsHubAction::InstallOrDownload(idx) => {
+                self.execute_requirement_action(idx);
+                self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+            }
+            crate::ps4_ui::RequirementsHubAction::PickCustomBinary(idx) => {
+                self.pick_custom_tool_binary(idx);
+            }
+            crate::ps4_ui::RequirementsHubAction::ResetCustomBinary(idx) => {
+                self.reset_custom_tool_binary(idx);
+            }
+            crate::ps4_ui::RequirementsHubAction::ShowInstallCommands(idx) => {
+                let tool = match idx {
+                    0 => "pcsx2",
+                    1 => "ppsspp",
+                    _ => "rpcs3",
+                };
+                let (title, summary, cmds, url) = crate::dependency_manager::DependencyManager::build_linux_emulator_install_guide(tool);
+                let mut p = crate::ps4_ui::PopupModal::info(title, summary);
+                p.copy_command = Some(cmds);
+                p.open_url = Some(url.to_string());
+                self.show_popup(p);
+            }
+            crate::ps4_ui::RequirementsHubAction::None => {}
         }
 
         // 7. Dedicated BIOS & Firmware Hub Drawer (Bottom slide-up)
@@ -5051,7 +6624,7 @@ impl eframe::App for LauncherHubApp {
                 self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
             }
 
-            let bios_hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+            let bios_hub_h = (screen_rect.height() - top_height - footer_h).max(200.0);
             let slide_offset = (1.0 - self.anim_bios_hub_progress) * bios_hub_h;
             let target_top = top_height + slide_offset;
             let target_bottom = (target_top + bios_hub_h).min(screen_rect.max.y + bios_hub_h);
@@ -5061,10 +6634,12 @@ impl eframe::App for LauncherHubApp {
                 Pos2::new(screen_rect.max.x, target_bottom),
             );
 
+            let is_pcsx2_ok = self.is_pcsx2_installed();
             Ps4Dashboard::render_bios_hub_drawer(
                 ui,
                 bios_hub_rect,
                 &mut self.bios_firmware_tab,
+                is_pcsx2_ok,
                 &self.pcsx2_bios_dir,
                 &mut self.pcsx2_bios_list,
                 &mut self.pcsx2_fast_boot,
@@ -5091,7 +6666,7 @@ impl eframe::App for LauncherHubApp {
             if let Some(game) = current_game_item.as_ref() {
                 let mut game_cfg = self.config.games.entry(game.id.to_string()).or_default().clone();
 
-                let hub_h = (screen_rect.height() - top_height - footer_h).max(300.0);
+                let hub_h = (screen_rect.height() - top_height - footer_h).max(200.0);
                 let slide_offset = (1.0 - self.anim_hub_progress) * hub_h;
                 let target_top = top_height + slide_offset;
                 let target_bottom = (target_top + hub_h).min(screen_rect.max.y + hub_h);
@@ -5138,6 +6713,10 @@ impl eframe::App for LauncherHubApp {
                     self.pkg_progress_pct,
                     &self.pkg_task_msg,
                     &mut out_ascension_action,
+                    &self.dependency_tx,
+                    &mut self.dependency_task_active,
+                    &mut self.dependency_task_name,
+                    &self.requirements_cache,
                     self.hub_focus_pane,
                     self.hub_content_focus_idx,
                     self.hub_content_focus_col,
@@ -5266,41 +6845,29 @@ impl eframe::App for LauncherHubApp {
                     &game,
                     &self.theme,
                 );
-
-                Ps4Dashboard::render_trophies_modal(
-                    &ctx,
-                    &mut self.open_trophies,
-                    &game,
-                    &self.theme,
-                    &self.trophy_manager,
-                );
             }
+
+            // Trophy modal can also be opened from Top Hub on any system card
+            let trophy_game = self
+                .games
+                .iter()
+                .find(|g| g.id == "gow3")
+                .unwrap_or(&game);
+            Ps4Dashboard::render_trophies_modal(
+                &ctx,
+                &mut self.open_trophies,
+                trophy_game,
+                &self.theme,
+                &self.trophy_manager,
+            );
         }
 
         // --- UNIFIED BIOS & FIRMWARE ACTIONS EXECUTION ---
         match out_bios_fw_action {
             crate::ps4_ui::BiosFirmwareAction::None => {}
             crate::ps4_ui::BiosFirmwareAction::ChangePcsx2BiosDir => {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("PCSX2 BIOS Klasörünü Seçin")
-                    .set_directory(&self.pcsx2_bios_dir)
-                    .pick_folder()
-                {
-                    if let Err(e) = crate::bios_firmware_manager::BiosFirmwareManager::set_pcsx2_bios_dir(&folder) {
-                        self.audio.play_back();
-                        self.status_msg = Some((format!("BIOS klasörü değiştirilemedi: {}", e), true));
-                    } else {
-                        self.pcsx2_bios_dir = folder;
-                        self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
-                        self.last_bios_scan_time = Instant::now();
-                        self.audio.play_confirm();
-                        if self.pcsx2_bios_list.is_empty() {
-                            self.status_msg = Some(("⚠️ Seçilen klasörde herhangi bir PCSX2 BIOS dosyası bulunamadı!".into(), true));
-                        } else {
-                            self.status_msg = Some((format!("⚡ PCSX2 BIOS klasörü başarıyla güncellendi ({} BIOS bulundu)!", self.pcsx2_bios_list.len()), false));
-                        }
-                    }
-                }
+                self.audio.play_confirm();
+                self.trigger_ui_dialog("bios_dir");
             }
             crate::ps4_ui::BiosFirmwareAction::ResetPcsx2BiosDirToDefault => {
                 if let Some(default_dir) = crate::bios_firmware_manager::BiosFirmwareManager::find_default_pcsx2_bios_dir() {
@@ -5320,47 +6887,55 @@ impl eframe::App for LauncherHubApp {
                 }
             }
             crate::ps4_ui::BiosFirmwareAction::ImportPcsx2BiosFile => {
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("PCSX2 BIOS Dosyası Seçin (.bin, .rom0, .rom1)")
-                    .add_filter("PS2 BIOS Dumps", &["bin", "rom0", "rom1", "gz", "zip"])
-                    .pick_file()
-                {
-                    match crate::bios_firmware_manager::BiosFirmwareManager::import_pcsx2_bios_file(&file) {
-                        Ok(filename) => {
-                            self.pcsx2_bios_list = crate::bios_firmware_manager::BiosFirmwareManager::scan_pcsx2_bios_dir(&self.pcsx2_bios_dir);
-                            self.last_bios_scan_time = Instant::now();
-                            self.audio.play_confirm();
-                            self.status_msg = Some((format!("⚡ BIOS başarıyla içe aktarıldı ve aktif edildi: {}", filename), false));
-                        }
-                        Err(e) => {
-                            self.audio.play_back();
-                            self.status_msg = Some((format!("BIOS eklenemedi: {}", e), true));
-                        }
-                    }
-                }
+                self.audio.play_confirm();
+                self.trigger_ui_dialog("bios_import");
             }
             crate::ps4_ui::BiosFirmwareAction::SelectPcsx2Bios(filename) => {
-                self.audio.play_confirm();
-                self.select_pcsx2_bios(&filename);
+                if !self.is_pcsx2_installed() {
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "BIOS dosyaları klasörden listelendi; ancak aktif BIOS seçimi yapabilmek için sistemde PCSX2 kurulu olmalı veya Gereksinimler Merkezinden çalıştırıcı dosyası seçilmiş olmalıdır.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                } else {
+                    self.audio.play_confirm();
+                    self.select_pcsx2_bios(&filename);
+                }
             }
             crate::ps4_ui::BiosFirmwareAction::TogglePcsx2FastBoot(enabled) => {
-                self.audio.play_confirm();
-                self.toggle_pcsx2_fast_boot(enabled);
+                if !self.is_pcsx2_installed() {
+                    self.pcsx2_fast_boot = !enabled; // revert toggle state
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "Fast Boot ayarını değiştirebilmek için sistemde PCSX2 kurulu olmalıdır.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                } else {
+                    self.audio.play_confirm();
+                    self.toggle_pcsx2_fast_boot(enabled);
+                }
             }
             crate::ps4_ui::BiosFirmwareAction::ApplyPcsx2SpeedProfile(profile) => {
-                self.audio.play_confirm();
-                self.apply_pcsx2_speed_profile(profile);
+                if !self.is_pcsx2_installed() {
+                    self.audio.play_back();
+                    let mut p = crate::ps4_ui::PopupModal::warning(
+                        "PCSX2 Emülatörü Bulunamadı",
+                        "Hızlandırma profillerini uygulayabilmek için sistemde PCSX2 kurulu olmalıdır.",
+                    );
+                    p.open_requirements_item = Some(0);
+                    self.show_popup(p);
+                } else {
+                    self.audio.play_confirm();
+                    self.apply_pcsx2_speed_profile(profile);
+                }
             }
             crate::ps4_ui::BiosFirmwareAction::PickLocalPs3Pup => {
                 self.audio.play_confirm();
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("PlayStation 3 Firmware / BIOS (.PUP) Seçin")
-                    .add_filter("PS3 Firmware (*.PUP)", &["PUP", "pup"])
-                    .pick_file()
-                {
-                    self.selected_ps3_pup_path = Some(file);
-                    self.status_msg = Some(("PS3 PUP dosyası seçildi. Kurulum için 'Kur' butonuna basınız.".into(), false));
-                }
+                self.trigger_ui_dialog("ps3_pup");
             }
             crate::ps4_ui::BiosFirmwareAction::ClearSelectedPs3Pup => {
                 self.selected_ps3_pup_path = None;
@@ -5378,7 +6953,13 @@ impl eframe::App for LauncherHubApp {
             }
             crate::ps4_ui::BiosFirmwareAction::LaunchVirtualPs3Vsh => {
                 self.audio.play_confirm();
-                match crate::bios_firmware_manager::BiosFirmwareManager::launch_virtual_ps3_vsh() {
+                let rpcs3_bin = self
+                    .config
+                    .games
+                    .get("gow_a")
+                    .map(|g| g.emulator_bin.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                match crate::bios_firmware_manager::BiosFirmwareManager::launch_virtual_ps3_vsh_with_bin(rpcs3_bin) {
                     Ok(child) => {
                         self.audio.pause_bgm();
                         self.status_msg = Some(("🎮 Sanal PlayStation 3 (XMB/VSH) başarıyla başlatıldı!".into(), false));
@@ -5399,6 +6980,72 @@ impl eframe::App for LauncherHubApp {
         }
 
         // --- PS4 STYLE TROPHY TOAST NOTIFICATION RENDERER ---
+        let _ = self.render_active_trophy_toast(&ctx, Some(ui), self.running_game.is_some());
+
+        // Central Pop-up Dialog & Exit Confirmation Modal
+        let mut popup_open_req = None;
+        Ps4Dashboard::render_popup_modal(
+            &ctx,
+            &mut self.popup_modal,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut popup_open_req,
+        );
+        if let Some(req_item) = popup_open_req {
+            self.bios_hub_open = false;
+            self.top_hub_open = false;
+            self.hub_open = false;
+            self.launcher_settings_open = false;
+            self.requirements_hub_open = true;
+            self.requirements_selected_item = req_item;
+        }
+
+        let mut confirm_exit = false;
+        Ps4Dashboard::render_exit_confirm_modal(
+            &ctx,
+            &mut self.open_exit_confirm,
+            self.exit_confirm_focus_yes,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut confirm_exit,
+        );
+        if confirm_exit {
+            self.should_exit = true;
+        }
+
+        if prev_hub_open != self.hub_open
+            || prev_hub_tab != self.hub_tab
+            || prev_req_open != self.requirements_hub_open
+            || prev_req_item != self.requirements_selected_item
+            || prev_top_open != self.top_hub_open
+            || prev_selected_index != self.selected_index
+        {
+            self.update_discord_rpc();
+        }
+
+        // Enforce monitor-bounded UI refresh pacing (never alters simulation speeds)
+        let detected_hz = self.hardware.refresh_rate_hz.max(60);
+        let target_hz = self.config.effective_refresh_hz(detected_hz);
+        if target_hz < detected_hz {
+            let target_frame_dur = std::time::Duration::from_secs_f64(1.0 / (target_hz as f64));
+            let elapsed = frame_now.elapsed();
+            if elapsed < target_frame_dur {
+                std::thread::sleep(target_frame_dur - elapsed);
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl LauncherHubApp {
+    fn render_active_trophy_toast(
+        &mut self,
+        ctx: &egui::Context,
+        ui_opt: Option<&mut egui::Ui>,
+        is_game_running: bool,
+    ) -> bool {
         let toast_to_render = if let Ok(mut mgr) = self.trophy_manager.lock() {
             mgr.advance_queue("tr");
             mgr.active_toast.clone()
@@ -5407,7 +7054,6 @@ impl eframe::App for LauncherHubApp {
         };
 
         if let Some(ref toast) = toast_to_render {
-            let is_game_running = self.running_game.is_some();
             if is_game_running {
                 let (pos_x, pos_y) = if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
                     (mon.x - 390.0, 24.0)
@@ -5435,24 +7081,13 @@ impl eframe::App for LauncherHubApp {
                             });
                     },
                 );
+            } else if let Some(ui) = ui_opt {
+                crate::trophy::render_ps4_toast(ui, toast, "tr", false);
             }
-
-            crate::trophy::render_ps4_toast(ui, toast, "tr", false);
             ctx.request_repaint();
+            return true;
         }
-
-        if prev_hub_open != self.hub_open
-            || prev_hub_tab != self.hub_tab
-            || prev_req_open != self.requirements_hub_open
-            || prev_req_item != self.requirements_selected_item
-            || prev_top_open != self.top_hub_open
-            || prev_selected_index != self.selected_index
-        {
-            self.update_discord_rpc();
-        }
-
-        // Request continuous 60fps repaint for wave loop and smooth animations
-        ctx.request_repaint();
+        false
     }
 }
 
@@ -5514,6 +7149,10 @@ mod tests {
                                 let mut ascension_patches = Vec::new();
                                 let ascension_update_info = None;
                                 let mut out_ascension_action = crate::ps4_ui::AscensionHubAction::None;
+                                let (dep_tx, _dep_rx) = std::sync::mpsc::channel();
+                                let req_cache = crate::dependency_manager::RequirementsStatusCache::new(&base_dir);
+                                let mut dep_active = false;
+                                let mut dep_name = String::new();
                                 Ps4Dashboard::render_ps4_game_hub(
                                     ui,
                                     hub_rect,
@@ -5549,6 +7188,10 @@ mod tests {
                                     0.0,
                                     "",
                                     &mut out_ascension_action,
+                                    &dep_tx,
+                                    &mut dep_active,
+                                    &mut dep_name,
+                                    &req_cache,
                                     HubFocusPane::LeftTabs,
                                     0,
                                     0,
@@ -5621,6 +7264,7 @@ mod tests {
                             ui,
                             hub_rect,
                             &mut cur_tab,
+                            true,
                             &PathBuf::from("/tmp/bios"),
                             &mut pcsx2_bios_list,
                             &mut fast_boot,
@@ -5653,6 +7297,7 @@ mod tests {
                     ui,
                     hub_rect,
                     &mut cur_tab,
+                    false,
                     &PathBuf::from("/tmp/random_empty_dir"),
                     &mut empty_bios_list,
                     &mut fast_boot,
@@ -5723,7 +7368,8 @@ mod tests {
                     &trophy_manager,
                     &mut open_trophies,
                     &mut open_bios_firmware,
-                    &mut None,
+                    &mut false,
+                    &mut false,
                     &mut false,
                     0,
                     0,
@@ -5736,11 +7382,19 @@ mod tests {
     #[test]
     fn test_keyboard_navigation_no_deadlock() {
         let ctx = egui::Context::default();
-        let base_dir = PathBuf::from(".");
+        let assets_dir = PathBuf::from(".");
+        let base_dir = std::env::temp_dir().join(format!(
+            "gow_hub_test_kb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base_dir);
         let (dep_tx, dep_rx) = std::sync::mpsc::channel();
         let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
         let (fw_task_tx, fw_task_rx) = std::sync::mpsc::channel();
         let (pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
+        let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
+        let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
         let mut app = LauncherHubApp {
             base_dir: base_dir.clone(),
             config: LauncherConfig::default(),
@@ -5749,28 +7403,45 @@ mod tests {
             ppsspp_configs: HashMap::new(),
             running_game: None,
             games: GameItem::get_catalog(),
-            selected_index: 4,
-            textures: TextureStore::new(&ctx, &base_dir),
-            audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            selected_index: SYSTEM_CARD_COUNT + 1,
+            textures: TextureStore::new(&ctx, &assets_dir),
+            audio: AudioEngine::new(assets_dir, false, false, 0.5, 0.5),
             game_music: crate::game_music::GameMusicLoader::new(),
             music_debounce_until: None,
             music_sync_needed: false,
             last_music_source_key: String::new(),
             theme: Ps4Theme::default(),
-            bg_fade: BgFadeManager::new(4),
+            bg_fade: BgFadeManager::new(SYSTEM_CARD_COUNT + 1),
             settings_tab: 0,
             open_settings: false,
             open_story: false,
             open_trophies: false,
             status_msg: None,
+            status_msg_set_at: None,
+            last_seen_status_msg: None,
+            popup_modal: None,
+            open_exit_confirm: false,
+            exit_confirm_focus_yes: 1,
             should_exit: false,
             start_time: Instant::now(),
             anim_scroll_x: 0.0,
-            current_card_scale: vec![1.0; 9],
+            current_card_scale: vec![1.0; 10],
             top_hub_open: false,
             anim_top_hub_progress: 0.0,
             top_hub_focus_idx: 0,
             top_hub_focus_col: 0,
+            top_hub_down_arm_guard: false,
+            top_hub_up_arm_guard: false,
+            launcher_settings_open: false,
+            anim_launcher_settings_progress: 0.0,
+            launcher_settings_focus_idx: 0,
+            launcher_settings_focus_col: 0,
+            image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
+            bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState::default(),
+            last_frame_instant: Instant::now(),
+            ui_dialog_tx: std::sync::mpsc::channel().0,
+            ui_dialog_rx: std::sync::mpsc::channel().1,
+            kb_repeat: KeyboardNavRepeat::new(),
             last_scroll_time: Instant::now(),
             hardware: HardwareProfile::detect(),
             discord_rpc: DiscordRpcService::new(),
@@ -5804,6 +7475,10 @@ mod tests {
             requirements_category: 0,
             dependency_tx: dep_tx,
             dependency_rx: dep_rx,
+            pkg_guide_tx,
+            pkg_guide_rx,
+            custom_tool_tx,
+            custom_tool_rx,
             dependency_task_active: false,
             dependency_task_name: String::new(),
             requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
@@ -5878,8 +7553,9 @@ mod tests {
                 let mut audio = AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5);
                 let theme = Ps4Theme::default();
                 let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
-                let mut status_msg = None;
-                let mut clicked_req_action = false;
+                let custom_bins = HashMap::new();
+                let status_msg = None;
+                let mut req_action = crate::ps4_ui::RequirementsHubAction::None;
 
                 for item in 0..7 {
                     for slide_offset in [0.0, 100.0, 300.0, 600.0] {
@@ -5894,15 +7570,16 @@ mod tests {
                             hub_rect,
                             &mut selected_item,
                             &cache,
+                            &custom_bins,
                             &mut audio,
                             &theme,
                             &glyphs,
                             &mut hub_open,
-                            &mut status_msg,
+                            &status_msg,
                             &dep_tx,
                             false,
                             "",
-                            &mut clicked_req_action,
+                            &mut req_action,
                             HubFocusPane::LeftTabs,
                         );
                     }
@@ -5980,7 +7657,8 @@ mod tests {
                     &trophy_arc,
                     &mut open_trophies,
                     &mut open_bios_firmware,
-                    &mut None,
+                    &mut false,
+                    &mut false,
                     &mut false,
                     0,
                     0,
@@ -5993,11 +7671,20 @@ mod tests {
     }
 
     fn create_test_app(ctx: &egui::Context) -> LauncherHubApp {
-        let base_dir = PathBuf::from(".");
+        let assets_dir = PathBuf::from(".");
+        let base_dir = std::env::temp_dir().join(format!(
+            "gow_hub_test_app_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base_dir);
         let (dep_tx, dep_rx) = std::sync::mpsc::channel();
         let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
         let (_fw_task_tx, fw_task_rx) = std::sync::mpsc::channel();
         let (_pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
+        let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
+        let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
+        let (ui_dialog_tx, ui_dialog_rx) = std::sync::mpsc::channel();
         LauncherHubApp {
             base_dir: base_dir.clone(),
             config: LauncherConfig::default(),
@@ -6006,28 +7693,45 @@ mod tests {
             ppsspp_configs: HashMap::new(),
             running_game: None,
             games: GameItem::get_catalog(),
-            selected_index: 4,
-            textures: TextureStore::new(ctx, &base_dir),
-            audio: AudioEngine::new(base_dir.clone(), false, false, 0.5, 0.5),
+            selected_index: SYSTEM_CARD_COUNT + 1,
+            textures: TextureStore::new(ctx, &assets_dir),
+            audio: AudioEngine::new(assets_dir, false, false, 0.5, 0.5),
             game_music: crate::game_music::GameMusicLoader::new(),
             music_debounce_until: None,
             music_sync_needed: false,
             last_music_source_key: String::new(),
             theme: Ps4Theme::default(),
-            bg_fade: BgFadeManager::new(4),
+            bg_fade: BgFadeManager::new(SYSTEM_CARD_COUNT + 1),
             settings_tab: 0,
             open_settings: false,
             open_story: false,
             open_trophies: false,
             status_msg: None,
+            status_msg_set_at: None,
+            last_seen_status_msg: None,
+            popup_modal: None,
+            open_exit_confirm: false,
+            exit_confirm_focus_yes: 1,
             should_exit: false,
             start_time: Instant::now(),
             anim_scroll_x: 0.0,
-            current_card_scale: vec![1.0; 9],
+            current_card_scale: vec![1.0; 10],
             top_hub_open: false,
             anim_top_hub_progress: 0.0,
             top_hub_focus_idx: 0,
             top_hub_focus_col: 0,
+            top_hub_down_arm_guard: false,
+            top_hub_up_arm_guard: false,
+            launcher_settings_open: false,
+            anim_launcher_settings_progress: 0.0,
+            launcher_settings_focus_idx: 0,
+            launcher_settings_focus_col: 0,
+            image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
+            bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState::default(),
+            last_frame_instant: Instant::now(),
+            ui_dialog_tx,
+            ui_dialog_rx,
+            kb_repeat: KeyboardNavRepeat::new(),
             last_scroll_time: Instant::now(),
             hardware: HardwareProfile::detect(),
             discord_rpc: DiscordRpcService::new(),
@@ -6061,6 +7765,10 @@ mod tests {
             requirements_category: 0,
             dependency_tx: dep_tx,
             dependency_rx: dep_rx,
+            pkg_guide_tx,
+            pkg_guide_rx,
+            custom_tool_tx,
+            custom_tool_rx,
             dependency_task_active: false,
             dependency_task_name: String::new(),
             requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
@@ -6107,7 +7815,7 @@ mod tests {
     fn test_two_pane_navigation_and_clamping() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
-        app.selected_index = 5; // GOW3
+        app.selected_index = SYSTEM_CARD_COUNT + 2; // GOW3
         app.hub_open = true;
         app.hub_tab = 1; // Tab 1 (Hızlı Ayarlar)
         app.hub_focus_pane = HubFocusPane::LeftTabs;
@@ -6141,7 +7849,7 @@ mod tests {
     fn test_gow3_resolution_and_custom_launcher_settings() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
-        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = gow3_idx; // GOW3
         app.hub_open = true;
         app.hub_tab = 1;
@@ -6201,7 +7909,7 @@ mod tests {
     fn test_2d_hub_grid_navigation_and_column_traversal() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
-        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = gow3_idx;
         app.hub_open = true;
         app.hub_tab = 1; // Tab 1 (Ayarlar)
@@ -6318,8 +8026,6 @@ mod tests {
                 let mut open_trophies = false;
                 let mut open_bios_firmware = false;
                 let drawer_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 600.0));
-                let mut out_avatar_path = None;
-                let mut out_reset_avatar = false;
 
                 Ps4Dashboard::render_top_hub_drawer(
                     ui,
@@ -6336,8 +8042,9 @@ mod tests {
                     &trophy_manager,
                     &mut open_trophies,
                     &mut open_bios_firmware,
-                    &mut out_avatar_path,
-                    &mut out_reset_avatar,
+                    &mut false,
+                    &mut false,
+                    &mut false,
                     0,
                     0,
                 );
@@ -6387,7 +8094,7 @@ mod tests {
         }
 
         // 2. Test toggling GameMode for GOW3 (Tab 1, Row 6)
-        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + 3;
+        let gow3_idx = app.games.iter().position(|g| g.id == "gow3").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = gow3_idx;
         app.hub_open = true;
         app.hub_tab = 1;
@@ -6404,7 +8111,7 @@ mod tests {
         assert!(app.config.games.get("gow3").unwrap().gamemode_enabled);
 
         // 3. Test toggling GameMode for GOW1 (Tab 1, Row 8)
-        let gow1_idx = app.games.iter().position(|g| g.id == "gow1").unwrap() + 3;
+        let gow1_idx = app.games.iter().position(|g| g.id == "gow1").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = gow1_idx;
         app.hub_content_focus_idx = 8; // GameMode row for GOW1
         app.activate_current_hub_item();
@@ -6413,7 +8120,7 @@ mod tests {
         assert!(app.config.games.get("gow1").unwrap().gamemode_enabled);
 
         // 4. Test toggling GameMode for PSP GOW COO (Tab 1, Row 6)
-        let coo_idx = app.games.iter().position(|g| g.id == "gow_coo").unwrap() + 3;
+        let coo_idx = app.games.iter().position(|g| g.id == "gow_coo").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = coo_idx;
         app.hub_content_focus_idx = 6; // GameMode row for PSP
         app.activate_current_hub_item();
@@ -6422,7 +8129,7 @@ mod tests {
         assert!(app.config.games.get("gow_coo").unwrap().gamemode_enabled);
 
         // 5. Test toggling GameMode for Ascension (Tab 1, Row 1)
-        let a_idx = app.games.iter().position(|g| g.id == "gow_a").unwrap() + 3;
+        let a_idx = app.games.iter().position(|g| g.id == "gow_a").unwrap() + SYSTEM_CARD_COUNT;
         app.selected_index = a_idx;
         app.hub_content_focus_idx = 1; // GameMode row for Ascension
         app.activate_current_hub_item();
@@ -6432,19 +8139,20 @@ mod tests {
     }
 
     #[test]
-    fn test_gamepad_top_hub_display_mode_switch_applies_viewport_sync() {
+    fn test_gamepad_launcher_settings_display_mode_switch_applies_viewport_sync() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
         app.hub_open = false;
-        app.top_hub_open = true;
+        app.top_hub_open = false;
+        app.launcher_settings_open = true;
         app.config.display_mode = "Pencereli".to_string();
-        app.top_hub_focus_idx = 7;
-        app.top_hub_focus_col = 0;
+        app.launcher_settings_focus_idx = 1;
+        app.launcher_settings_focus_col = 0;
 
-        // Move Down to Row 8 (Display Mode): should default focus to current mode ("Pencereli" => col 0)
-        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Down], Some(&ctx));
-        assert_eq!(app.top_hub_focus_idx, 8);
-        assert_eq!(app.top_hub_focus_col, 0);
+        // Move Up to Row 0 (Display Mode): should default focus to current mode ("Pencereli" => col 0)
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Up], Some(&ctx));
+        assert_eq!(app.launcher_settings_focus_idx, 0);
+        assert_eq!(app.launcher_settings_focus_col, 0);
 
         // Move Right to "Tam Ekran" (col 1) and Confirm
         app.handle_gamepad_inputs_with_ctx(
@@ -6454,7 +8162,7 @@ mod tests {
             ],
             Some(&ctx),
         );
-        assert_eq!(app.top_hub_focus_col, 1);
+        assert_eq!(app.launcher_settings_focus_col, 1);
         assert_eq!(app.config.display_mode, "Tam Ekran");
         assert!(!app.pending_display_mode_sync, "With ctx provided, viewport command is sent immediately");
         assert!(app.pending_fullscreen_restore_until.is_some());
@@ -6467,7 +8175,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(app.top_hub_focus_col, 0);
+        assert_eq!(app.launcher_settings_focus_col, 0);
         assert_eq!(app.config.display_mode, "Pencereli");
         assert!(app.pending_display_mode_sync, "Without ctx, pending_display_mode_sync must be armed for next frame");
         assert!(app.pending_fullscreen_restore_until.is_none());
@@ -6476,11 +8184,16 @@ mod tests {
     #[test]
     fn test_bg_fade_skips_transition_between_updates_and_bios_cards() {
         let mut fade = BgFadeManager::new(0);
-        // Switching between index 0 (Güncellemeleri Denetle) and index 1 (BIOS & Firmware)
-        // must NOT trigger any fade because they share the same PS4 procedural background.
+        // Switching between index 0 (Güncellemeleri Denetle), 1 (BIOS & Firmware), and 2 (Launcher Ayarları)
+        // must NOT trigger any fade because all three share the same PS4 procedural background.
         fade.set_target(1);
         assert!(!fade.is_fading);
         assert_eq!(fade.displayed_index, 1);
+        assert_eq!(fade.black_opacity(), 0.0);
+
+        fade.set_target(2);
+        assert!(!fade.is_fading);
+        assert_eq!(fade.displayed_index, 2);
         assert_eq!(fade.black_opacity(), 0.0);
 
         fade.set_target(0);
@@ -6488,16 +8201,16 @@ mod tests {
         assert_eq!(fade.displayed_index, 0);
         assert_eq!(fade.black_opacity(), 0.0);
 
-        // Switching to index 2 (Gereksinimler) MUST trigger fade (different background).
-        fade.set_target(2);
+        // Switching to index 3 (Gereksinimler) MUST trigger fade (different discovery background).
+        fade.set_target(3);
         assert!(fade.is_fading);
         fade.update(0.19);
         assert!(fade.black_opacity() > 0.5);
         fade.update(0.30);
         assert!(!fade.is_fading);
-        assert_eq!(fade.displayed_index, 2);
+        assert_eq!(fade.displayed_index, 3);
 
-        // Switching from index 2 to 1 and quickly to 0 mid-fade keeps fading smoothly without restarting
+        // Switching from index 3 to 1 and quickly to 0 mid-fade keeps fading smoothly without restarting
         fade.set_target(1);
         assert!(fade.is_fading);
         fade.update(0.10);
@@ -6535,21 +8248,21 @@ mod tests {
         assert_eq!(anim.dashboard_alpha(), 1.0);
         assert_eq!(anim.card_scale_multiplier(4, 4), 1.0);
 
-        // Start launch for game_idx 1 (card_index 4)
+        // Start launch for game_idx 1 (card_index = SYSTEM_CARD_COUNT + 1 = 5)
         anim.start_launch(1);
         assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Launching);
-        assert_eq!(anim.launched_card_index, 4);
+        assert_eq!(anim.launched_card_index, 5);
 
         // 1. Shrink phase (~0.10s): selected card shrinks below 1.0
         anim.update(0.10);
-        let shrink_scale = anim.card_scale_multiplier(4, 4);
+        let shrink_scale = anim.card_scale_multiplier(5, 5);
         assert!(shrink_scale < 0.96 && shrink_scale >= 0.89, "Expected shrink, got {}", shrink_scale);
         assert_eq!(anim.dashboard_alpha(), 1.0);
         assert!(!anim.should_spawn_now());
 
         // 2. Growth peak (~0.42s): selected card expands > 1.08, cyan border flashes brightly, shockwaves emit
         anim.update(0.32);
-        let peak_scale = anim.card_scale_multiplier(4, 4);
+        let peak_scale = anim.card_scale_multiplier(5, 5);
         assert!(peak_scale > 1.08, "Expected hero pop growth, got {}", peak_scale);
         assert!(anim.launch_flash_intensity() > 0.7, "Expected bright cyan peak flash");
         let waves = anim.launch_shockwaves();
@@ -6585,17 +8298,17 @@ mod tests {
         // 6. Game exits -> Returning phase: cards appear smaller (~0.74x) and grow back to 1.0x
         anim.start_return();
         assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Returning);
-        let start_return_scale = anim.card_scale_multiplier(4, 4);
+        let start_return_scale = anim.card_scale_multiplier(5, 5);
         assert!(start_return_scale < 0.80, "Cards must start smaller on return, got {}", start_return_scale);
         anim.update(0.22);
-        let mid_return_scale = anim.card_scale_multiplier(4, 4);
+        let mid_return_scale = anim.card_scale_multiplier(5, 5);
         assert!(mid_return_scale > start_return_scale && mid_return_scale < 1.0);
         assert!(anim.dashboard_alpha() > 0.5);
 
         // 7. Return completes -> Idle at full size
         anim.update(0.45);
         assert_eq!(anim.phase, crate::ps4_ui::GameTransitionPhase::Idle);
-        assert_eq!(anim.card_scale_multiplier(4, 4), 1.0);
+        assert_eq!(anim.card_scale_multiplier(5, 5), 1.0);
         assert_eq!(anim.dashboard_alpha(), 1.0);
     }
 
@@ -6657,14 +8370,15 @@ mod tests {
     }
 
     #[test]
-    fn test_top_hub_startup_intro_one_click_toggle() {
+    fn test_launcher_settings_startup_intro_one_click_toggle() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
         app.hub_open = false;
-        app.top_hub_open = true;
+        app.top_hub_open = false;
+        app.launcher_settings_open = true;
         app.config.startup_intro_enabled = true;
-        app.top_hub_focus_idx = 9;
-        app.top_hub_focus_col = 0;
+        app.launcher_settings_focus_idx = 2;
+        app.launcher_settings_focus_col = 0;
 
         app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Confirm], Some(&ctx));
         assert!(!app.config.startup_intro_enabled);
@@ -6690,6 +8404,471 @@ mod tests {
             engine.current_track.is_none(),
             "BGM must remain silent during black BrandSplash/LegalNotice boot screens"
         );
+    }
+
+    #[test]
+    fn test_game_sort_modes_and_selection_preservation() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.config.per_game_stats.insert(
+            "gow_gos".to_string(),
+            crate::config::PerGamePlayStats {
+                play_time_seconds: 1200,
+                last_played_at: 999999,
+            },
+        );
+        // Select gow2 in ReleaseYear order
+        let gow2_pos = app.games.iter().position(|g| g.id == "gow2").unwrap();
+        app.selected_index = gow2_pos + SYSTEM_CARD_COUNT;
+        assert_eq!(app.config.game_sort_mode, crate::config::GameSortMode::ReleaseYear);
+
+        // Cycle -> StoryOrder (Ascension first, GOW3 last) while keeping gow2 selected
+        app.cycle_game_sort_mode();
+        assert_eq!(app.config.game_sort_mode, crate::config::GameSortMode::StoryOrder);
+        assert_eq!(app.games[0].id, "gow_a");
+        assert_eq!(app.games[1].id, "gow_coo");
+        assert_eq!(app.games[2].id, "gow1");
+        assert_eq!(app.games[3].id, "gow_gos");
+        assert_eq!(app.games[4].id, "gow2");
+        assert_eq!(app.games[5].id, "gow3");
+        assert_eq!(app.games[app.selected_index - SYSTEM_CARD_COUNT].id, "gow2");
+
+        // Cycle -> LastPlayed (gow_gos should be first!)
+        app.cycle_game_sort_mode();
+        assert_eq!(app.config.game_sort_mode, crate::config::GameSortMode::LastPlayed);
+        assert_eq!(app.games[0].id, "gow_gos");
+        assert_eq!(app.games[app.selected_index - SYSTEM_CARD_COUNT].id, "gow2");
+    }
+
+    #[test]
+    fn test_exit_confirmation_modal_vs_direct_exit_setting() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = false;
+
+        // By default, direct_exit_enabled is false -> Cancel opens confirmation modal without exiting
+        assert!(!app.config.direct_exit_enabled);
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Cancel], Some(&ctx));
+        assert!(app.open_exit_confirm);
+        assert!(!app.should_exit);
+
+        // Default focus on "Hayır" (1) -> Confirm closes modal cleanly without exiting
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Confirm], Some(&ctx));
+        assert!(!app.open_exit_confirm);
+        assert!(!app.should_exit);
+
+        // Re-open, switch to "Evet" (0) and Confirm -> sets should_exit = true
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Cancel], Some(&ctx));
+        app.handle_gamepad_inputs_with_ctx(
+            &[
+                crate::gamepad::GamepadNavAction::Left,
+                crate::gamepad::GamepadNavAction::Confirm,
+            ],
+            Some(&ctx),
+        );
+        assert!(app.should_exit);
+
+        // Now test direct_exit_enabled = true -> skips modal completely
+        app.should_exit = false;
+        app.open_exit_confirm = false;
+        app.config.direct_exit_enabled = true;
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Cancel], Some(&ctx));
+        assert!(!app.open_exit_confirm);
+        assert!(app.should_exit);
+    }
+
+    #[test]
+    fn test_top_hub_down_hold_release_guard_before_closing() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = true;
+        app.top_hub_focus_idx = 3;
+
+        // Holding Down transitions to row 4 (bottom row) and arms the release guard
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Down], Some(&ctx));
+        assert_eq!(app.top_hub_focus_idx, 4);
+        assert!(app.top_hub_open);
+        assert!(app.top_hub_down_arm_guard);
+
+        // Continuing to repeat Down while held MUST NOT close Top Hub prematurely
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Down], Some(&ctx));
+        assert!(app.top_hub_open);
+
+        // Releasing Down (empty actions slice) disarms guard -> next fresh Down closes Top Hub!
+        app.handle_gamepad_inputs_with_ctx(&[], Some(&ctx));
+        assert!(!app.top_hub_down_arm_guard);
+        app.handle_gamepad_inputs_with_ctx(&[crate::gamepad::GamepadNavAction::Down], Some(&ctx));
+        assert!(!app.top_hub_open);
+    }
+
+    #[test]
+    fn test_keyboard_mode_not_overwritten_by_refresh_connected() {
+        let mut gm = crate::gamepad::GamepadManager::new(crate::gamepad::ControllerPromptMode::Auto);
+        gm.active_device = crate::gamepad::InputDeviceType::Xbox;
+        gm.on_keyboard_used();
+        assert_eq!(gm.active_device, crate::gamepad::InputDeviceType::Keyboard);
+        gm.refresh_connected();
+        assert_eq!(gm.active_device, crate::gamepad::InputDeviceType::Keyboard);
+    }
+
+    #[test]
+    fn test_top_hub_opens_on_arrow_up_without_instant_reclose() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = false;
+
+        // Frame 1: fresh ArrowUp press opens Top Hub cleanly
+        let raw1 = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out1 = ctx.run_ui(raw1, |ctx| {
+            app.handle_keyboard_inputs(ctx);
+        });
+        out1.textures_delta.clear();
+        assert!(app.top_hub_open, "Top Hub must open on first ArrowUp press");
+
+        // Frame 2: ArrowUp still held down (repeat event) -> Top Hub MUST remain open (no frame-2 snap-shut!)
+        let raw2 = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(raw2, |ctx| {
+            app.handle_keyboard_inputs(ctx);
+        });
+        out2.textures_delta.clear();
+        assert!(app.top_hub_open, "Top Hub must stay open while ArrowUp is held on Frame 2");
+    }
+
+    #[test]
+    fn test_refresh_rate_lock_and_frame_rate_independent_exp_smooth() {
+        // 1. 60 Hz monitor: 60 unlocked, 75..=240 locked; effective clamped to 60
+        let opts_60 = LauncherConfig::available_refresh_options(60);
+        assert_eq!(opts_60[0], (60, true));
+        assert!(opts_60[1..].iter().all(|(_, unlocked)| !unlocked));
+
+        let mut cfg = LauncherConfig::default();
+        cfg.target_refresh_hz = 144;
+        assert_eq!(cfg.effective_refresh_hz(60), 60);
+
+        // 2. 144 Hz monitor: 60..=144 unlocked, 165 & 240 locked
+        let opts_144 = LauncherConfig::available_refresh_options(144);
+        assert!(opts_144.iter().filter(|(hz, _)| *hz <= 144).all(|(_, u)| *u));
+        assert!(opts_144.iter().filter(|(hz, _)| *hz > 144).all(|(_, u)| !*u));
+        assert_eq!(cfg.effective_refresh_hz(144), 144);
+
+        // 3. Selecting a locked Hz option via Launcher Ayarları is rejected cleanly
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hardware.refresh_rate_hz = 60;
+        app.config.target_refresh_hz = 60;
+        app.hub_open = false;
+        app.launcher_settings_open = true;
+        app.launcher_settings_focus_idx = 1; // Yenileme Hızı (Hz)
+        app.launcher_settings_focus_col = 4; // 144 Hz (locked on 60 Hz monitor)
+        app.activate_current_launcher_settings_item(Some(&ctx));
+        assert_eq!(app.config.target_refresh_hz, 60);
+        assert!(app.status_msg.as_ref().map(|(_, is_err)| *is_err).unwrap_or(false));
+
+        // 4. exp_smooth produces identical 1-second progression at 60 Hz and 144 Hz
+        let mut val_60 = 0.0_f32;
+        for _ in 0..60 {
+            val_60 = exp_smooth(val_60, 1.0, 12.0, 1.0 / 60.0);
+        }
+        let mut val_144 = 0.0_f32;
+        for _ in 0..144 {
+            val_144 = exp_smooth(val_144, 1.0, 12.0, 1.0 / 144.0);
+        }
+        assert!(
+            (val_60 - val_144).abs() < 0.001,
+            "60 Hz ({}) and 144 Hz ({}) must travel identically per second",
+            val_60,
+            val_144
+        );
+    }
+
+    #[test]
+    fn test_card2_opens_launcher_settings_and_render_no_panic() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        app.hub_open = false;
+        app.top_hub_open = false;
+        app.selected_index = 2;
+        app.launch_selected();
+        assert!(app.launcher_settings_open, "Card 2 must open dedicated Launcher Ayarları drawer");
+
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut cycle_sort = false;
+                let mut pick_bg = false;
+                let mut open_studio = false;
+                let mut clear_bg = false;
+                Ps4Dashboard::render_launcher_settings_drawer(
+                    ui,
+                    Rect::from_min_size(Pos2::new(0.0, 56.0), Vec2::new(1280.0, 620.0)),
+                    &mut app.config,
+                    &app.hardware,
+                    &mut app.gamepad,
+                    &app.base_dir,
+                    &mut app.audio,
+                    &app.theme,
+                    &mut app.launcher_settings_open,
+                    &mut app.status_msg,
+                    &mut cycle_sort,
+                    &mut pick_bg,
+                    &mut open_studio,
+                    &mut clear_bg,
+                    1,
+                    0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_background_theme_modal_preview_and_save_workflow() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut app = create_test_app(&ctx);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gow_hub_bg_theme_test_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let img_path = temp_dir.join("custom_bg.png");
+        let img = image::RgbaImage::new(16, 9);
+        let _ = img.save(&img_path);
+
+        assert!(app.textures.reload_custom_bg_preview(&ctx, &img_path));
+        app.bg_theme_modal.open = true;
+        app.bg_theme_modal.has_unsaved_preview_tex = true;
+        app.bg_theme_modal.draft.custom_image_path = img_path.to_string_lossy().to_string();
+        app.bg_theme_modal.draft.normal_waves_enabled = false;
+        app.bg_theme_modal.draft.normal_ps_symbols_enabled = false;
+        app.bg_theme_modal.draft.apply_image_to_discovery = true;
+        app.bg_theme_modal.draft.discovery_waves_enabled = true;
+        app.bg_theme_modal.draft.discovery_ps_symbols_enabled = false;
+
+        // Render both Normal and Discovery preview modes cleanly without panic
+        let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
+        for preview_disc in [false, true] {
+            app.bg_theme_modal.preview_discovery = preview_disc;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+                let mut action = crate::ps4_ui::BackgroundThemeModalAction::None;
+                Ps4Dashboard::render_background_theme_modal(
+                    ctx,
+                    &mut app.bg_theme_modal,
+                    1.5,
+                    &app.textures,
+                    &mut app.audio,
+                    &app.theme,
+                    &glyphs,
+                    &mut action,
+                );
+            });
+            out.textures_delta.clear();
+        }
+
+        // Apply & Save writes custom image + separate Normal/Discovery toggles to config
+        app.config.background_theme = app.bg_theme_modal.draft.clone();
+        assert!(app.textures.reload_custom_bg(&ctx, &img_path));
+        assert!(app.textures.get("custom_user_bg").is_some());
+        assert!(!app.config.background_theme.normal_waves_enabled);
+        assert!(!app.config.background_theme.normal_ps_symbols_enabled);
+        assert!(app.config.background_theme.apply_image_to_discovery);
+        assert!(app.config.background_theme.discovery_waves_enabled);
+        assert!(!app.config.background_theme.discovery_ps_symbols_enabled);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_cover_crop_uv_bounds_and_panning() {
+        let tex_wide = egui::Vec2::new(3840.0, 1080.0);
+        let screen_16_9 = egui::Vec2::new(1920.0, 1080.0);
+
+        let uv_left = Ps4Dashboard::compute_cover_crop_uv(tex_wide, screen_16_9, 1.0, -1.0, 0.0);
+        let uv_right = Ps4Dashboard::compute_cover_crop_uv(tex_wide, screen_16_9, 1.0, 1.0, 0.0);
+        assert!((uv_left.min.x - 0.0).abs() < 1e-4);
+        assert!((uv_right.max.x - 1.0).abs() < 1e-4);
+        assert!(uv_left.max.x < uv_right.max.x);
+
+        let uv_zoomed = Ps4Dashboard::compute_cover_crop_uv(tex_wide, screen_16_9, 2.0, 0.5, -0.5);
+        assert!(uv_zoomed.min.x >= 0.0 && uv_zoomed.max.x <= 1.0);
+        assert!(uv_zoomed.min.y >= 0.0 && uv_zoomed.max.y <= 1.0);
+        assert!((uv_zoomed.width() - 0.25).abs() < 1e-4);
+        assert!((uv_zoomed.height() - 0.50).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_custom_bg_crop_modal_workflow_and_keyboard_gamepad_nav() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut app = create_test_app(&ctx);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gow_hub_crop_nav_test_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        app.base_dir = temp_dir.clone();
+        let img_path = temp_dir.join("wide_wallpaper.png");
+        let img = image::RgbaImage::new(32, 9);
+        let _ = img.save(&img_path);
+
+        assert!(app.textures.reload_custom_bg_preview(&ctx, &img_path));
+
+        // Step 1: Picking custom image opens Crop Modal FIRST before Preview Modal
+        app.image_crop_modal.open = true;
+        app.image_crop_modal.image_path = img_path.clone();
+        app.image_crop_modal.focus_idx = 0; // Zoom row
+
+        // Navigate & adjust crop via Gamepad/Keyboard handler
+        app.handle_image_crop_modal_nav(0, 5, false, false); // Zoom +0.5 -> 1.50
+        assert!((app.image_crop_modal.crop_zoom - 1.5).abs() < 1e-4);
+
+        app.handle_image_crop_modal_nav(1, 0, false, false); // Move to Offset X row
+        assert_eq!(app.image_crop_modal.focus_idx, 1);
+        app.handle_image_crop_modal_nav(0, -3, false, false); // Offset X = -0.24
+        assert!((app.image_crop_modal.crop_offset_x - (-0.24)).abs() < 1e-4);
+
+        // Render crop modal cleanly
+        let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let mut action = crate::ps4_ui::ImageCropModalAction::None;
+            Ps4Dashboard::render_image_crop_modal(
+                ctx,
+                &mut app.image_crop_modal,
+                &app.textures,
+                &mut app.audio,
+                &app.theme,
+                &glyphs,
+                &mut action,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Confirm crop -> closes Crop modal and opens Theme Preview modal with preserved crop!
+        app.handle_image_crop_modal_nav(0, 0, true, false);
+        assert!(!app.image_crop_modal.open);
+        assert!(app.bg_theme_modal.open);
+        assert!((app.bg_theme_modal.draft.custom_image_crop_zoom - 1.5).abs() < 1e-4);
+        assert!((app.bg_theme_modal.draft.custom_image_crop_offset_x - (-0.24)).abs() < 1e-4);
+
+        // Step 2: Navigate inside BackgroundThemeModal using keyboard/gamepad helpers
+        // Row 1 (presets): Down -> Row 1, Right -> spartan_crimson, Confirm -> applies draft preset
+        app.bg_theme_modal.focus_idx = 0;
+        app.bg_theme_modal.focus_col = 0;
+        app.handle_bg_theme_modal_nav(Some(&ctx), 1, 1, 0, true, false);
+        assert_eq!(app.bg_theme_modal.draft.color_preset, "spartan_crimson");
+
+        // Navigate down to Row 3 (Normal Waves) & toggle off via Confirm
+        app.handle_bg_theme_modal_nav(Some(&ctx), 2, 0, 0, true, false);
+        assert!(!app.bg_theme_modal.draft.normal_waves_enabled);
+        assert!(!app.bg_theme_modal.preview_discovery);
+
+        // Navigate down to Row 5 (Apply Image to Discovery) & toggle ON (switches preview to Discovery!)
+        app.handle_bg_theme_modal_nav(Some(&ctx), 2, 0, 0, true, false);
+        assert!(app.bg_theme_modal.draft.apply_image_to_discovery);
+        assert!(app.bg_theme_modal.preview_discovery);
+
+        // Navigate to Footer Row 8 Col 0 (Save & Apply) & Confirm
+        app.handle_bg_theme_modal_nav(Some(&ctx), 3, 0, 0, true, false);
+        assert!(!app.bg_theme_modal.open);
+        assert_eq!(app.config.background_theme.color_preset, "spartan_crimson");
+        assert!((app.config.background_theme.custom_image_crop_zoom - 1.5).abs() < 1e-4);
+        assert!(app.config.background_theme.apply_image_to_discovery);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_settings_card_asset_exists() {
+        let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(base_dir.join("assets/ui/settings_card.png").is_file());
+    }
+
+    #[test]
+    fn test_ascension_path_persistence_across_restarts_and_ps3_game_subfolder() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gow_hub_ascension_persist_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let game_dir = temp_dir.join("God of War - Ascension");
+        let ps3_game = game_dir.join("PS3_GAME");
+        let _ = std::fs::create_dir_all(&ps3_game);
+        let sfo_dummy_path = ps3_game.join("PARAM.SFO");
+        std::fs::write(&sfo_dummy_path, b"not_psf").unwrap();
+
+        // Picking inner PS3_GAME folder normalizes cleanly to its parent game folder
+        let validated = crate::scanner::validate_ascension_path(&ps3_game)
+            .expect("Picking PS3_GAME subfolder directly should resolve to parent folder");
+        assert_eq!(validated, game_dir);
+
+        // Save config and simulate full launcher restart (reload from disk)
+        let mut cfg = LauncherConfig::default_for_os(false);
+        cfg.games.get_mut("gow_a").unwrap().game_path = validated.to_string_lossy().to_string();
+        cfg.save_for_os(&temp_dir, false).unwrap();
+
+        crate::scanner::invalidate_link_status_cache();
+        let reloaded = LauncherConfig::load_for_os(&temp_dir, false);
+        assert_eq!(
+            reloaded.games.get("gow_a").unwrap().game_path,
+            game_dir.to_string_lossy().to_string(),
+            "Ascension path must persist across launcher restarts"
+        );
+        assert_eq!(
+            crate::scanner::get_game_link_status("gow_a", &reloaded.games.get("gow_a").unwrap().game_path, &temp_dir),
+            crate::scanner::GameLinkStatus::Ready
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 

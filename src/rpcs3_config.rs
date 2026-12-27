@@ -119,6 +119,56 @@ impl Rpcs3GameConfig {
     pub fn save(&self, title_id: &str) -> Result<(), String> {
         let path = Self::get_config_path(title_id);
 
+        if path.is_file() {
+            if let Ok(existing) = fs::read_to_string(&path) {
+                if !existing.trim().is_empty() {
+                    let mut content = existing;
+                    let replacements: [(&str, String); 15] = [
+                        ("Clocks scale:", self.clocks_scale.to_string()),
+                        ("PPU Decoder:", self.ppu_decoder.clone()),
+                        ("Preferred SPU Threads:", self.preferred_spu_threads.to_string()),
+                        ("SPU Block Size:", self.spu_block_size.clone()),
+                        ("SPU Decoder:", self.spu_decoder.clone()),
+                        ("SPU loop detection:", self.spu_loop_detection.to_string()),
+                        ("Driver Wake-Up Delay:", self.driver_wake_delay.to_string()),
+                        ("Minimum Scalable Dimension:", self.resolution_threshold.to_string()),
+                        ("Multithreaded RSX:", self.multithreaded_rsx.to_string()),
+                        ("Relaxed ZCULL Sync:", self.relaxed_zcull.to_string()),
+                        ("Renderer:", self.renderer.clone()),
+                        ("Resolution Scale:", self.resolution_scale.to_string()),
+                        ("VSync Mode:", self.vsync_mode.clone()),
+                        ("Vblank Rate:", self.vblank_rate.to_string()),
+                        ("Write Color Buffers:", self.write_color_buffers.to_string()),
+                    ];
+                    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+                    for (k, v) in &replacements {
+                        for line in lines.iter_mut() {
+                            let trimmed = line.trim_start();
+                            if trimmed.starts_with(k) {
+                                let indent = &line[..line.len() - trimmed.len()];
+                                *line = format!("{}{} {}", indent, k, v);
+                                break;
+                            }
+                        }
+                    }
+                    for line in lines.iter_mut() {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("Asynchronous Texture Streaming:") {
+                            let indent = &line[..line.len() - trimmed.len()];
+                            *line = format!("{}Asynchronous Texture Streaming: {}", indent, self.async_texture_streaming);
+                            break;
+                        }
+                    }
+                    content = lines.join("\n");
+                    if !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    return fs::write(&path, content)
+                        .map_err(|e| format!("RPCS3 Ascension ayarları kaydedilemedi: {}", e));
+                }
+            }
+        }
+
         let yaml = format!(
             r#"Core:
   Clocks scale: {}
@@ -277,25 +327,26 @@ impl Rpcs3PatchEngine {
 
         for line in content.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with(patch_name) && trimmed.ends_with(':') {
+            let clean_key = trimmed.trim_end_matches(':').trim().trim_matches('"').trim_matches('\'');
+            if trimmed.ends_with(':') && clean_key.eq_ignore_ascii_case(patch_name) {
                 in_target_patch = true;
                 in_target_game = false;
                 continue;
             }
 
             if in_target_patch {
-                // Another patch starting at same level
-                if !line.starts_with(" ") && !line.starts_with("\t") && trimmed.ends_with(':') {
+                if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
                     in_target_patch = false;
                     in_target_game = false;
                     continue;
                 }
 
-                if trimmed.contains(title_id) || trimmed.contains("God of War: Ascension") {
+                if trimmed.ends_with(':') && (trimmed.contains(title_id) || trimmed.contains("God of War: Ascension")) {
                     in_target_game = true;
+                    continue;
                 }
 
-                if in_target_game && trimmed.contains("Enabled:") {
+                if in_target_game && trimmed.starts_with("Enabled:") {
                     return trimmed.contains("true");
                 }
             }
@@ -320,42 +371,50 @@ impl Rpcs3PatchEngine {
             target_name, title_id, version, enabled
         );
 
-        // Simple and robust: if file contains target_name and title_id, toggle Enabled
-        if content.contains(target_name) && content.contains(title_id) {
-            let mut new_lines = Vec::new();
-            let mut in_patch = false;
-            let mut in_game = false;
+        // Update only when title_id actually appears inside target_name's section
+        let mut updated = false;
+        let mut new_lines = Vec::new();
+        let mut in_patch = false;
+        let mut in_game = false;
 
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with(target_name) && trimmed.ends_with(':') {
-                    in_patch = true;
-                    in_game = false;
-                    new_lines.push(line.to_string());
-                    continue;
-                }
-
-                if in_patch {
-                    if !line.starts_with(" ") && !line.starts_with("\t") && trimmed.ends_with(':') {
-                        in_patch = false;
-                        in_game = false;
-                    } else if trimmed.contains(title_id) {
-                        in_game = true;
-                    } else if in_game && trimmed.starts_with("Enabled:") {
-                        let indent = line.find("Enabled:").unwrap_or(10);
-                        let spaces = " ".repeat(indent);
-                        new_lines.push(format!("{}Enabled: {}", spaces, enabled));
-                        in_game = false;
-                        continue;
-                    }
-                }
-
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let clean_key = trimmed.trim_end_matches(':').trim().trim_matches('"').trim_matches('\'');
+            if trimmed.ends_with(':') && clean_key.eq_ignore_ascii_case(target_name) {
+                in_patch = true;
+                in_game = false;
                 new_lines.push(line.to_string());
+                continue;
             }
 
+            if in_patch {
+                if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
+                    in_patch = false;
+                    in_game = false;
+                } else if trimmed.contains(title_id) {
+                    in_game = true;
+                } else if in_game && trimmed.starts_with("Enabled:") {
+                    let indent = line.find("Enabled:").unwrap_or(10);
+                    let spaces = " ".repeat(indent);
+                    new_lines.push(format!("{}Enabled: {}", spaces, enabled));
+                    in_game = false;
+                    updated = true;
+                    continue;
+                }
+            }
+
+            new_lines.push(line.to_string());
+        }
+
+        if updated {
             content = new_lines.join("\n");
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
         } else {
-            // Append under PPU group or top level
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
             if !content.contains("PPU-Ascension-Patches:") {
                 content.push_str("\nPPU-Ascension-Patches:\n");
             }

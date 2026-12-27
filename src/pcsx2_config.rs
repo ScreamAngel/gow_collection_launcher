@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pcsx2Config {
@@ -30,6 +30,24 @@ pub struct Pcsx2Config {
     pub achievements_enabled: bool,
     /// Textures root directory (empty means default ~/.config/PCSX2/textures)
     pub textures_dir: String,
+    /// Memory Cards directory (empty means default ~/.config/PCSX2/memcards)
+    pub memcards_dir: String,
+    /// Memory Card Slot 1 Enabled
+    pub slot1_enable: bool,
+    /// Memory Card Slot 1 Filename (relative to memcards/ or absolute path)
+    pub slot1_filename: String,
+    /// Memory Card Slot 2 Enabled
+    pub slot2_enable: bool,
+    /// Memory Card Slot 2 Filename (relative to memcards/ or absolute path)
+    pub slot2_filename: String,
+    /// Extra Core & GS settings exposed in Game Hub
+    pub enable_patches: bool,
+    pub enable_cheats: bool,
+    pub enable_game_fixes: bool,
+    pub mtvu: bool,
+    pub deinterlace_mode: i32,
+    pub linear_present_mode: i32,
+    pub spu_volume: i32,
 }
 
 impl Default for Pcsx2Config {
@@ -48,6 +66,18 @@ impl Default for Pcsx2Config {
             dump_replaceable_textures: false,
             achievements_enabled: true,
             textures_dir: String::new(),
+            memcards_dir: String::new(),
+            slot1_enable: true,
+            slot1_filename: "Mcd001.ps2".to_string(),
+            slot2_enable: true,
+            slot2_filename: "Mcd002.ps2".to_string(),
+            enable_patches: true,
+            enable_cheats: false,
+            enable_game_fixes: true,
+            mtvu: true,
+            deinterlace_mode: 0, // Automatic
+            linear_present_mode: 1,
+            spu_volume: 100,
         }
     }
 }
@@ -63,6 +93,14 @@ impl Pcsx2Config {
             "gow1" => Some("SCUS-97399"),
             "gow2" => Some("SCUS-97481"),
             _ => None,
+        }
+    }
+
+    pub fn get_all_serials_for_game(game_id: &str) -> &'static [&'static str] {
+        match game_id {
+            "gow1" => &["SCUS-97399", "SCUS-97465", "SCES-53133", "SCES-53134", "SCES-53135", "SCPS-15091"],
+            "gow2" => &["SCUS-97481", "SCUS-97482", "SCES-54203", "SCES-54204", "SCES-54205", "SCPS-15121"],
+            _ => &[],
         }
     }
 
@@ -82,19 +120,18 @@ impl Pcsx2Config {
             }
         }
 
-        // Check for game-specific override in gamesettings/
-        if let Some(serial) = Self::get_serial_for_game(game_id) {
-            let gs_dir = dir.join("gamesettings");
-            if gs_dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(&gs_dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name.starts_with(serial) && name.ends_with(".ini") {
-                            if let Ok(content) = fs::read_to_string(entry.path()) {
-                                cfg.parse_ini_content(&content);
-                            }
-                            break;
+        // Check for game-specific override in gamesettings/ across all regional serials
+        let serials = Self::get_all_serials_for_game(game_id);
+        let gs_dir = dir.join("gamesettings");
+        if gs_dir.is_dir() && !serials.is_empty() {
+            if let Ok(entries) = fs::read_dir(&gs_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if serials.iter().any(|s| name.starts_with(s)) && name.ends_with(".ini") {
+                        if let Ok(content) = fs::read_to_string(entry.path()) {
+                            cfg.parse_ini_content(&content);
                         }
+                        break;
                     }
                 }
             }
@@ -106,7 +143,10 @@ impl Pcsx2Config {
     pub fn parse_ini_content(&mut self, content: &str) {
         let mut current_section = "";
         for line in content.lines() {
-            let trimmed = line.trim();
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
                 current_section = &trimmed[1..trimmed.len() - 1];
                 continue;
@@ -120,6 +160,8 @@ impl Pcsx2Config {
                     ("EmuCore/GS", "upscale_multiplier") => {
                         if let Ok(v) = val.parse::<u32>() {
                             self.upscale_multiplier = v;
+                        } else if let Ok(f) = val.parse::<f32>() {
+                            self.upscale_multiplier = f.round().clamp(1.0, 8.0) as u32;
                         }
                     }
                     ("EmuCore/GS", "Renderer") => {
@@ -166,10 +208,154 @@ impl Pcsx2Config {
                             self.textures_dir = val.to_string();
                         }
                     }
+                    ("Folders", "MemoryCards") => {
+                        if !val.is_empty() {
+                            self.memcards_dir = val.to_string();
+                        }
+                    }
+                    ("MemoryCards", "Slot1_Enable") => {
+                        self.slot1_enable = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("MemoryCards", "Slot1_Filename") => {
+                        if !val.is_empty() {
+                            self.slot1_filename = val.to_string();
+                        }
+                    }
+                    ("MemoryCards", "Slot2_Enable") => {
+                        self.slot2_enable = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("MemoryCards", "Slot2_Filename") => {
+                        if !val.is_empty() {
+                            self.slot2_filename = val.to_string();
+                        }
+                    }
+                    ("EmuCore", "EnablePatches") => {
+                        self.enable_patches = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("EmuCore", "EnableCheats") => {
+                        self.enable_cheats = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("EmuCore", "EnableGameFixes") => {
+                        self.enable_game_fixes = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("EmuCore/Speedhacks", "vuThread") => {
+                        self.mtvu = val.eq_ignore_ascii_case("true") || val == "1";
+                    }
+                    ("EmuCore/GS", "deinterlace_mode") => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            self.deinterlace_mode = v;
+                        }
+                    }
+                    ("EmuCore/GS", "linear_present_mode") => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            self.linear_present_mode = v;
+                        }
+                    }
+                    ("SPU2/Output", "OutputVolume") | ("SPU2/Mixing", "FinalVolume") => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            self.spu_volume = v.clamp(0, 200);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Resolves PCSX2 MemoryCards directory (`~/.config/PCSX2/memcards` or configured override)
+    pub fn get_memcards_dir(&self) -> PathBuf {
+        if !self.memcards_dir.is_empty() {
+            let p = PathBuf::from(&self.memcards_dir);
+            if p.is_absolute() {
+                return p;
+            }
+            if let Some(dir) = Self::locate_pcsx2_dir() {
+                return dir.join(p);
+            }
+        }
+        if let Some(dir) = Self::locate_pcsx2_dir() {
+            dir.join("memcards")
+        } else if let Some(cfg_dir) = crate::platform::locate_pcsx2_config_dir() {
+            cfg_dir.join("memcards")
+        } else {
+            PathBuf::from("memcards")
+        }
+    }
+
+    /// Lists all `.ps2` memory card files inside PCSX2's memcards folder
+    pub fn list_memory_cards(&self) -> Vec<String> {
+        let dir = self.get_memcards_dir();
+        let mut cards = Vec::new();
+        if dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension()
+                            .map_or(false, |e| e.to_string_lossy().eq_ignore_ascii_case("ps2"))
+                    {
+                        cards.push(entry.file_name().to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        cards.sort_by_key(|s| s.to_lowercase());
+        cards
+    }
+
+    /// Creates a blank PS2 8MB Memory Card image (8,650,752 bytes with ECC) in memcards_dir
+    /// so PCSX2 recognizes and mounts it immediately.
+    pub fn create_blank_memory_card(&self, filename: &str) -> Result<PathBuf, String> {
+        let clean = Path::new(filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("McdCustom.ps2");
+        let final_name = if clean.to_lowercase().ends_with(".ps2") {
+            clean.to_string()
+        } else {
+            format!("{}.ps2", clean)
+        };
+        let dir = self.get_memcards_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("Memcard klasörü oluşturulamadı: {}", e))?;
+        let dest = dir.join(&final_name);
+        if dest.exists() {
+            return Err(format!("'{}' zaten mevcut!", final_name));
+        }
+        // Standard unformatted 8MB PS2 memory card size (8192 KB + 256 KB ECC spare = 8,650,752 bytes)
+        // filled with 0xFF (erased flash pattern; PCSX2 auto-formats erased cards or mounts seamlessly).
+        let buf = vec![0xFFu8; 8 * 1024 * 1024 + 256 * 1024];
+        fs::write(&dest, buf).map_err(|e| format!("Memory Card oluşturulamadı: {}", e))?;
+        Ok(dest)
+    }
+
+    /// Copies an external `.ps2` card into PCSX2's memcards directory and returns its filename.
+    pub fn import_memory_card(&self, src_path: &std::path::Path) -> Result<String, String> {
+        if !src_path.is_file() {
+            return Err("Geçerli bir Memory Card (.ps2) dosyası seçilmedi.".into());
+        }
+        let fname = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Geçersiz dosya adı.".to_string())?
+            .to_string();
+        let dir = self.get_memcards_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("Memcard klasörü oluşturulamadı: {}", e))?;
+        let dest = dir.join(&fname);
+        let same_file = match (fs::canonicalize(src_path), fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => dest.exists() && src_path == dest,
+        };
+        if !same_file {
+            fs::copy(src_path, &dest).map_err(|e| format!("Memory Card kopyalanamadı: {}", e))?;
+        }
+        Ok(fname)
+    }
+
+    /// Opens the MemoryCards directory in native file manager.
+    pub fn open_memcards_dir(&self) {
+        let dir = self.get_memcards_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = crate::platform::open_path_in_file_manager(&dir);
     }
 
     /// Resolves the root textures directory for PCSX2
@@ -336,92 +522,124 @@ impl Pcsx2Config {
                 &self.textures_dir,
             );
         }
+        if !self.memcards_dir.is_empty() {
+            Self::replace_or_insert_section_key(
+                &mut content,
+                "Folders",
+                "MemoryCards",
+                &self.memcards_dir,
+            );
+        }
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "MemoryCards",
+            "Slot1_Enable",
+            if self.slot1_enable { "true" } else { "false" },
+        );
+        if !self.slot1_filename.is_empty() {
+            Self::replace_or_insert_section_key(
+                &mut content,
+                "MemoryCards",
+                "Slot1_Filename",
+                &self.slot1_filename,
+            );
+        }
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "MemoryCards",
+            "Slot2_Enable",
+            if self.slot2_enable { "true" } else { "false" },
+        );
+        if !self.slot2_filename.is_empty() {
+            Self::replace_or_insert_section_key(
+                &mut content,
+                "MemoryCards",
+                "Slot2_Filename",
+                &self.slot2_filename,
+            );
+        }
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore",
+            "EnablePatches",
+            if self.enable_patches { "true" } else { "false" },
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore",
+            "EnableCheats",
+            if self.enable_cheats { "true" } else { "false" },
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore",
+            "EnableGameFixes",
+            if self.enable_game_fixes { "true" } else { "false" },
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore/Speedhacks",
+            "vuThread",
+            if self.mtvu { "true" } else { "false" },
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore/GS",
+            "deinterlace_mode",
+            &self.deinterlace_mode.to_string(),
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "EmuCore/GS",
+            "linear_present_mode",
+            &self.linear_present_mode.to_string(),
+        );
+        Self::replace_or_insert_section_key(
+            &mut content,
+            "SPU2/Output",
+            "OutputVolume",
+            &self.spu_volume.to_string(),
+        );
 
         fs::write(&ini_path, &content).map_err(|e| format!("PCSX2.ini yazılamadı: {}", e))?;
 
-        // 2. Also write/update game-specific INI in gamesettings/
-        if let Some(serial) = Self::get_serial_for_game(game_id) {
-            let gs_dir = dir.join("gamesettings");
-            let _ = fs::create_dir_all(&gs_dir);
-
-            // Find existing matching file or create default <serial>.ini
-            let mut target_gs_file = gs_dir.join(format!("{}.ini", serial));
+        // 2. Also update any existing game-specific INIs in gamesettings/ across matching serials
+        let serials = Self::get_all_serials_for_game(game_id);
+        let gs_dir = dir.join("gamesettings");
+        let mut target_gs_files: Vec<PathBuf> = Vec::new();
+        if gs_dir.is_dir() && !serials.is_empty() {
             if let Ok(entries) = fs::read_dir(&gs_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with(serial) && name.ends_with(".ini") {
-                        target_gs_file = entry.path();
-                        break;
+                    if serials.iter().any(|s| name.starts_with(s)) && name.ends_with(".ini") {
+                        target_gs_files.push(entry.path());
                     }
                 }
             }
+        }
 
-            let mut gs_content = if target_gs_file.is_file() {
-                fs::read_to_string(&target_gs_file).unwrap_or_default()
-            } else {
-                format!("[EmuCore/GS]\n")
-            };
+        for target_gs_file in target_gs_files {
+            let mut gs_content = fs::read_to_string(&target_gs_file).unwrap_or_else(|_| "[EmuCore/GS]\n".to_string());
 
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "upscale_multiplier",
-                &self.upscale_multiplier.to_string(),
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "Renderer",
-                &self.renderer.to_string(),
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "AspectRatio",
-                &self.aspect_ratio,
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "MaxAnisotropy",
-                &self.max_anisotropy.to_string(),
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "fxaa",
-                if self.fxaa { "true" } else { "false" },
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "accurate_blending_unit",
-                &self.accurate_blending_unit.to_string(),
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "LoadTextureReplacements",
-                if self.load_texture_replacements { "true" } else { "false" },
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "PrecacheTextureReplacements",
-                if self.precache_texture_replacements { "true" } else { "false" },
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "EmuCore/GS",
-                "DumpReplaceableTextures",
-                if self.dump_replaceable_textures { "true" } else { "false" },
-            );
-            Self::replace_or_insert_section_key(
-                &mut gs_content,
-                "Achievements",
-                "Enabled",
-                if self.achievements_enabled { "true" } else { "false" },
-            );
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "upscale_multiplier", &self.upscale_multiplier.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "Renderer", &self.renderer.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "AspectRatio", &self.aspect_ratio);
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "MaxAnisotropy", &self.max_anisotropy.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "fxaa", if self.fxaa { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "accurate_blending_unit", &self.accurate_blending_unit.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "VsyncEnable", if self.vsync { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore", "EnableWideScreenPatches", if self.widescreen_patches { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "LoadTextureReplacements", if self.load_texture_replacements { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "PrecacheTextureReplacements", if self.precache_texture_replacements { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "DumpReplaceableTextures", if self.dump_replaceable_textures { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore", "EnablePatches", if self.enable_patches { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore", "EnableCheats", if self.enable_cheats { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore", "EnableGameFixes", if self.enable_game_fixes { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/Speedhacks", "vuThread", if self.mtvu { "true" } else { "false" });
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "deinterlace_mode", &self.deinterlace_mode.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "EmuCore/GS", "linear_present_mode", &self.linear_present_mode.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "SPU2/Output", "OutputVolume", &self.spu_volume.to_string());
+            Self::replace_or_insert_section_key(&mut gs_content, "Achievements", "Enabled", if self.achievements_enabled { "true" } else { "false" });
 
             let _ = fs::write(&target_gs_file, gs_content);
         }
@@ -430,51 +648,53 @@ impl Pcsx2Config {
         Ok(())
     }
 
-    /// Replaces or inserts a key=value inside a specific INI section
+    /// Replaces or inserts a key=value inside a specific INI section (anchored per-line, ignoring comments)
     pub fn replace_or_insert_section_key(content: &mut String, section: &str, key: &str, val: &str) {
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
         let section_header = format!("[{}]", section);
-        let sec_idx = content.find(&section_header);
+        let mut section_start: Option<usize> = None;
+        let mut section_end = lines.len();
 
-        if let Some(s_pos) = sec_idx {
-            let body_start = s_pos + section_header.len();
-            let next_sec_rel = content[body_start..].find("\n[");
-            let body_end = match next_sec_rel {
-                Some(rel) => body_start + rel + 1,
-                None => content.len(),
-            };
-
-            let section_body = &content[body_start..body_end];
-            let key_pattern = format!("{} = ", key);
-            let key_pattern_tight = format!("{}=", key);
-
-            let key_pos = section_body
-                .find(&key_pattern)
-                .or_else(|| section_body.find(&key_pattern_tight));
-
-            if let Some(k_rel) = key_pos {
-                let abs_k = body_start + k_rel;
-                let line_end_rel = content[abs_k..].find('\n').unwrap_or(content.len() - abs_k);
-                let abs_line_end = abs_k + line_end_rel;
-
-                let prefix = &content[..abs_k];
-                let suffix = &content[abs_line_end..];
-                *content = format!("{}{} = {}{}", prefix, key, val, suffix);
-            } else {
-                // Key not found in section, insert at the end of section body
-                let prefix = &content[..body_end];
-                let suffix = &content[body_end..];
-                if prefix.ends_with('\n') {
-                    *content = format!("{}{} = {}\n{}", prefix, key, val, suffix);
-                } else {
-                    *content = format!("{}\n{} = {}\n{}", prefix, key, val, suffix);
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if section_start.is_some() {
+                    section_end = i;
+                    break;
+                }
+                if trimmed == section_header {
+                    section_start = Some(i);
                 }
             }
-        } else {
-            // Section doesn't exist, append it
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
+        }
+
+        let new_line = format!("{} = {}", key, val);
+        if let Some(start) = section_start {
+            for i in (start + 1)..section_end {
+                let trimmed = lines[i].trim();
+                if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some((k, _)) = trimmed.split_once('=') {
+                    if k.trim() == key {
+                        lines[i] = new_line;
+                        *content = lines.join("\n");
+                        if !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        return;
+                    }
+                }
             }
-            content.push_str(&format!("[{}]\n{} = {}\n", section, key, val));
+            lines.insert(section_end, new_line);
+        } else {
+            lines.push(section_header);
+            lines.push(new_line);
+        }
+
+        *content = lines.join("\n");
+        if !content.ends_with('\n') {
+            content.push('\n');
         }
     }
 
@@ -571,5 +791,21 @@ AspectRatio = 4:3
         assert_eq!(updated.renderer, 14);
         assert_eq!(updated.widescreen_patches, true);
         assert_eq!(updated.achievements_enabled, true);
+    }
+
+    #[test]
+    fn test_pcsx2_memory_card_ini_roundtrip() {
+        let mut sample = String::new();
+        Pcsx2Config::replace_or_insert_section_key(&mut sample, "MemoryCards", "Slot1_Enable", "true");
+        Pcsx2Config::replace_or_insert_section_key(&mut sample, "MemoryCards", "Slot1_Filename", "GowSlot1.ps2");
+        Pcsx2Config::replace_or_insert_section_key(&mut sample, "MemoryCards", "Slot2_Enable", "false");
+        Pcsx2Config::replace_or_insert_section_key(&mut sample, "MemoryCards", "Slot2_Filename", "GowSlot2.ps2");
+
+        let mut cfg = Pcsx2Config::default();
+        cfg.parse_ini_content(&sample);
+        assert!(cfg.slot1_enable);
+        assert_eq!(cfg.slot1_filename, "GowSlot1.ps2");
+        assert!(!cfg.slot2_enable);
+        assert_eq!(cfg.slot2_filename, "GowSlot2.ps2");
     }
 }

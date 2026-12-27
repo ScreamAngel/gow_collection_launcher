@@ -41,10 +41,19 @@ pub struct HardwareProfile {
 
 impl HardwareProfile {
     pub fn detect() -> Self {
+        #[cfg(target_os = "windows")]
+        let (gpu_name, vram_mb, refresh_rate_hz, cpu_name, cpu_cores) = detect_windows_hardware_bundle();
+        #[cfg(not(target_os = "windows"))]
         let (gpu_name, vram_mb) = detect_gpu();
         let ram_mb = detect_ram();
+        #[cfg(not(target_os = "windows"))]
         let refresh_rate_hz = detect_refresh_rate();
+        #[cfg(not(target_os = "windows"))]
         let (cpu_name, cpu_cores, cpu_threads) = detect_cpu();
+        #[cfg(target_os = "windows")]
+        let cpu_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
 
         let cpu_grade = if cpu_threads >= 16 || cpu_cores >= 8 {
             "Üst Seviye (Kusursuz / 60-144 FPS)"
@@ -63,8 +72,11 @@ impl HardwareProfile {
                 || gpu_lower.contains("rx 6")
                 || gpu_lower.contains("rx 7")
                 || gpu_lower.contains("rx 9")
-                || gpu_lower.contains("radeon pro")
-                || gpu_lower.contains("geforce"));
+                || gpu_lower.contains("radeon")
+                || gpu_lower.contains("geforce")
+                || gpu_lower.contains("arc ")
+                || gpu_lower.contains("amd")
+                || gpu_lower.contains("nvidia"));
 
         let (recommended_preset, recommended_resolution, recommended_fps, recommended_vram_budget) =
             if vram_mb >= 10000 && is_high_end_gpu && cpu_threads >= 12 {
@@ -103,8 +115,111 @@ impl HardwareProfile {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn detect_windows_hardware_bundle() -> (String, u64, u32, String, usize) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let mut gpu_name = "Windows Vulkan/DX12 GPU".to_string();
+    let mut vram_mb: u64 = 8192;
+    let mut refresh_hz: u32 = 60;
+    let mut cpu_name = "Modern x86_64 CPU".to_string();
+    let mut cpu_cores = (threads / 2).max(1);
+
+    let ps_script = r#"
+$gpus = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Microsoft Basic' }
+$gpu = $gpus | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+if (-not $gpu) { $gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1 }
+$gname = if ($gpu) { $gpu.Name } else { 'Windows GPU' }
+$vram = [uint64]0
+$regPaths = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
+foreach ($r in $regPaths) {
+    if ($r.'HardwareInformation.qwMemorySize' -and $r.'HardwareInformation.qwMemorySize' -gt $vram) {
+        $vram = [uint64]$r.'HardwareInformation.qwMemorySize'
+    }
+}
+if ($vram -eq 0 -and $gpu -and $gpu.AdapterRAM) { $vram = [uint64]$gpu.AdapterRAM }
+$vramMb = [math]::Floor($vram / 1MB)
+if ($vramMb -lt 512) { $vramMb = 8192 }
+$hz = ($gpus | Where-Object { $_.CurrentRefreshRate -gt 0 } | Sort-Object CurrentRefreshRate -Descending | Select-Object -First 1 -ExpandProperty CurrentRefreshRate)
+if (-not $hz) { $hz = 60 }
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$cname = if ($cpu -and $cpu.Name) { $cpu.Name } else { 'Modern x86_64 CPU' }
+$ccores = if ($cpu -and $cpu.NumberOfCores) { $cpu.NumberOfCores } else { 0 }
+Write-Output "$gname|$vramMb|$hz|$cname|$ccores"
+"#;
+
+    let mut ps = Command::new("powershell");
+    crate::platform::hide_console_window(&mut ps);
+    if let Ok(output) = ps
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(line) = text.lines().rev().find(|l| l.contains('|')) {
+                let parts: Vec<&str> = line.split('|').collect();
+                if parts.len() >= 5 {
+                    let gn = parts[0].trim();
+                    if !gn.is_empty() {
+                        gpu_name = gn.to_string();
+                    }
+                    if let Ok(v) = parts[1].trim().parse::<u64>() {
+                        if v >= 512 {
+                            vram_mb = v;
+                        }
+                    }
+                    if let Ok(hz) = parts[2].trim().parse::<u32>() {
+                        if (30..=500).contains(&hz) {
+                            refresh_hz = hz;
+                        }
+                    }
+                    let cn = parts[3].trim();
+                    if !cn.is_empty() {
+                        cpu_name = cn.to_string();
+                    }
+                    if let Ok(c) = parts[4].trim().parse::<usize>() {
+                        if c > 0 {
+                            cpu_cores = c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer accurate nvidia-smi VRAM/Name if NVIDIA driver is present
+    let mut nv_cmd = Command::new("nvidia-smi");
+    crate::platform::hide_console_window(&mut nv_cmd);
+    if let Ok(output) = nv_cmd
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(line) = text.lines().next() {
+                let parts: Vec<&str> = line.split(',').collect();
+                if parts.len() >= 2 {
+                    let name = parts[0].trim();
+                    if !name.is_empty() {
+                        gpu_name = name.to_string();
+                    }
+                    if let Ok(v) = parts[1].trim().parse::<u64>() {
+                        if v >= 512 {
+                            vram_mb = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (gpu_name, vram_mb, refresh_hz, cpu_name, cpu_cores)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn detect_gpu() -> (String, u64) {
-    // 1. Try nvidia-smi (works on both Linux and Windows with NVIDIA drivers)
+    // 1. Try nvidia-smi first
     let mut nv_cmd = Command::new("nvidia-smi");
     crate::platform::hide_console_window(&mut nv_cmd);
     if let Ok(output) = nv_cmd
@@ -126,84 +241,59 @@ fn detect_gpu() -> (String, u64) {
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        // 2. Windows WMI + 64-bit Registry VRAM query (avoids WMI 4GB 32-bit cap)
-        let ps_script = r#"
-$gpus = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Microsoft Basic' }
-$gpu = $gpus | Sort-Object AdapterRAM -Descending | Select-Object -First 1
-if (-not $gpu) { $gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1 }
-$name = if ($gpu) { $gpu.Name } else { 'Windows GPU' }
-$vram = 0
-$regPaths = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
-foreach ($r in $regPaths) {
-    if ($r.'HardwareInformation.qwMemorySize' -and $r.'HardwareInformation.qwMemorySize' -gt $vram) {
-        $vram = [uint64]$r.'HardwareInformation.qwMemorySize'
-    }
-}
-if ($vram -eq 0 -and $gpu -and $gpu.AdapterRAM) { $vram = [uint64]$gpu.AdapterRAM }
-$vramMb = [math]::Floor($vram / 1MB)
-if ($vramMb -lt 512) { $vramMb = 8192 }
-Write-Output "$name|$vramMb"
-"#;
-        let mut ps = Command::new("powershell");
-        crate::platform::hide_console_window(&mut ps);
-        if let Ok(output) = ps
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Some(line) = text.lines().rev().find(|l| l.contains('|')) {
-                    let parts: Vec<&str> = line.split('|').collect();
-                    if parts.len() >= 2 {
-                        let name = parts[0].trim().to_string();
-                        let vram = parts[1].trim().parse::<u64>().unwrap_or(8192);
-                        if !name.is_empty() {
-                            return (name, vram);
+    // 2. Scan all DRM cards and pick the highest VRAM GPU (so iGPUs never mask discrete GPUs)
+    let mut best_vram_mb: Option<u64> = None;
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let vram_path = path.join("device/mem_info_vram_total");
+            if vram_path.is_file() {
+                if let Ok(content) = fs::read_to_string(&vram_path) {
+                    if let Ok(bytes) = content.trim().parse::<u64>() {
+                        let mb = bytes / (1024 * 1024);
+                        if best_vram_mb.map_or(true, |cur| mb > cur) {
+                            best_vram_mb = Some(mb);
                         }
                     }
                 }
             }
         }
-        return ("Windows Vulkan/DX12 GPU".to_string(), 8192);
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        // 2. Try AMD / Intel DRM sysfs
-        if let Ok(entries) = fs::read_dir("/sys/class/drm") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let vram_path = path.join("device/mem_info_vram_total");
-                if vram_path.is_file() {
-                    if let Ok(content) = fs::read_to_string(&vram_path) {
-                        if let Ok(bytes) = content.trim().parse::<u64>() {
-                            let mb = bytes / (1024 * 1024);
-                            return ("AMD/Intel Vulkan GPU".to_string(), mb);
+    // 3. Query lspci for actual GPU model name (discrete AMD/NVIDIA preferred over integrated display)
+    let mut lspci_gpu: Option<String> = None;
+    if let Ok(output) = Command::new("lspci").output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if line.contains("VGA compatible controller") || line.contains("3D controller") || line.contains("Display controller") {
+                    let parts: Vec<&str> = line.split(':').collect();
+                    if parts.len() >= 3 {
+                        let candidate = parts[2..].join(":").trim().to_string();
+                        let low = candidate.to_lowercase();
+                        let is_discrete = low.contains("radeon") || low.contains("rx ") || low.contains("geforce") || low.contains("rtx") || low.contains("nvidia") || low.contains("arc");
+                        if lspci_gpu.is_none() || is_discrete {
+                            lspci_gpu = Some(candidate);
+                            if is_discrete {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-
-        // 3. Fallback to lspci
-        if let Ok(output) = Command::new("lspci").output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    if line.contains("VGA compatible controller") || line.contains("3D controller") {
-                        let parts: Vec<&str> = line.split(':').collect();
-                        if parts.len() >= 3 {
-                            return (parts[2].trim().to_string(), 8192);
-                        }
-                    }
-                }
-            }
-        }
-
-        ("Linux Vulkan GPU".to_string(), 8192)
     }
+
+    if let Some(mb) = best_vram_mb {
+        let name = lspci_gpu.unwrap_or_else(|| "AMD Radeon / Intel Vulkan GPU".to_string());
+        return (name, mb);
+    }
+
+    if let Some(name) = lspci_gpu {
+        return (name, 8192);
+    }
+
+    ("Linux Vulkan GPU".to_string(), 8192)
 }
 
 fn detect_ram() -> u64 {
@@ -245,35 +335,8 @@ fn detect_ram() -> u64 {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_refresh_rate() -> u32 {
-    #[cfg(target_os = "windows")]
-    {
-        let mut ps = Command::new("powershell");
-        crate::platform::hide_console_window(&mut ps);
-        if let Ok(output) = ps
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "(Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentRefreshRate -gt 0 } | Sort-Object CurrentRefreshRate -Descending | Select-Object -First 1 -ExpandProperty CurrentRefreshRate)",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Ok(hz) = text.trim().parse::<u32>() {
-                    if (30..=500).contains(&hz) {
-                        return hz;
-                    }
-                }
-            }
-        }
-        return 60;
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
         // 1. Check hyprctl monitors -j (JSON format - fastest and most reliable under Hyprland)
         if let Ok(output) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
             if output.status.success() {
@@ -362,9 +425,9 @@ fn detect_refresh_rate() -> u32 {
         }
 
         60
-    }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_cpu() -> (String, usize, usize) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -373,41 +436,6 @@ fn detect_cpu() -> (String, usize, usize) {
     let mut model_name = "Modern x86_64 CPU".to_string();
     let mut cores = (threads / 2).max(1);
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut ps = Command::new("powershell");
-        crate::platform::hide_console_window(&mut ps);
-        if let Ok(output) = ps
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "$c = Get-CimInstance Win32_Processor | Select-Object -First 1; if ($c) { Write-Output \"$($c.Name)|$($c.NumberOfCores)\" }",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Some(line) = text.lines().rev().find(|l| l.contains('|')) {
-                    let parts: Vec<&str> = line.split('|').collect();
-                    if !parts[0].trim().is_empty() {
-                        model_name = parts[0].trim().to_string();
-                    }
-                    if parts.len() >= 2 {
-                        if let Ok(c) = parts[1].trim().parse::<usize>() {
-                            if c > 0 {
-                                cores = c;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return (model_name, cores, threads);
-    }
-
-    #[cfg(not(target_os = "windows"))]
     {
         if let Ok(content) = fs::read_to_string("/proc/cpuinfo") {
             for line in content.lines() {
