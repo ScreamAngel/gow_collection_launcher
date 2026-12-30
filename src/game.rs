@@ -1,6 +1,301 @@
 use crate::config::GameConfig;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+pub struct LaunchedProcess {
+    pub child: Child,
+    pub log_lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashDiagnosis {
+    pub title: String,
+    pub summary: String,
+    pub solution: String,
+    pub open_requirements_item: Option<usize>,
+    pub raw_excerpt: String,
+}
+
+fn push_bounded_line(log_lines: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = log_lines.lock() {
+        if guard.len() >= 180 {
+            guard.pop_front();
+        }
+        guard.push_back(trimmed.chars().take(420).collect());
+    }
+}
+
+fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
+    reader_opt: Option<R>,
+    log_lines: Arc<Mutex<VecDeque<String>>>,
+) {
+    let Some(stream) = reader_opt else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buf = Vec::with_capacity(512);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let s = String::from_utf8_lossy(&buf).to_string();
+                    push_bounded_line(&log_lines, s);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_monitored_command(
+    mut cmd: Command,
+    gamemode_enabled: bool,
+    err_prefix: &str,
+) -> Result<LaunchedProcess, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{err_prefix}: {e}"))?;
+    crate::platform::apply_windows_game_priority(&child, gamemode_enabled);
+    let log_lines = Arc::new(Mutex::new(VecDeque::with_capacity(180)));
+    spawn_pipe_drain(child.stdout.take(), Arc::clone(&log_lines));
+    spawn_pipe_drain(child.stderr.take(), Arc::clone(&log_lines));
+    Ok(LaunchedProcess { child, log_lines })
+}
+
+fn req_idx_for_game(game_id: &str) -> usize {
+    match game_id {
+        "gow1" | "gow2" => 0,
+        "gow_coo" | "gow_gos" => 1,
+        "gow3" => 2,
+        "gow_a" => 6,
+        _ => 2,
+    }
+}
+
+fn is_benign_noise_line(low: &str) -> bool {
+    low.contains("extension vk_")
+        || low.contains("gamemodeauto:")
+        || low.contains("not fully supported")
+        || low.contains("pipeline binary cache unavailable")
+        || low.contains("unavailable (game version")
+        || low.starts_with("patches:")
+}
+
+fn pick_relevant_error_line(lines: &[String]) -> String {
+    let error_markers = [
+        "error while loading shared libraries",
+        "cannot open shared object file",
+        "fatal",
+        "segmentation fault",
+        "sigsegv",
+        "sigabrt",
+        "vk_error_",
+        "initializationfailed",
+        "failed to",
+        "error:",
+        "<error>",
+        "cannot find",
+        "not found",
+        "missing",
+        "corrupt",
+        "out of memory",
+        "exception",
+        "abort",
+    ];
+    for line in lines.iter().rev() {
+        let low = line.to_lowercase();
+        if is_benign_noise_line(&low) {
+            continue;
+        }
+        if error_markers.iter().any(|m| low.contains(m)) {
+            return line.clone();
+        }
+    }
+    lines
+        .iter()
+        .rev()
+        .find(|l| !is_benign_noise_line(&l.to_lowercase()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn extract_missing_lib_token(joined_lines: &str, ext: &str) -> Option<String> {
+    for token in joined_lines.split_whitespace() {
+        let clean = token.trim_matches(|c: char| matches!(c, ':' | '\'' | '"' | ',' | ';' | '(' | ')'));
+        if clean.to_lowercase().contains(ext) {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+/// Analyzes an unexpectedly exited game/emulator process and builds an actionable user pop-up diagnosis.
+/// Returns `None` for normal user exits (`exit_code == 0` with no fatal crash lines).
+pub fn analyze_game_crash(
+    game_id: &str,
+    game_title: &str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    elapsed_secs: u64,
+    log_lines: &[String],
+) -> Option<CrashDiagnosis> {
+    if game_id == "ps3_vsh" {
+        return None;
+    }
+
+    let joined = log_lines.join("\n");
+    let low = joined.to_lowercase();
+
+    let clean_exit = exit_code == Some(0) && signal.is_none();
+    let has_fatal_keyword = low.contains("error while loading shared libraries")
+        || low.contains("cannot open shared object file")
+        || low.contains("initializationfailed")
+        || low.contains("failed to create vulkan")
+        || low.contains("failed to initialize vulkan")
+        || low.contains("segmentation fault")
+        || low.contains("fatal:")
+        || low.contains("<fatal>");
+
+    if clean_exit && (elapsed_secs >= 4 || !has_fatal_keyword) {
+        return None;
+    }
+
+    let excerpt = pick_relevant_error_line(log_lines);
+    let req_idx = Some(req_idx_for_game(game_id));
+
+    // 1. Linux missing shared library (.so)
+    if low.contains("error while loading shared libraries") || low.contains("cannot open shared object file") {
+        let lib = extract_missing_lib_token(&joined, ".so")
+            .unwrap_or_else(|| "gerekli bir paylaşımlı kütüphane (.so)".to_string());
+        let extra = if lib.to_lowercase().contains("libavcodec") || lib.to_lowercase().contains("ffmpeg") {
+            "GOW3 motoru bu sistemde eski/uyumsuz FFmpeg sürümü arıyor olabilir (örn. ffmpeg4.4 / compat paketi veya Gereksinimler üzerinden motor güncellemesi)."
+        } else {
+            "Eksik sistem paketini dağıtım yöneticinizden yükleyin veya Gereksinimler sekmesinden çalıştırıcıyı yenileyin."
+        };
+        return Some(CrashDiagnosis {
+            title: "Eksik Sistem Kütüphanesi (Çökme Analizi)".to_string(),
+            summary: format!("{} başlatılırken eksik bir kütüphane yüzünden hemen kapandı:\n• Eksik Dosya: {}", game_title, lib),
+            solution: extra.to_string(),
+            open_requirements_item: req_idx,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 2. Windows missing DLL
+    if low.contains(".dll")
+        && (low.contains("was not found")
+            || low.contains("cannot proceed")
+            || low.contains("bulunamadı")
+            || low.contains("0xc0000135"))
+    {
+        let dll = extract_missing_lib_token(&joined, ".dll")
+            .unwrap_or_else(|| "gerekli bir Windows DLL dosyası".to_string());
+        return Some(CrashDiagnosis {
+            title: "Eksik Windows DLL / Çalışma Zamanı".to_string(),
+            summary: format!("{} gerekli bir Windows bileşenini bulamadığı için açılamadı:\n• Eksik Bileşen: {}", game_title, dll),
+            solution: "Visual C++ Redistributable (x64) kurulumunu tamamlayın veya Gereksinimler sekmesinden motoru yeniden kurun.".to_string(),
+            open_requirements_item: req_idx,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 3. GPU / Vulkan backend failure
+    if low.contains("vk_error_")
+        || low.contains("initializationfailed")
+        || low.contains("failed to initialize vulkan")
+        || low.contains("failed to create vulkan")
+        || low.contains("vulkan device")
+        || low.contains("shader compilation failed")
+        || low.contains("device lost")
+    {
+        return Some(CrashDiagnosis {
+            title: "GPU / Vulkan Grafik Hatası".to_string(),
+            summary: format!("{} ekran kartı veya Vulkan grafik sürücüsü başlatılamadığı için çöktü.", game_title),
+            solution: "Ekran kartı (Vulkan) sürücülerinizi güncelleyin; sorun sürerse Game Hub üzerinden çözünürlüğü veya grafik ayarlarını düşürmeyi deneyin.".to_string(),
+            open_requirements_item: None,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 4. BIOS / PS3 Firmware / Decryption key failure
+    if (low.contains("bios") && (low.contains("missing") || low.contains("not found") || low.contains("failed") || low.contains("select")))
+        || low.contains("dev_flash")
+        || (low.contains("firmware") && (low.contains("missing") || low.contains("not installed") || low.contains("failed")))
+        || low.contains("npdrm")
+        || low.contains("rap file")
+    {
+        return Some(CrashDiagnosis {
+            title: "Eksik BIOS veya Sistem Yazılımı".to_string(),
+            summary: format!("{} çalışmak için geçerli bir konsol BIOS'u veya Sistem Yazılımı (Firmware) gerektiriyor.", game_title),
+            solution: "Ana menüdeki 'BIOS & Sistem' kartından PS2 BIOS dosyanızı seçin veya PS3 Sistem Yazılımını (PS3UPDAT.PUP) kurun.".to_string(),
+            open_requirements_item: req_idx,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 5. Corrupted / Missing ISO or PARAM.SFO / EBOOT.BIN
+    if low.contains("param.sfo")
+        || low.contains("not a valid elf")
+        || low.contains("invalid iso")
+        || low.contains("failed to mount")
+        || low.contains("failed to open")
+        || (low.contains("eboot.bin") && (low.contains("error") || low.contains("failed") || low.contains("missing")))
+    {
+        return Some(CrashDiagnosis {
+            title: "Oyun Dosyası / ISO Okunamadı".to_string(),
+            summary: format!("{} oyun dosyaları veya ISO kalıbı bozuk ya da eksik göründüğü için kapandı.", game_title),
+            solution: "Kütüphane ekranından oyun klasörünü/ISO dosyasını yeniden doğrulayın ve dosya izinlerini kontrol edin.".to_string(),
+            open_requirements_item: None,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 6. Memory / VRAM exhaustion
+    if low.contains("out of memory") || low.contains("std::bad_alloc") || low.contains("cannot allocate memory") {
+        return Some(CrashDiagnosis {
+            title: "Yetersiz Bellek (RAM / VRAM)".to_string(),
+            summary: format!("{} bellek sınırına ulaştığı için beklenmedik şekilde sonlandı.", game_title),
+            solution: "Arka plandaki ağır uygulamaları kapatın ve Game Hub içinden çözünürlük ölçeğini düşürün.".to_string(),
+            open_requirements_item: None,
+            raw_excerpt: excerpt,
+        });
+    }
+
+    // 7. Generic crash with signal or non-zero exit code
+    let cause_detail = if let Some(sig) = signal {
+        let sig_name = match sig {
+            4 => "SIGILL (Geçersiz Komut)",
+            6 => "SIGABRT (Acil Durdurma)",
+            7 => "SIGBUS (Bellek Erişim Hatası)",
+            9 => "SIGKILL (Zorla Sonlandırıldı)",
+            11 => "SIGSEGV (Bellek İhlali)",
+            _ => "Sistem Sinyali",
+        };
+        format!("Sinyal {} ({}) ile beklenmedik şekilde kapandı.", sig, sig_name)
+    } else if exit_code == Some(-1073741819) {
+        "Windows Bellek Erişim İhlali (0xC0000005) ile çöktü.".to_string()
+    } else if let Some(code) = exit_code {
+        format!("Çıkış kodu {} ile beklenmedik şekilde sonlandı (Süre: {} sn).", code, elapsed_secs)
+    } else {
+        format!("Beklenmedik şekilde sonlandı (Süre: {} sn).", elapsed_secs)
+    };
+
+    Some(CrashDiagnosis {
+        title: "Oyun Çökme Analizi".to_string(),
+        summary: format!("{} çalışma sırasında kapandı: {}", game_title, cause_detail),
+        solution: "Aşağıdaki son hata satırını kontrol edin; eksik bileşen varsa Gereksinimler sekmesinden emülatör/motor kurulumunu doğrulayın.".to_string(),
+        open_requirements_item: if elapsed_secs <= 5 { req_idx } else { None },
+        raw_excerpt: excerpt,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -343,8 +638,8 @@ impl GameItem {
         self.link_status(config, base_dir) == crate::scanner::GameLinkStatus::Ready
     }
 
-    /// Launch the game process and return the Child handle for lifecycle monitoring
-    pub fn launch(&self, config: &GameConfig, base_dir: &Path) -> Result<std::process::Child, String> {
+    /// Launch the game process and return the Child + bounded stdout/stderr log capture
+    pub fn launch(&self, config: &GameConfig, base_dir: &Path) -> Result<LaunchedProcess, String> {
         if self.id == "gow3" {
             // 1. Direct user-configured launcher binary priority
             let mut target_bin = None;
@@ -431,9 +726,8 @@ impl GameItem {
                 use_linux_gamemode
             );
 
-            let child = cmd.spawn().map_err(|e| format!("GOW3 başlatılamadı: {}", e))?;
-            crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);
-            return Ok(child);
+            let proc_handle = spawn_monitored_command(cmd, config.gamemode_enabled, "GOW3 başlatılamadı")?;
+            return Ok(proc_handle);
         }
 
         // Other emulator-based games
@@ -511,10 +805,13 @@ impl GameItem {
             use_linux_gamemode
         );
 
-        let child = cmd.spawn().map_err(|e| format!("Emülatör başlatılamadı ({}: {}): {}", self.platform.name(), emu, e))?;
-        crate::platform::apply_windows_game_priority(&child, config.gamemode_enabled);
+        let proc_handle = spawn_monitored_command(
+            cmd,
+            config.gamemode_enabled,
+            &format!("Emülatör başlatılamadı ({}: {})", self.platform.name(), emu),
+        )?;
 
-        Ok(child)
+        Ok(proc_handle)
     }
 
     /// Open GOW3 Advanced Launcher GUI
@@ -552,4 +849,53 @@ impl GameItem {
 
 pub fn which_binary(name: &str) -> bool {
     crate::platform::which_binary(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_analyze_crash_detects_missing_shared_library_ignoring_benign_warnings() {
+        let logs = vec![
+            "GPU [Render.Vulkan] <Warning> Extension VK_AMD_shader_trinary_minmax unavailable.".to_string(),
+            "Patches: 30 writes from ['Frame Rate Patch - 144 FPS']".to_string(),
+            "gow3-probe: error while loading shared libraries: libavcodec.so.60: cannot open shared object file: No such file or directory".to_string(),
+        ];
+        let diag = analyze_game_crash("gow3", "God of War® III Remastered", Some(127), None, 1, &logs)
+            .expect("Must diagnose missing libavcodec.so.60");
+        assert!(diag.title.contains("Eksik Sistem Kütüphanesi"));
+        assert!(diag.summary.contains("libavcodec.so.60"));
+        assert!(diag.raw_excerpt.contains("libavcodec.so.60"));
+        assert_eq!(diag.open_requirements_item, Some(2));
+    }
+
+    #[test]
+    fn test_analyze_crash_detects_vulkan_bios_and_ignores_clean_exit() {
+        let normal = analyze_game_crash("gow2", "God of War® II", Some(0), None, 120, &[]);
+        assert!(normal.is_none());
+
+        let vulkan = analyze_game_crash(
+            "gow3",
+            "God of War® III Remastered",
+            Some(1),
+            None,
+            2,
+            &["FATAL: Failed to initialize Vulkan device (VK_ERROR_INCOMPATIBLE_DRIVER)".to_string()],
+        )
+        .unwrap();
+        assert!(vulkan.title.contains("Vulkan"));
+
+        let bios = analyze_game_crash(
+            "gow1",
+            "God of War®",
+            Some(1),
+            None,
+            1,
+            &["PCSX2 Error: BIOS image not found in bios folder".to_string()],
+        )
+        .unwrap();
+        assert!(bios.title.contains("BIOS"));
+        assert_eq!(bios.open_requirements_item, Some(0));
+    }
 }

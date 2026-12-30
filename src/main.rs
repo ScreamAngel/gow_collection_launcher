@@ -20,6 +20,7 @@ pub mod platform;
 pub mod ppsspp_config;
 mod ps4_ui;
 pub mod rpcs3_config;
+pub mod save_backup;
 mod scanner;
 mod shader_splash;
 mod textures;

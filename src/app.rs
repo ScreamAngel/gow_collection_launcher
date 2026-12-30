@@ -30,6 +30,8 @@ pub enum UiDialogAction {
     Pcsx2BiosImport(PathBuf),
     Ps3PupFile(PathBuf),
     Gow3ImportDir(PathBuf),
+    BackupExportZip(PathBuf),
+    BackupImportZip(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +143,8 @@ pub struct RunningProcessInfo {
     pub start_time: Instant,
     #[allow(dead_code)]
     pub gamemode_guard: crate::platform::LinuxGameModeGuard,
+    pub log_lines: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    pub force_killed_by_user: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +160,7 @@ pub enum FilePickerResponse {
     Invalid { #[allow(dead_code)] game_id: String, error: String },
     AutoScanSuccess { game_id: String, path: PathBuf },
     AutoScanNotFound { #[allow(dead_code)] game_id: String },
+    BulkScanCompleted { root: PathBuf, matches: Vec<(String, PathBuf)> },
     Cancelled,
 }
 
@@ -263,6 +268,9 @@ pub struct LauncherHubApp {
     pub pcsx2_configs: HashMap<String, crate::pcsx2_config::Pcsx2Config>,
     pub ppsspp_configs: HashMap<String, crate::ppsspp_config::PpssppConfig>,
     pub running_game: Option<RunningProcessInfo>,
+    /// All 6 God of War games in active sort order (shown in Library Hub).
+    pub all_games: Vec<GameItem>,
+    /// Subset of games currently visible on Home Shelf (ready game files + installed emulator/launcher).
     pub games: Vec<GameItem>,
     pub selected_index: usize,
     pub theme: Ps4Theme,
@@ -295,6 +303,10 @@ pub struct LauncherHubApp {
     pub current_card_scale: Vec<f32>,
     pub game_transition: crate::ps4_ui::GameTransitionAnim,
     pub startup_intro: crate::ps4_ui::StartupIntroAnim,
+    pub factory_reset_confirm: crate::ps4_ui::FactoryResetModalStep,
+    pub factory_reset_anim: crate::ps4_ui::FactoryResetAnim,
+    pub initial_setup: crate::ps4_ui::InitialSetupWizardState,
+    pub home_tour: crate::ps4_ui::HomeTourState,
 
     // Top Hub Management & Utility Drawer
     pub top_hub_open: bool,
@@ -309,6 +321,7 @@ pub struct LauncherHubApp {
     pub anim_launcher_settings_progress: f32,
     pub launcher_settings_focus_idx: usize,
     pub launcher_settings_focus_col: usize,
+    pub avatar_crop_modal: crate::ps4_ui::AvatarCropModalState,
     pub image_crop_modal: crate::ps4_ui::ImageCropModalState,
     pub bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState,
 
@@ -339,17 +352,33 @@ pub struct LauncherHubApp {
 
     // Gamepad & Requirements Hub additions
     pub gamepad: crate::gamepad::GamepadManager,
+    pub library_hub_open: bool,
+    pub anim_library_hub_progress: f32,
+    pub library_entry_timer: f32,
+    pub library_card_anim: crate::ps4_ui::LibraryCardLaunchAnim,
+    pub library_filter: crate::ps4_ui::LibraryFilterMode,
+    pub library_selected_item: usize,
+    pub library_header_focus: Option<usize>,
+    pub library_setup_game_id: Option<String>,
+    pub library_modal_focus_row: usize,
+    pub library_modal_focus_col: usize,
+    pub library_bg_fade: BgFadeManager,
     pub requirements_hub_open: bool,
     pub anim_requirements_hub_progress: f32,
     pub requirements_selected_item: usize,
     pub requirements_category: usize,
     pub requirements_focus_pane: HubFocusPane,
+    pub requirements_content_focus_col: usize,
     pub dependency_tx: std::sync::mpsc::Sender<Result<String, String>>,
     pub dependency_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     pub pkg_guide_tx: std::sync::mpsc::Sender<crate::dependency_manager::PackageInstallOutcome>,
     pub pkg_guide_rx: std::sync::mpsc::Receiver<crate::dependency_manager::PackageInstallOutcome>,
     pub custom_tool_tx: std::sync::mpsc::Sender<CustomToolPickerResponse>,
     pub custom_tool_rx: std::sync::mpsc::Receiver<CustomToolPickerResponse>,
+    pub backup_tx: std::sync::mpsc::Sender<Result<crate::save_backup::BackupReport, String>>,
+    pub backup_rx: std::sync::mpsc::Receiver<Result<crate::save_backup::BackupReport, String>>,
+    pub backup_task_active: bool,
+    pub backup_task_name: String,
     pub dependency_task_active: bool,
     pub dependency_task_name: String,
     pub requirements_cache: crate::dependency_manager::RequirementsStatusCache,
@@ -402,7 +431,8 @@ pub struct LauncherHubApp {
 impl LauncherHubApp {
     pub fn new(cc: &eframe::CreationContext<'_>, base_dir: PathBuf) -> Self {
         let config = LauncherConfig::load(&base_dir);
-        let games = GameItem::sorted_catalog(config.game_sort_mode, &config.per_game_stats);
+        let all_games = GameItem::sorted_catalog(config.game_sort_mode, &config.per_game_stats);
+        let games = all_games.clone();
         let mut textures = TextureStore::new(&cc.egui_ctx, &base_dir);
         if !config.user_avatar_path.is_empty() {
             let p = Path::new(&config.user_avatar_path);
@@ -437,6 +467,13 @@ impl LauncherHubApp {
             0
         };
         let startup_intro = crate::ps4_ui::StartupIntroAnim::new(config.startup_intro_enabled);
+        let initial_setup = crate::ps4_ui::InitialSetupWizardState {
+            active: !config.first_run_completed,
+            step: 0,
+            focus_idx: 0,
+            focus_col: 0,
+        };
+        let home_tour = crate::ps4_ui::HomeTourState::default();
         let bg_fade = if startup_intro.full_boot_mode {
             BgFadeManager::new(0)
         } else {
@@ -458,7 +495,7 @@ impl LauncherHubApp {
             audio.play_calm_menu();
         }
 
-        let total_items = games.len() + SYSTEM_CARD_COUNT; // Card 0: Güncelleme, Card 1: BİOS & Firmware, Card 2: Gereksinimler, Card 3: Launcher Ayarları + Games
+        let total_items = all_games.len() + SYSTEM_CARD_COUNT + 1; // System(0..3) + Games + Library(last)
         // Start all cards uniform so the startup CardIntro grows all cards equally before popping the selected card!
         let current_card_scale = vec![0.90; total_items];
 
@@ -498,6 +535,7 @@ impl LauncherHubApp {
         let (dependency_tx, dependency_rx) = std::sync::mpsc::channel();
         let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
         let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
+        let (backup_tx, backup_rx) = std::sync::mpsc::channel();
         let (file_picker_tx, file_picker_rx) = std::sync::mpsc::channel();
         let (ui_dialog_tx, ui_dialog_rx) = std::sync::mpsc::channel();
         let bios_open = std::env::var("OPEN_BIOS").is_ok() || (selected_index == 1 && std::env::var("OPEN_HUB").is_ok());
@@ -531,6 +569,7 @@ impl LauncherHubApp {
             pcsx2_configs,
             ppsspp_configs,
             running_game: None,
+            all_games,
             games,
             selected_index,
             theme: Ps4Theme::default(),
@@ -569,6 +608,7 @@ impl LauncherHubApp {
             anim_launcher_settings_progress: if selected_index == 2 && std::env::var("OPEN_LAUNCHER_SETTINGS").is_ok() { 1.0 } else { 0.0 },
             launcher_settings_focus_idx: 0,
             launcher_settings_focus_col: 0,
+            avatar_crop_modal: crate::ps4_ui::AvatarCropModalState::default(),
             image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
             bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState {
                 draft: initial_bg_theme,
@@ -600,23 +640,43 @@ impl LauncherHubApp {
             was_window_focused: false,
             game_transition: crate::ps4_ui::GameTransitionAnim::new(),
             startup_intro,
+            factory_reset_confirm: crate::ps4_ui::FactoryResetModalStep::None,
+            factory_reset_anim: crate::ps4_ui::FactoryResetAnim::new(),
+            initial_setup,
+            home_tour,
             import_in_progress: false,
             import_source_path: None,
             import_rx: None,
             pending_launch_game: None,
 
             gamepad,
+            library_hub_open: std::env::var("OPEN_LIBRARY").is_ok(),
+            anim_library_hub_progress: if std::env::var("OPEN_LIBRARY").is_ok() { 1.0 } else { 0.0 },
+            library_entry_timer: if std::env::var("OPEN_LIBRARY").is_ok() { 1.0 } else { 0.0 },
+            library_card_anim: crate::ps4_ui::LibraryCardLaunchAnim::default(),
+            library_filter: crate::ps4_ui::LibraryFilterMode::All,
+            library_selected_item: 0,
+            library_header_focus: None,
+            library_setup_game_id: None,
+            library_modal_focus_row: 0,
+            library_modal_focus_col: 0,
+            library_bg_fade: BgFadeManager::new(SYSTEM_CARD_COUNT),
             requirements_hub_open: req_open,
             anim_requirements_hub_progress: if req_open { 1.0 } else { 0.0 },
             requirements_selected_item: std::env::var("REQ_ITEM").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             requirements_category: std::env::var("REQ_CAT").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             requirements_focus_pane: HubFocusPane::LeftTabs,
+            requirements_content_focus_col: 0,
             dependency_tx,
             dependency_rx,
             pkg_guide_tx,
             pkg_guide_rx,
             custom_tool_tx,
             custom_tool_rx,
+            backup_tx,
+            backup_rx,
+            backup_task_active: false,
+            backup_task_name: String::new(),
             dependency_task_active: false,
             dependency_task_name: String::new(),
             requirements_cache,
@@ -660,6 +720,11 @@ impl LauncherHubApp {
             pkg_task_rx,
             ascension_update_rx: None,
         };
+        app.refresh_visible_games();
+        if app.selected_index >= app.total_carousel_items() {
+            app.selected_index = 0;
+            app.bg_fade.set_target(0);
+        }
         app.update_discord_rpc();
         app
     }
@@ -680,20 +745,341 @@ impl LauncherHubApp {
             || crate::platform::find_emulator_binary("pcsx2").is_some()
     }
 
-    pub fn cycle_game_sort_mode(&mut self) {
-        let prev_game_id = if self.selected_index >= SYSTEM_CARD_COUNT {
+    pub fn library_card_index(&self) -> usize {
+        SYSTEM_CARD_COUNT + self.games.len()
+    }
+
+    pub fn total_carousel_items(&self) -> usize {
+        SYSTEM_CARD_COUNT + self.games.len() + 1
+    }
+
+    pub fn is_library_card_selected(&self) -> bool {
+        self.selected_index == self.library_card_index()
+    }
+
+    /// Checks whether the required emulator or standalone GOW3 launcher exists for `game`.
+    /// Returns `Ok(tool_path_or_label)` when ready, or `Err((requirements_item_idx, turkish_error_msg))`.
+    pub fn check_game_emulator_ready(&self, game: &GameItem) -> Result<String, (usize, String)> {
+        let cfg = self.config.games.get(game.id).cloned().unwrap_or_default();
+        match game.platform {
+            crate::game::Platform::PS2 => {
+                if !cfg.emulator_bin.trim().is_empty()
+                    && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin))
+                {
+                    return Ok(cfg.emulator_bin);
+                }
+                if let Some(p) = crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "pcsx2")
+                    .or_else(|| crate::platform::find_emulator_binary("pcsx2"))
+                {
+                    return Ok(p.to_string_lossy().to_string());
+                }
+                Err((
+                    0,
+                    "PCSX2 emülatörü sistemde bulunamadı!\n\nGod of War (PS2) oyunlarını açabilmek için Gereksinimler Merkezinden PCSX2'yi kurabilir veya hazır çalıştırıcı (.exe / binary) dosyanızı seçebilirsiniz.".into(),
+                ))
+            }
+            crate::game::Platform::PSP => {
+                if !cfg.emulator_bin.trim().is_empty()
+                    && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin))
+                {
+                    return Ok(cfg.emulator_bin);
+                }
+                if let Some(p) = crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "ppsspp")
+                    .or_else(|| crate::platform::find_emulator_binary("ppsspp"))
+                {
+                    return Ok(p.to_string_lossy().to_string());
+                }
+                Err((
+                    1,
+                    "PPSSPP emülatörü sistemde bulunamadı!\n\nPSP oyunlarını açabilmek için Gereksinimler Merkezinden PPSSPP'yi kurabilir veya hazır çalıştırıcı dosyanızı seçebilirsiniz.".into(),
+                ))
+            }
+            crate::game::Platform::PS3 => {
+                if !cfg.emulator_bin.trim().is_empty()
+                    && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin))
+                {
+                    return Ok(cfg.emulator_bin);
+                }
+                if let Some(p) = crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "rpcs3")
+                    .or_else(|| crate::platform::find_emulator_binary("rpcs3"))
+                {
+                    return Ok(p.to_string_lossy().to_string());
+                }
+                Err((
+                    6,
+                    "RPCS3 (PlayStation 3) emülatörü sistemde bulunamadı!\n\nGod of War: Ascension'ı açabilmek için Gereksinimler Merkezinden RPCS3'ü kurabilir veya elinizdeki dosyayı seçebilirsiniz.".into(),
+                ))
+            }
+            crate::game::Platform::PS4 => {
+                if !cfg.emulator_bin.trim().is_empty() && Path::new(&cfg.emulator_bin).is_file() {
+                    return Ok(cfg.emulator_bin);
+                }
+                if let Some(p) = crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "gow3_launcher")
+                    .or_else(|| crate::platform::find_gow3_launcher_binary(&self.base_dir))
+                {
+                    return Ok(p.to_string_lossy().to_string());
+                }
+                Err((
+                    2,
+                    "God of War III Launcher (gow3-launcher) bulunamadı!\n\nOyunu açabilmek için Gereksinimler Merkezinden indirip kurabilir veya elinizdeki çalıştırıcı dosyasını seçebilirsiniz.".into(),
+                ))
+            }
+        }
+    }
+
+    /// Rebuilds `all_games` (sorted catalog) and filters `games` (Home Shelf) to only games whose
+    /// file path is valid AND required emulator/launcher exists, keeping the Library card last.
+    pub fn refresh_visible_games(&mut self) {
+        let was_library = self.is_library_card_selected();
+        let prev_game_id = if self.selected_index >= SYSTEM_CARD_COUNT && self.selected_index < self.library_card_index() {
             self.games.get(self.selected_index - SYSTEM_CARD_COUNT).map(|g| g.id.to_string())
         } else {
             None
         };
-        self.config.game_sort_mode = self.config.game_sort_mode.next();
-        self.games = GameItem::sorted_catalog(self.config.game_sort_mode, &self.config.per_game_stats);
-        if let Some(id) = prev_game_id {
+
+        self.all_games = GameItem::sorted_catalog(self.config.game_sort_mode, &self.config.per_game_stats);
+        self.games = self
+            .all_games
+            .iter()
+            .filter(|g| {
+                let cfg = self.config.games.get(g.id).cloned().unwrap_or_default();
+                let file_ok = g.link_status(&cfg, &self.base_dir) == crate::scanner::GameLinkStatus::Ready;
+                let emu_ok = self.check_game_emulator_ready(g).is_ok();
+                file_ok && emu_ok
+            })
+            .cloned()
+            .collect();
+
+        let needed_scales = self.total_carousel_items().max(self.all_games.len() + SYSTEM_CARD_COUNT + 1);
+        if self.current_card_scale.len() < needed_scales {
+            self.current_card_scale.resize(needed_scales, 0.90);
+        }
+
+        if was_library {
+            self.selected_index = self.library_card_index();
+        } else if let Some(id) = prev_game_id {
             if let Some(pos) = self.games.iter().position(|g| g.id == id) {
                 self.selected_index = pos + SYSTEM_CARD_COUNT;
-                self.bg_fade.set_target(self.selected_index);
+            } else {
+                self.selected_index = self.library_card_index();
+            }
+        } else if self.selected_index >= self.total_carousel_items() {
+            self.selected_index = self.library_card_index();
+        }
+        self.bg_fade.set_target(self.selected_index);
+        self.sync_library_bg_target();
+    }
+
+    pub fn is_library_game_installed(&self, game: &GameItem) -> bool {
+        let cfg = self.config.games.get(game.id).cloned().unwrap_or_default();
+        game.link_status(&cfg, &self.base_dir) == crate::scanner::GameLinkStatus::Ready
+            && self.check_game_emulator_ready(game).is_ok()
+    }
+
+    pub fn library_filtered_games(&self) -> Vec<GameItem> {
+        self.all_games
+            .iter()
+            .filter(|g| match self.library_filter {
+                crate::ps4_ui::LibraryFilterMode::All => true,
+                crate::ps4_ui::LibraryFilterMode::Installed => self.is_library_game_installed(g),
+                crate::ps4_ui::LibraryFilterMode::Missing => !self.is_library_game_installed(g),
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn library_ready_count(&self) -> usize {
+        self.all_games
+            .iter()
+            .filter(|g| self.is_library_game_installed(g))
+            .count()
+    }
+
+    pub fn sync_library_bg_target(&mut self) {
+        let filtered = self.library_filtered_games();
+        if let Some(sel) = filtered.get(self.library_selected_item) {
+            if let Some(all_pos) = self.all_games.iter().position(|g| g.id == sel.id) {
+                self.library_bg_fade.set_target(SYSTEM_CARD_COUNT + all_pos);
+                return;
             }
         }
+        self.library_bg_fade.set_target(SYSTEM_CARD_COUNT);
+    }
+
+    fn apply_library_filter_preserve_selection(&mut self, next_filter: crate::ps4_ui::LibraryFilterMode) {
+        let prev_gid = self
+            .library_filtered_games()
+            .get(self.library_selected_item)
+            .map(|g| g.id);
+        self.library_filter = next_filter;
+        let filtered = self.library_filtered_games();
+        if let Some(gid) = prev_gid {
+            if let Some(pos) = filtered.iter().position(|g| g.id == gid) {
+                self.library_selected_item = pos;
+            } else {
+                self.library_selected_item = 0;
+            }
+        } else {
+            self.library_selected_item = 0;
+        }
+        self.library_entry_timer = 0.0;
+        self.sync_library_bg_target();
+        self.set_status(format!("Kütüphane filtresi: {}", self.library_filter.label()), false);
+    }
+
+    /// Saves a validated game path, refreshes Home Shelf visibility, and displays either:
+    /// - an Error Pop-up if the required emulator/launcher is missing ("çalıştırıcı yoksa oyun da yok"), or
+    /// - a two-option "Oyun Başarıyla Yüklendi" ("Tamam" / "Ana Menüye Dön") Success Pop-up!
+    pub fn finalize_game_path_assignment(&mut self, game_id: &str, path: PathBuf) {
+        self.config.games.entry(game_id.to_string()).or_default().game_path = path.to_string_lossy().to_string();
+        crate::scanner::invalidate_link_status_cache();
+        let _ = self.config.save(&self.base_dir);
+        if game_id == "gow_a" {
+            self.reload_ascension_metadata();
+        }
+        self.game_music.invalidate_game(game_id);
+        self.refresh_visible_games();
+
+        if let Some(lib_pos) = self.all_games.iter().position(|g| g.id == game_id) {
+            self.library_selected_item = lib_pos;
+        }
+
+        let Some(game) = self.all_games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+
+        match self.check_game_emulator_ready(&game) {
+            Err((req_idx, err_msg)) => {
+                self.audio.play_back();
+                self.set_status(
+                    format!("{} eklendi ancak çalıştırıcısı yüklü değil.", game.title),
+                    true,
+                );
+                let mut popup = crate::ps4_ui::PopupModal::error(
+                    "Çalıştırıcı / Emülatör Yüklü Değil",
+                    format!(
+                        "{} oyun dosyaları doğrulandı; ancak çalıştırıcı/emülatör yüklü olmadığı için Ana Menüye eklenemedi.\n\n{}",
+                        game.title, err_msg
+                    ),
+                );
+                popup.open_requirements_item = Some(req_idx);
+                self.show_popup(popup);
+            }
+            Ok(_) => {
+                self.library_setup_game_id = None;
+                self.sync_selected_game_music();
+                self.audio.play_confirm();
+                self.set_status(format!("✓ {} başarıyla yüklendi ve Ana Menüye eklendi!", game.title), false);
+                let mut popup = crate::ps4_ui::PopupModal::success(
+                    "Oyun Başarıyla Yüklendi",
+                    format!(
+                        "{} başarıyla tanımlandı ve Ana Menüye eklendi! Artık ana ekrandan arkaplanı, müziği ve ayarlarıyla doğrudan başlatabilirsiniz.",
+                        game.title
+                    ),
+                );
+                popup.show_return_to_home = true;
+                popup.return_to_home_game_id = Some(game_id.to_string());
+                popup.focus_col = 1; // Highlight "Ana Menüye Dön" / allow switching with Left/Right to "Tamam"
+                self.show_popup(popup);
+            }
+        }
+    }
+
+    pub fn open_library(&mut self) {
+        self.library_hub_open = true;
+        self.library_entry_timer = 0.0;
+        self.library_card_anim.reset();
+        self.library_header_focus = None;
+        self.library_setup_game_id = None;
+        self.library_modal_focus_row = 0;
+        self.library_modal_focus_col = 0;
+        let filtered_len = self.library_filtered_games().len();
+        if filtered_len == 0 || self.library_selected_item >= filtered_len {
+            self.library_selected_item = 0;
+        }
+        self.sync_library_bg_target();
+    }
+
+    pub fn start_library_open_transition(&mut self) {
+        if self.game_transition.is_launching_or_running() || self.running_game.is_some() {
+            return;
+        }
+        self.hub_open = false;
+        self.top_hub_open = false;
+        self.bios_hub_open = false;
+        self.requirements_hub_open = false;
+        self.launcher_settings_open = false;
+        self.open_settings = false;
+        self.open_story = false;
+        self.open_trophies = false;
+        self.open_bios_firmware_modal = false;
+        self.audio.play_launch();
+        self.game_transition.start_library_launch(self.library_card_index());
+    }
+
+    pub fn close_library_to_home(&mut self) {
+        self.library_setup_game_id = None;
+        self.library_header_focus = None;
+        self.library_card_anim.reset();
+        self.library_hub_open = false;
+        self.anim_library_hub_progress = 0.0;
+        self.game_transition.start_return();
+    }
+
+    pub fn start_library_game_modal_transition(&mut self, idx: usize) {
+        if self.library_card_anim.is_animating() {
+            return;
+        }
+        let filtered = self.library_filtered_games();
+        if idx >= filtered.len() {
+            return;
+        }
+        self.library_selected_item = idx;
+        self.sync_library_bg_target();
+        let gid = filtered[idx].id;
+        self.audio.play_launch();
+        self.library_card_anim.start(idx, gid);
+    }
+
+    pub fn return_to_home_with_game(&mut self, game_id_opt: Option<String>) {
+        self.library_hub_open = false;
+        self.anim_library_hub_progress = 0.0;
+        self.library_card_anim.reset();
+        self.library_setup_game_id = None;
+        self.requirements_hub_open = false;
+        self.bios_hub_open = false;
+        self.launcher_settings_open = false;
+        self.top_hub_open = false;
+        self.hub_open = false;
+        self.refresh_visible_games();
+        if let Some(gid) = game_id_opt {
+            if let Some(pos) = self.games.iter().position(|g| g.id == gid) {
+                self.selected_index = pos + SYSTEM_CARD_COUNT;
+                self.on_selection_changed();
+            }
+        }
+        self.game_transition.start_return();
+    }
+
+    pub fn cycle_game_sort_mode(&mut self) {
+        let prev_lib_gid = self
+            .library_filtered_games()
+            .get(self.library_selected_item)
+            .map(|g| g.id);
+        self.config.game_sort_mode = self.config.game_sort_mode.next();
+        self.refresh_visible_games();
+        if let Some(gid) = prev_lib_gid {
+            let filtered = self.library_filtered_games();
+            if let Some(pos) = filtered.iter().position(|g| g.id == gid) {
+                self.library_selected_item = pos;
+            } else {
+                self.library_selected_item = 0;
+            }
+        }
+        if self.library_hub_open {
+            self.library_entry_timer = 0.0;
+        }
+        self.sync_library_bg_target();
         let _ = self.config.save(&self.base_dir);
         self.set_status(format!("Oyun sıralaması: {}", self.config.game_sort_mode.label()), false);
     }
@@ -751,6 +1137,31 @@ impl LauncherHubApp {
             "gow3_import" => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     let _ = tx.send(UiDialogAction::Gow3ImportDir(folder));
+                }
+            }
+            "backup_export" => {
+                let default_name = format!("gow_hub_backup_{}.zip", chrono::Local::now().format("%Y%m%d"));
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("Save & Shader Yedeği Kaydet (.zip)")
+                    .add_filter("ZIP Yedek Arşivi (*.zip)", &["zip"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    let final_path = if file.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                        file
+                    } else {
+                        file.with_extension("zip")
+                    };
+                    let _ = tx.send(UiDialogAction::BackupExportZip(final_path));
+                }
+            }
+            "backup_import" => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title("Save & Shader Yedeği Seç (.zip)")
+                    .add_filter("ZIP Yedek Arşivi (*.zip)", &["zip"])
+                    .pick_file()
+                {
+                    let _ = tx.send(UiDialogAction::BackupImportZip(file));
                 }
             }
             _ => {}
@@ -817,6 +1228,7 @@ impl LauncherHubApp {
         }
         let _ = self.config.save(&self.base_dir);
         self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+        self.refresh_visible_games();
         self.audio.play_confirm();
         let msg = format!("Özel çalıştırıcı başarıyla tanımlandı:\n{}", path.display());
         self.set_status("✓ Özel çalıştırıcı yolu kaydedildi.", false);
@@ -857,6 +1269,7 @@ impl LauncherHubApp {
         }
         let _ = self.config.save(&self.base_dir);
         self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+        self.refresh_visible_games();
         self.set_status("Özel çalıştırıcı yolu sıfırlandı.", false);
     }
 
@@ -971,27 +1384,80 @@ impl LauncherHubApp {
         // Note: Display mode only changes when explicitly selected from Top Hub settings
         // so accidental hotkeys never drop the launcher out of Fullscreen.
 
-        // Modal Pop-up dialog dismissal (only Enter/Space executes action; Escape purely dismisses)
+        // Modal Pop-up dialog navigation & dismissal
         if let Some(ref mut popup) = self.popup_modal {
+            let max_col = if popup.manage_library_game_id.is_some() {
+                if popup.show_return_to_home { 2 } else { 1 }
+            } else if popup.show_return_to_home {
+                1
+            } else {
+                0
+            };
+            if max_col > 0 {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                    popup.focus_col = if popup.focus_col == 0 { max_col } else { popup.focus_col - 1 };
+                    self.audio.play_nav();
+                    return;
+                }
+                if ctx.input(|i| {
+                    i.key_pressed(egui::Key::ArrowRight)
+                        || i.key_pressed(egui::Key::D)
+                        || i.key_pressed(egui::Key::Tab)
+                }) {
+                    popup.focus_col = (popup.focus_col + 1) % (max_col + 1);
+                    self.audio.play_nav();
+                    return;
+                }
+            }
             let confirm_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if confirm_pressed || esc_pressed {
                 let open_req = if confirm_pressed { popup.open_requirements_item } else { None };
+                let home_col_idx = if popup.manage_library_game_id.is_some() { 2 } else { 1 };
+                let manage_gid = if confirm_pressed && popup.focus_col == 1 {
+                    popup.manage_library_game_id.clone()
+                } else {
+                    None
+                };
+                let ret_home = if confirm_pressed && popup.show_return_to_home && popup.focus_col == home_col_idx {
+                    Some(popup.return_to_home_game_id.clone())
+                } else {
+                    None
+                };
                 self.popup_modal = None;
                 if confirm_pressed {
                     self.audio.play_confirm();
                 } else {
                     self.audio.play_back();
                 }
-                if let Some(req_item) = open_req {
+                if let Some(gid) = manage_gid {
+                    self.library_hub_open = true;
+                    self.library_setup_game_id = Some(gid);
+                    self.library_modal_focus_row = 0;
+                    self.library_modal_focus_col = 0;
+                } else if let Some(gid_opt) = ret_home {
+                    self.return_to_home_with_game(gid_opt);
+                } else if let Some(req_item) = open_req {
                     self.bios_hub_open = false;
                     self.top_hub_open = false;
                     self.hub_open = false;
                     self.launcher_settings_open = false;
+                    self.library_hub_open = false;
+                    self.library_setup_game_id = None;
                     self.requirements_hub_open = true;
                     self.requirements_selected_item = req_item;
                 }
             }
+            return;
+        }
+
+        // Avatar Square/Circle Crop Modal navigation (Keyboard)
+        if self.avatar_crop_modal.open {
+            let nav = self.kb_repeat.poll_nav_vertical(ctx);
+            let horiz = self.kb_repeat.poll_nav_horizontal(ctx);
+            let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            self.handle_avatar_crop_modal_nav(Some(ctx), nav, horiz, confirm, cancel);
             return;
         }
 
@@ -1019,6 +1485,95 @@ impl LauncherHubApp {
             let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
             let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             self.handle_bg_theme_modal_nav(Some(ctx), nav, horiz, shoulder, confirm, cancel);
+            return;
+        }
+
+        // Factory Reset two-step confirmation pop-up navigation (Keyboard)
+        if !matches!(self.factory_reset_confirm, crate::ps4_ui::FactoryResetModalStep::None) {
+            if ctx.input(|i| {
+                i.key_pressed(egui::Key::ArrowLeft)
+                    || i.key_pressed(egui::Key::A)
+                    || i.key_pressed(egui::Key::ArrowRight)
+                    || i.key_pressed(egui::Key::D)
+                    || i.key_pressed(egui::Key::Tab)
+            }) {
+                match self.factory_reset_confirm {
+                    crate::ps4_ui::FactoryResetModalStep::Step1Checklist { ref mut focus_col }
+                    | crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { ref mut focus_col } => {
+                        *focus_col = 1 - *focus_col;
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                match self.factory_reset_confirm {
+                    crate::ps4_ui::FactoryResetModalStep::Step1Checklist { focus_col } => {
+                        if focus_col == 0 {
+                            self.audio.play_confirm();
+                            self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { focus_col: 1 };
+                        } else {
+                            self.audio.play_back();
+                            self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                        }
+                    }
+                    crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { focus_col } => {
+                        self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                        if focus_col == 0 {
+                            self.execute_factory_reset(Some(ctx));
+                        } else {
+                            self.audio.play_back();
+                        }
+                    }
+                    _ => {}
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                self.audio.play_back();
+            }
+            return;
+        }
+
+        // First-Time Initial Setup Wizard navigation (Keyboard)
+        if self.initial_setup.active {
+            let typing = ctx.egui_wants_keyboard_input();
+            let nav = if typing {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    1
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    -1
+                } else {
+                    0
+                }
+            } else {
+                self.kb_repeat.poll_nav_vertical(ctx)
+            };
+            let horiz = if typing {
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    -1
+                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                self.kb_repeat.poll_nav_horizontal(ctx)
+            };
+            let confirm = ctx.input(|i| {
+                i.key_pressed(egui::Key::Enter) || (!typing && i.key_pressed(egui::Key::Space))
+            });
+            let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            self.handle_initial_setup_nav(Some(ctx), nav, horiz, confirm, cancel);
+            return;
+        }
+
+        // Quick Home Tour navigation (Keyboard)
+        if self.home_tour.active {
+            let horiz = self.kb_repeat.poll_nav_horizontal(ctx);
+            let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let cancel = ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace)
+            });
+            self.handle_home_tour_nav(horiz, confirm, cancel);
             return;
         }
 
@@ -1142,6 +1697,26 @@ impl LauncherHubApp {
             return;
         }
 
+        // If Library Hub (2x3 Grid or Setup Pop-up) is open
+        if self.library_hub_open {
+            if self.library_card_anim.is_animating() {
+                return;
+            }
+            if self.library_setup_game_id.is_none()
+                && ctx.input(|i| i.key_pressed(egui::Key::Tab) || i.key_pressed(egui::Key::F))
+            {
+                self.audio.play_confirm();
+                self.execute_library_action(crate::ps4_ui::LibraryHubAction::BulkScanLibrary);
+                return;
+            }
+            let nav = self.kb_repeat.poll_nav_vertical(ctx);
+            let horiz = self.kb_repeat.poll_nav_horizontal(ctx);
+            let confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+            let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace));
+            self.handle_library_hub_nav(nav, horiz, confirm, cancel);
+            return;
+        }
+
         // If Requirements Hub is open
         if self.requirements_hub_open {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace)) {
@@ -1159,6 +1734,7 @@ impl LauncherHubApp {
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
                         if self.requirements_selected_item + 1 < 7 {
                             self.requirements_selected_item += 1;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_nav();
                         }
                         return;
@@ -1166,6 +1742,7 @@ impl LauncherHubApp {
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
                         if self.requirements_selected_item > 0 {
                             self.requirements_selected_item -= 1;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_nav();
                         } else {
                             self.requirements_hub_open = false;
@@ -1175,19 +1752,53 @@ impl LauncherHubApp {
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Enter)) {
                         self.requirements_focus_pane = HubFocusPane::RightContent;
+                        self.requirements_content_focus_col = 0;
                         self.audio.play_confirm();
                         return;
                     }
                 }
                 HubFocusPane::RightContent => {
-                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A) || i.key_pressed(egui::Key::Backspace)) {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W)) {
+                        if self.requirements_selected_item > 0 {
+                            self.requirements_selected_item -= 1;
+                            self.requirements_content_focus_col = 0;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S)) {
+                        if self.requirements_selected_item + 1 < 7 {
+                            self.requirements_selected_item += 1;
+                            self.requirements_content_focus_col = 0;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A)) {
+                        if self.requirements_content_focus_col > 0 {
+                            self.requirements_content_focus_col -= 1;
+                            self.audio.play_nav();
+                        } else {
+                            self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D)) {
+                        let max_c = self.requirements_max_cols(self.requirements_selected_item);
+                        if self.requirements_content_focus_col + 1 < max_c {
+                            self.requirements_content_focus_col += 1;
+                            self.audio.play_nav();
+                        }
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
                         self.requirements_focus_pane = HubFocusPane::LeftTabs;
                         self.audio.play_nav();
                         return;
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
-                        let item = self.requirements_selected_item;
-                        self.execute_requirement_action(item);
+                        self.activate_current_requirement_button();
                         return;
                     }
                 }
@@ -1402,7 +2013,7 @@ impl LauncherHubApp {
                 return;
             }
             if KeyboardNavRepeat::poll_key_pair(ctx, &mut self.kb_repeat.down_next, egui::Key::ArrowDown, egui::Key::S) {
-                if self.launcher_settings_focus_idx < 13 {
+                if self.launcher_settings_focus_idx < 15 {
                     self.launcher_settings_focus_idx += 1;
                     self.sync_launcher_settings_col();
                     self.audio.play_nav();
@@ -1593,6 +2204,9 @@ impl LauncherHubApp {
                 self.requirements_hub_open = true;
                 self.audio.play_confirm();
                 return;
+            } else if self.is_library_card_selected() {
+                self.start_library_open_transition();
+                return;
             } else if self.selected_index >= SYSTEM_CARD_COUNT {
                 crate::log_info!("Aşağı yön tuşu / S basıldı: Game Hub açılıyor (Seçili Oyun İndeksi: {})", self.selected_index);
                 self.hub_open = true;
@@ -1601,7 +2215,7 @@ impl LauncherHubApp {
             }
         }
 
-        let total_items = self.games.len() + SYSTEM_CARD_COUNT; // Card 0: Güncellemeler, Card 1: BİOS & Firmware, Card 2: Gereksinimler, Card 3: Launcher Ayarları + Games
+        let total_items = self.total_carousel_items(); // Card 0..3 System + Visible Games + Library(last)
         let old_index = self.selected_index;
 
         // Navigate left (smooth rate-limited repeat matching Gamepad speed)
@@ -1663,15 +2277,73 @@ impl LauncherHubApp {
         for action in actions {
             if self.popup_modal.is_some() {
                 match action {
+                    crate::gamepad::GamepadNavAction::Left => {
+                        if let Some(ref mut p) = self.popup_modal {
+                            let max_col = if p.manage_library_game_id.is_some() {
+                                if p.show_return_to_home { 2 } else { 1 }
+                            } else if p.show_return_to_home {
+                                1
+                            } else {
+                                0
+                            };
+                            if max_col > 0 {
+                                p.focus_col = if p.focus_col == 0 { max_col } else { p.focus_col - 1 };
+                                self.audio.play_nav();
+                            }
+                        }
+                    }
+                    crate::gamepad::GamepadNavAction::Right => {
+                        if let Some(ref mut p) = self.popup_modal {
+                            let max_col = if p.manage_library_game_id.is_some() {
+                                if p.show_return_to_home { 2 } else { 1 }
+                            } else if p.show_return_to_home {
+                                1
+                            } else {
+                                0
+                            };
+                            if max_col > 0 {
+                                p.focus_col = (p.focus_col + 1) % (max_col + 1);
+                                self.audio.play_nav();
+                            }
+                        }
+                    }
                     crate::gamepad::GamepadNavAction::Confirm => {
-                        let open_req = self.popup_modal.as_ref().and_then(|p| p.open_requirements_item);
+                        let (open_req, manage_gid, ret_home) = self
+                            .popup_modal
+                            .as_ref()
+                            .map(|p| {
+                                let home_col_idx = if p.manage_library_game_id.is_some() { 2 } else { 1 };
+                                (
+                                    p.open_requirements_item,
+                                    if p.focus_col == 1 {
+                                        p.manage_library_game_id.clone()
+                                    } else {
+                                        None
+                                    },
+                                    if p.show_return_to_home && p.focus_col == home_col_idx {
+                                        Some(p.return_to_home_game_id.clone())
+                                    } else {
+                                        None
+                                    },
+                                )
+                            })
+                            .unwrap_or((None, None, None));
                         self.popup_modal = None;
                         self.audio.play_confirm();
-                        if let Some(req_item) = open_req {
+                        if let Some(gid) = manage_gid {
+                            self.library_hub_open = true;
+                            self.library_setup_game_id = Some(gid);
+                            self.library_modal_focus_row = 0;
+                            self.library_modal_focus_col = 0;
+                        } else if let Some(gid_opt) = ret_home {
+                            self.return_to_home_with_game(gid_opt);
+                        } else if let Some(req_item) = open_req {
                             self.bios_hub_open = false;
                             self.top_hub_open = false;
                             self.hub_open = false;
                             self.launcher_settings_open = false;
+                            self.library_hub_open = false;
+                            self.library_setup_game_id = None;
                             self.requirements_hub_open = true;
                             self.requirements_selected_item = req_item;
                         }
@@ -1680,6 +2352,33 @@ impl LauncherHubApp {
                         self.popup_modal = None;
                         self.audio.play_back();
                     }
+                    _ => {}
+                }
+                continue;
+            }
+            if self.library_hub_open {
+                if self.library_card_anim.is_animating() {
+                    continue;
+                }
+                match action {
+                    crate::gamepad::GamepadNavAction::Up => self.handle_library_hub_nav(-1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Down => self.handle_library_hub_nav(1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Left => self.handle_library_hub_nav(0, -1, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_library_hub_nav(0, 1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_library_hub_nav(0, 0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_library_hub_nav(0, 0, false, true),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.avatar_crop_modal.open {
+                match action {
+                    crate::gamepad::GamepadNavAction::Up => self.handle_avatar_crop_modal_nav(ctx, -1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Down => self.handle_avatar_crop_modal_nav(ctx, 1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Left => self.handle_avatar_crop_modal_nav(ctx, 0, -1, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_avatar_crop_modal_nav(ctx, 0, 1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_avatar_crop_modal_nav(ctx, 0, 0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_avatar_crop_modal_nav(ctx, 0, 0, false, true),
                     _ => {}
                 }
                 continue;
@@ -1715,6 +2414,68 @@ impl LauncherHubApp {
                     self.open_story = false;
                     self.open_trophies = false;
                     self.audio.play_back();
+                }
+                continue;
+            }
+            if !matches!(self.factory_reset_confirm, crate::ps4_ui::FactoryResetModalStep::None) {
+                match action {
+                    crate::gamepad::GamepadNavAction::Left | crate::gamepad::GamepadNavAction::Right => {
+                        match self.factory_reset_confirm {
+                            crate::ps4_ui::FactoryResetModalStep::Step1Checklist { ref mut focus_col }
+                            | crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { ref mut focus_col } => {
+                                *focus_col = 1 - *focus_col;
+                                self.audio.play_nav();
+                            }
+                            _ => {}
+                        }
+                    }
+                    crate::gamepad::GamepadNavAction::Confirm => match self.factory_reset_confirm {
+                        crate::ps4_ui::FactoryResetModalStep::Step1Checklist { focus_col } => {
+                            if focus_col == 0 {
+                                self.audio.play_confirm();
+                                self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { focus_col: 1 };
+                            } else {
+                                self.audio.play_back();
+                                self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                            }
+                        }
+                        crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { focus_col } => {
+                            self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                            if focus_col == 0 {
+                                self.execute_factory_reset(ctx);
+                            } else {
+                                self.audio.play_back();
+                            }
+                        }
+                        _ => {}
+                    },
+                    crate::gamepad::GamepadNavAction::Cancel => {
+                        self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::None;
+                        self.audio.play_back();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if self.initial_setup.active {
+                match action {
+                    crate::gamepad::GamepadNavAction::Up => self.handle_initial_setup_nav(ctx, -1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Down => self.handle_initial_setup_nav(ctx, 1, 0, false, false),
+                    crate::gamepad::GamepadNavAction::Left => self.handle_initial_setup_nav(ctx, 0, -1, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_initial_setup_nav(ctx, 0, 1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_initial_setup_nav(ctx, 0, 0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_initial_setup_nav(ctx, 0, 0, false, true),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.home_tour.active {
+                match action {
+                    crate::gamepad::GamepadNavAction::Left => self.handle_home_tour_nav(-1, false, false),
+                    crate::gamepad::GamepadNavAction::Right => self.handle_home_tour_nav(1, false, false),
+                    crate::gamepad::GamepadNavAction::Confirm => self.handle_home_tour_nav(0, true, false),
+                    crate::gamepad::GamepadNavAction::Cancel => self.handle_home_tour_nav(0, false, true),
+                    _ => {}
                 }
                 continue;
             }
@@ -1879,10 +2640,16 @@ impl LauncherHubApp {
                         }
                     } else if self.requirements_hub_open {
                         if self.requirements_focus_pane == HubFocusPane::RightContent {
-                            self.requirements_focus_pane = HubFocusPane::LeftTabs;
-                            self.audio.play_nav();
+                            if self.requirements_content_focus_col > 0 {
+                                self.requirements_content_focus_col -= 1;
+                                self.audio.play_nav();
+                            } else {
+                                self.requirements_focus_pane = HubFocusPane::LeftTabs;
+                                self.audio.play_nav();
+                            }
                         } else if self.requirements_selected_item > 0 {
                             self.requirements_selected_item -= 1;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_nav();
                         }
                     } else if self.hub_open {
@@ -1907,7 +2674,7 @@ impl LauncherHubApp {
                             self.audio.play_nav();
                         }
                     } else if !self.top_hub_open && !self.launcher_settings_open {
-                        let total_items = self.games.len() + SYSTEM_CARD_COUNT;
+                        let total_items = self.total_carousel_items();
                         if self.selected_index > 0 {
                             self.selected_index -= 1;
                         } else {
@@ -1959,7 +2726,14 @@ impl LauncherHubApp {
                     } else if self.requirements_hub_open {
                         if self.requirements_focus_pane == HubFocusPane::LeftTabs {
                             self.requirements_focus_pane = HubFocusPane::RightContent;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_confirm();
+                        } else {
+                            let max_c = self.requirements_max_cols(self.requirements_selected_item);
+                            if self.requirements_content_focus_col + 1 < max_c {
+                                self.requirements_content_focus_col += 1;
+                                self.audio.play_nav();
+                            }
                         }
                     } else if self.hub_open {
                         if self.hub_focus_pane == HubFocusPane::LeftTabs {
@@ -1982,7 +2756,7 @@ impl LauncherHubApp {
                             self.audio.play_nav();
                         }
                     } else if !self.top_hub_open && !self.launcher_settings_open {
-                        let total_items = self.games.len() + SYSTEM_CARD_COUNT;
+                        let total_items = self.total_carousel_items();
                         if self.selected_index + 1 < total_items {
                             self.selected_index += 1;
                         } else {
@@ -2024,10 +2798,12 @@ impl LauncherHubApp {
                         if self.requirements_focus_pane == HubFocusPane::RightContent {
                             if self.requirements_selected_item > 0 {
                                 self.requirements_selected_item -= 1;
+                                self.requirements_content_focus_col = 0;
                                 self.audio.play_nav();
                             }
                         } else if self.requirements_selected_item > 0 {
                             self.requirements_selected_item -= 1;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_nav();
                         } else {
                             self.requirements_hub_open = false;
@@ -2072,7 +2848,7 @@ impl LauncherHubApp {
                             self.audio.play_back();
                         }
                     } else if self.launcher_settings_open {
-                        if self.launcher_settings_focus_idx < 13 {
+                        if self.launcher_settings_focus_idx < 15 {
                             self.launcher_settings_focus_idx += 1;
                             self.sync_launcher_settings_col();
                             self.audio.play_nav();
@@ -2099,6 +2875,7 @@ impl LauncherHubApp {
                     } else if self.requirements_hub_open {
                         if self.requirements_selected_item + 1 < 7 {
                             self.requirements_selected_item += 1;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_nav();
                         }
                     } else if self.hub_open {
@@ -2131,6 +2908,8 @@ impl LauncherHubApp {
                         } else if self.selected_index == 3 {
                             self.requirements_hub_open = true;
                             self.audio.play_confirm();
+                        } else if self.is_library_card_selected() {
+                            self.start_library_open_transition();
                         } else if self.selected_index >= SYSTEM_CARD_COUNT {
                             self.hub_open = true;
                             self.hub_focus_pane = HubFocusPane::LeftTabs;
@@ -2157,10 +2936,10 @@ impl LauncherHubApp {
                     } else if self.requirements_hub_open {
                         if self.requirements_focus_pane == HubFocusPane::LeftTabs {
                             self.requirements_focus_pane = HubFocusPane::RightContent;
+                            self.requirements_content_focus_col = 0;
                             self.audio.play_confirm();
                         } else {
-                            let item = self.requirements_selected_item;
-                            self.execute_requirement_action(item);
+                            self.activate_current_requirement_button();
                         }
                     } else if self.hub_open {
                         if self.hub_focus_pane == HubFocusPane::LeftTabs {
@@ -2175,6 +2954,93 @@ impl LauncherHubApp {
                         self.launch_selected();
                     }
                 }
+            }
+        }
+    }
+
+    pub fn requirements_max_cols(&self, item_idx: usize) -> usize {
+        let custom_key_opt = match item_idx {
+            0 => Some("pcsx2"),
+            1 => Some("ppsspp"),
+            2 => Some("gow3_launcher"),
+            4 => Some("gow3_engine"),
+            6 => Some("rpcs3"),
+            _ => None,
+        };
+        let has_custom = custom_key_opt
+            .and_then(|k| self.config.custom_tool_bins.get(k))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        match item_idx {
+            0 | 1 | 6 => {
+                let mut c = if crate::platform::is_windows() { 2 } else { 3 };
+                if has_custom {
+                    c += 1;
+                }
+                c
+            }
+            2 | 4 => if has_custom { 3 } else { 2 },
+            _ => 1,
+        }
+    }
+
+    pub fn activate_current_requirement_button(&mut self) {
+        let item = self.requirements_selected_item;
+        let col = self.requirements_content_focus_col;
+        let custom_key_opt = match item {
+            0 => Some("pcsx2"),
+            1 => Some("ppsspp"),
+            2 => Some("gow3_launcher"),
+            4 => Some("gow3_engine"),
+            6 => Some("rpcs3"),
+            _ => None,
+        };
+        let has_custom = custom_key_opt
+            .and_then(|k| self.config.custom_tool_bins.get(k))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        match item {
+            0 | 1 | 6 => {
+                let term_col = if crate::platform::is_windows() { None } else { Some(1usize) };
+                let pick_col = if crate::platform::is_windows() { 1usize } else { 2usize };
+                let reset_col = pick_col + 1;
+                if col == 0 {
+                    self.execute_requirement_action(item);
+                } else if term_col == Some(col) {
+                    let tool = match item {
+                        0 => "pcsx2",
+                        1 => "ppsspp",
+                        _ => "rpcs3",
+                    };
+                    let (title, summary, cmds, url) =
+                        crate::dependency_manager::DependencyManager::build_linux_emulator_install_guide(tool);
+                    let mut p = crate::ps4_ui::PopupModal::info(title, summary);
+                    p.copy_command = Some(cmds);
+                    p.open_url = Some(url.to_string());
+                    self.audio.play_confirm();
+                    self.show_popup(p);
+                } else if col == pick_col {
+                    self.audio.play_confirm();
+                    self.pick_custom_tool_binary(item);
+                } else if has_custom && col == reset_col {
+                    self.audio.play_back();
+                    self.reset_custom_tool_binary(item);
+                }
+            }
+            2 | 4 => {
+                if col == 0 {
+                    self.execute_requirement_action(item);
+                } else if col == 1 {
+                    self.audio.play_confirm();
+                    self.pick_custom_tool_binary(item);
+                } else if has_custom && col == 2 {
+                    self.audio.play_back();
+                    self.reset_custom_tool_binary(item);
+                }
+            }
+            _ => {
+                self.execute_requirement_action(item);
             }
         }
     }
@@ -2457,6 +3323,118 @@ impl LauncherHubApp {
         }
     }
 
+    pub fn confirm_avatar_crop(&mut self, ctx: Option<&egui::Context>) {
+        if !self.avatar_crop_modal.open {
+            return;
+        }
+        let dst_png = self.base_dir.join("custom_avatar.png");
+        match crate::textures::TextureStore::crop_and_save_square_avatar(
+            &self.avatar_crop_modal.image_path,
+            &dst_png,
+            self.avatar_crop_modal.crop_zoom,
+            self.avatar_crop_modal.crop_offset_x,
+            self.avatar_crop_modal.crop_offset_y,
+        ) {
+            Ok(()) => {
+                self.textures.clear_avatar_preview();
+                if let Some(c) = ctx {
+                    let _ = self.textures.reload_avatar(c, &dst_png);
+                }
+                self.config.user_avatar_path = dst_png.to_string_lossy().to_string();
+                if !self.initial_setup.active {
+                    let _ = self.config.save(&self.base_dir);
+                }
+                self.avatar_crop_modal.open = false;
+                self.set_status("✓ Profil fotoğrafı kare alandan yuvarlak ikona göre uygulandı!", false);
+            }
+            Err(err) => {
+                self.textures.clear_avatar_preview();
+                self.avatar_crop_modal.open = false;
+                self.audio.play_back();
+                self.set_status(&format!("Profil fotoğrafı kırpılamadı: {err}"), true);
+            }
+        }
+    }
+
+    pub fn cancel_avatar_crop(&mut self) {
+        self.avatar_crop_modal.open = false;
+        self.textures.clear_avatar_preview();
+    }
+
+    pub fn handle_avatar_crop_modal_nav(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        nav: i32,
+        horiz: i32,
+        confirm: bool,
+        cancel: bool,
+    ) {
+        if cancel {
+            self.audio.play_back();
+            self.cancel_avatar_crop();
+            return;
+        }
+        if nav != 0 {
+            let idx = (self.avatar_crop_modal.focus_idx as i32 + nav).rem_euclid(4) as usize;
+            self.avatar_crop_modal.focus_idx = idx;
+            if idx == 3 && self.avatar_crop_modal.focus_col > 2 {
+                self.avatar_crop_modal.focus_col = 0;
+            }
+            self.audio.play_nav();
+        }
+        if horiz != 0 {
+            match self.avatar_crop_modal.focus_idx {
+                0 => {
+                    self.avatar_crop_modal.crop_zoom =
+                        (self.avatar_crop_modal.crop_zoom + horiz as f32 * 0.10).clamp(1.0, 4.0);
+                    self.audio.play_nav();
+                }
+                1 => {
+                    self.avatar_crop_modal.crop_offset_x =
+                        (self.avatar_crop_modal.crop_offset_x + horiz as f32 * 0.08).clamp(-1.0, 1.0);
+                    self.audio.play_nav();
+                }
+                2 => {
+                    self.avatar_crop_modal.crop_offset_y =
+                        (self.avatar_crop_modal.crop_offset_y + horiz as f32 * 0.08).clamp(-1.0, 1.0);
+                    self.audio.play_nav();
+                }
+                3 => {
+                    self.avatar_crop_modal.focus_col =
+                        (self.avatar_crop_modal.focus_col as i32 + horiz).rem_euclid(3) as usize;
+                    self.audio.play_nav();
+                }
+                _ => {}
+            }
+        }
+        if confirm {
+            match self.avatar_crop_modal.focus_idx {
+                0..=2 => {
+                    self.audio.play_confirm();
+                    self.confirm_avatar_crop(ctx);
+                }
+                3 => match self.avatar_crop_modal.focus_col {
+                    0 => {
+                        self.audio.play_confirm();
+                        self.confirm_avatar_crop(ctx);
+                    }
+                    1 => {
+                        self.audio.play_nav();
+                        self.avatar_crop_modal.crop_zoom = 1.0;
+                        self.avatar_crop_modal.crop_offset_x = 0.0;
+                        self.avatar_crop_modal.crop_offset_y = 0.0;
+                    }
+                    2 => {
+                        self.audio.play_back();
+                        self.cancel_avatar_crop();
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
     pub fn confirm_image_crop_to_preview(&mut self) {
         if !self.bg_theme_modal.open && !self.image_crop_modal.reopen_preview_on_cancel {
             self.bg_theme_modal.draft = self.config.background_theme.clone();
@@ -2469,6 +3447,7 @@ impl LauncherHubApp {
         self.bg_theme_modal.preview_discovery = false;
         self.bg_theme_modal.focus_idx = 2;
         self.bg_theme_modal.focus_col = 1;
+        self.avatar_crop_modal.open = false;
         self.image_crop_modal.open = false;
         self.image_crop_modal.reopen_preview_on_cancel = false;
         self.bg_theme_modal.open = true;
@@ -2476,6 +3455,7 @@ impl LauncherHubApp {
 
     pub fn cancel_image_crop_modal(&mut self) {
         let reopen_preview = self.image_crop_modal.reopen_preview_on_cancel;
+        self.avatar_crop_modal.open = false;
         self.image_crop_modal.open = false;
         self.image_crop_modal.reopen_preview_on_cancel = false;
         if reopen_preview {
@@ -2736,6 +3716,354 @@ impl LauncherHubApp {
         }
     }
 
+    pub fn activate_library_game_card(&mut self, idx: usize) {
+        let filtered = self.library_filtered_games();
+        if idx >= filtered.len() {
+            return;
+        }
+        self.library_selected_item = idx;
+        self.sync_library_bg_target();
+        let game = filtered[idx].clone();
+        let cfg = self.config.games.get(game.id).cloned().unwrap_or_default();
+        let link_ok = game.link_status(&cfg, &self.base_dir) == crate::scanner::GameLinkStatus::Ready;
+        let emu_res = self.check_game_emulator_ready(&game);
+
+        if link_ok {
+            if let Ok(tool_label) = emu_res {
+                self.audio.play_confirm();
+                let mut popup = crate::ps4_ui::PopupModal::success(
+                    "Oyun Zaten Yüklü",
+                    format!(
+                        "{} ({} • {}) zaten sistemde yüklü ve Ana Menüde oynamaya hazır.\n\n📁 Oyun Konumu: {}\n⚙ Çalıştırıcı: {}",
+                        game.title,
+                        game.platform.badge_text(),
+                        game.release_year,
+                        cfg.game_path,
+                        tool_label
+                    ),
+                );
+                popup.show_return_to_home = true;
+                popup.return_to_home_game_id = Some(game.id.to_string());
+                popup.manage_library_game_id = Some(game.id.to_string());
+                popup.focus_col = 0; // 0: Tamam, 1: Dosyayı Değiştir, 2: Ana Menüye Dön
+                self.show_popup(popup);
+                return;
+            }
+        }
+
+        // Open dedicated Game Setup Pop-up (metadata top, file picker middle, emulator check bottom)
+        self.audio.play_confirm();
+        self.library_setup_game_id = Some(game.id.to_string());
+        self.library_modal_focus_row = if emu_res.is_err() && link_ok { 1 } else { 0 };
+        self.library_modal_focus_col = 0;
+    }
+
+    pub fn handle_library_hub_nav(&mut self, nav: i32, horiz: i32, confirm: bool, cancel: bool) {
+        let filtered = self.library_filtered_games();
+        let total = filtered.len();
+        if total > 0 && self.library_selected_item >= total {
+            self.library_selected_item = 0;
+        }
+
+        // 1. Inside per-game Library Setup Pop-up
+        if let Some(gid) = self.library_setup_game_id.clone() {
+            if cancel {
+                self.library_setup_game_id = None;
+                self.audio.play_back();
+                return;
+            }
+            let Some(game) = self.all_games.iter().find(|g| g.id == gid).cloned() else {
+                self.library_setup_game_id = None;
+                return;
+            };
+            let cfg = self.config.games.get(game.id).cloned().unwrap_or_default();
+            let has_path = !cfg.game_path.trim().is_empty();
+
+            let row0_cols: usize = {
+                let mut c: usize = 1;
+                if game.id == "gow3" {
+                    c += 1;
+                }
+                if has_path {
+                    c += 1;
+                }
+                c
+            };
+            let max_cols = |row: usize| -> usize { if row == 0 { row0_cols } else { 2 } };
+
+            if nav < 0 && self.library_modal_focus_row > 0 {
+                self.library_modal_focus_row -= 1;
+                self.library_modal_focus_col = self
+                    .library_modal_focus_col
+                    .min(max_cols(self.library_modal_focus_row).saturating_sub(1));
+                self.audio.play_nav();
+            } else if nav > 0 && self.library_modal_focus_row < 1 {
+                self.library_modal_focus_row += 1;
+                self.library_modal_focus_col = self
+                    .library_modal_focus_col
+                    .min(max_cols(self.library_modal_focus_row).saturating_sub(1));
+                self.audio.play_nav();
+            } else if horiz < 0 && self.library_modal_focus_col > 0 {
+                self.library_modal_focus_col -= 1;
+                self.audio.play_nav();
+            } else if horiz > 0 {
+                let mc = max_cols(self.library_modal_focus_row);
+                if self.library_modal_focus_col + 1 < mc {
+                    self.library_modal_focus_col += 1;
+                    self.audio.play_nav();
+                }
+            } else if confirm {
+                let act = if self.library_modal_focus_row == 0 {
+                    match self.library_modal_focus_col {
+                        0 => crate::ps4_ui::LibraryHubAction::BrowseGame(game.id.to_string()),
+                        1 if game.id == "gow3" => crate::ps4_ui::LibraryHubAction::AutoScanGow3,
+                        1 if has_path => crate::ps4_ui::LibraryHubAction::ResetGame(game.id.to_string()),
+                        2 if game.id == "gow3" && has_path => crate::ps4_ui::LibraryHubAction::ResetGame(game.id.to_string()),
+                        _ => crate::ps4_ui::LibraryHubAction::None,
+                    }
+                } else if self.library_modal_focus_col == 0 {
+                    let req_idx = match self.check_game_emulator_ready(&game) {
+                        Err((idx, _)) => idx,
+                        Ok(_) => match game.platform {
+                            crate::game::Platform::PS2 => 0,
+                            crate::game::Platform::PSP => 1,
+                            crate::game::Platform::PS4 => 2,
+                            crate::game::Platform::PS3 => 6,
+                        },
+                    };
+                    crate::ps4_ui::LibraryHubAction::OpenRequirements(req_idx)
+                } else {
+                    crate::ps4_ui::LibraryHubAction::CloseModal
+                };
+                self.execute_library_action(act);
+            }
+            return;
+        }
+
+        // 2. Inside 2x3 Grid or Header Action Buttons
+        //    (0: Filtre, 1: Sırala, 2: Toplu Tara, 3: Ana Menüye Dön)
+        if cancel {
+            self.close_library_to_home();
+            self.audio.play_back();
+            return;
+        }
+
+        if let Some(hcol) = self.library_header_focus {
+            if horiz < 0 && hcol > 0 {
+                self.library_header_focus = Some(hcol - 1);
+                self.audio.play_nav();
+            } else if horiz > 0 && hcol < 3 {
+                self.library_header_focus = Some(hcol + 1);
+                self.audio.play_nav();
+            } else if nav > 0 {
+                self.library_header_focus = None;
+                self.audio.play_nav();
+            } else if confirm {
+                match hcol {
+                    0 => {
+                        self.audio.play_confirm();
+                        self.execute_library_action(crate::ps4_ui::LibraryHubAction::CycleFilter);
+                    }
+                    1 => {
+                        self.audio.play_confirm();
+                        self.execute_library_action(crate::ps4_ui::LibraryHubAction::CycleSort);
+                    }
+                    2 => {
+                        self.library_header_focus = None;
+                        self.audio.play_confirm();
+                        self.execute_library_action(crate::ps4_ui::LibraryHubAction::BulkScanLibrary);
+                    }
+                    _ => {
+                        self.library_header_focus = None;
+                        self.audio.play_back();
+                        self.execute_library_action(crate::ps4_ui::LibraryHubAction::CloseLibrary);
+                    }
+                }
+            }
+            return;
+        }
+
+        if total == 0 {
+            if nav < 0 {
+                self.library_header_focus = Some(0);
+                self.audio.play_nav();
+            } else if confirm {
+                self.audio.play_confirm();
+                self.execute_library_action(crate::ps4_ui::LibraryHubAction::ResetFilter);
+            }
+            return;
+        }
+
+        let cols = 3_usize;
+        let idx = self.library_selected_item;
+        let row = idx / cols;
+        let col = idx % cols;
+
+        if horiz < 0 && col > 0 {
+            self.library_selected_item = idx - 1;
+            self.sync_library_bg_target();
+            self.audio.play_nav();
+        } else if horiz > 0 && col + 1 < cols && idx + 1 < total {
+            self.library_selected_item = idx + 1;
+            self.sync_library_bg_target();
+            self.audio.play_nav();
+        } else if nav < 0 {
+            if row > 0 {
+                self.library_selected_item = idx - cols;
+                self.sync_library_bg_target();
+                self.audio.play_nav();
+            } else {
+                self.library_header_focus = Some(col.min(3));
+                self.audio.play_nav();
+            }
+        } else if nav > 0 && idx + cols < total {
+            self.library_selected_item = idx + cols;
+            self.sync_library_bg_target();
+            self.audio.play_nav();
+        } else if confirm {
+            self.start_library_game_modal_transition(self.library_selected_item);
+        }
+    }
+
+    pub fn execute_library_action(&mut self, action: crate::ps4_ui::LibraryHubAction) {
+        match action {
+            crate::ps4_ui::LibraryHubAction::None => {}
+            crate::ps4_ui::LibraryHubAction::SelectGameCard(idx) => {
+                self.start_library_game_modal_transition(idx);
+            }
+            crate::ps4_ui::LibraryHubAction::CycleFilter => {
+                self.apply_library_filter_preserve_selection(self.library_filter.next());
+            }
+            crate::ps4_ui::LibraryHubAction::ResetFilter => {
+                self.apply_library_filter_preserve_selection(crate::ps4_ui::LibraryFilterMode::All);
+            }
+            crate::ps4_ui::LibraryHubAction::CycleSort => {
+                self.cycle_game_sort_mode();
+            }
+            crate::ps4_ui::LibraryHubAction::BulkScanLibrary => {
+                self.status_msg = Some(("Oyun klasörü seçilip God of War oyunları toplu taranıyor...".into(), false));
+                self.trigger_bulk_folder_scan();
+            }
+            crate::ps4_ui::LibraryHubAction::BrowseGame(gid) => {
+                self.trigger_file_picker(&gid);
+            }
+            crate::ps4_ui::LibraryHubAction::AutoScanGow3 => {
+                self.status_msg = Some(("God of War III için sistem ve diskler taranıyor...".into(), false));
+                self.trigger_gow3_autoscan();
+            }
+            crate::ps4_ui::LibraryHubAction::ResetGame(gid) => {
+                self.reset_game_path(&gid);
+            }
+            crate::ps4_ui::LibraryHubAction::OpenRequirements(req_idx) => {
+                self.library_setup_game_id = None;
+                self.library_hub_open = false;
+                self.requirements_hub_open = true;
+                self.requirements_selected_item = req_idx;
+            }
+            crate::ps4_ui::LibraryHubAction::CloseModal => {
+                self.library_setup_game_id = None;
+                self.library_card_anim.reset();
+                self.library_entry_timer = 0.0;
+            }
+            crate::ps4_ui::LibraryHubAction::CloseLibrary => {
+                self.close_library_to_home();
+            }
+        }
+    }
+
+    pub fn trigger_bulk_folder_scan(&self) {
+        let tx = self.file_picker_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("God of War Oyunlarının Bulunduğu Klasörü Seçin")
+                .pick_folder()
+            {
+                let matches = crate::scanner::scan_directory_for_all_games(&folder);
+                let _ = tx.send(FilePickerResponse::BulkScanCompleted { root: folder, matches });
+            } else {
+                let _ = tx.send(FilePickerResponse::Cancelled);
+            }
+        });
+    }
+
+    pub fn apply_bulk_scan_matches(&mut self, root: PathBuf, matches: Vec<(String, PathBuf)>) {
+        if matches.is_empty() {
+            self.audio.play_back();
+            self.set_status("Seçilen klasörde God of War oyunu bulunamadı.", true);
+            self.show_popup(crate::ps4_ui::PopupModal::info(
+                "Toplu Tarama Sonucu",
+                format!(
+                    "Seçilen klasörde ({}) eşleşen bir God of War oyun dosyası veya dizini bulunamadı.\n\nİpucu: PS2/PSP için .iso/.cso, PS3 için PS3_GAME klasörü veya ISO, PS4 için CUSA01715 / EBOOT.BIN içeren ana klasörü seçebilirsiniz.",
+                    root.display()
+                ),
+            ));
+            return;
+        }
+
+        let mut ready_titles: Vec<String> = Vec::new();
+        let mut missing_emu_titles: Vec<String> = Vec::new();
+        let mut first_ready_id: Option<String> = None;
+
+        for (gid, path) in &matches {
+            self.config.games.entry(gid.clone()).or_default().game_path =
+                path.to_string_lossy().to_string();
+            if gid == "gow_a" {
+                self.reload_ascension_metadata();
+            }
+            self.game_music.invalidate_game(gid);
+        }
+        crate::scanner::invalidate_link_status_cache();
+        let _ = self.config.save(&self.base_dir);
+        self.refresh_visible_games();
+
+        for (gid, _) in &matches {
+            if let Some(game) = self.all_games.iter().find(|g| g.id == gid) {
+                match self.check_game_emulator_ready(game) {
+                    Ok(_) => {
+                        if first_ready_id.is_none() {
+                            first_ready_id = Some(gid.clone());
+                        }
+                        ready_titles.push(format!("✅ {} ({})", game.title, game.platform.badge_text()));
+                    }
+                    Err(_) => {
+                        missing_emu_titles.push(format!("⚠️ {} ({}) — Çalıştırıcı eksik", game.title, game.platform.badge_text()));
+                    }
+                }
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(format!("📂 Taranan Klasör: {}\n", root.display()));
+        if !ready_titles.is_empty() {
+            lines.push("Ana Menüye Eklenenler:".to_string());
+            lines.extend(ready_titles.iter().cloned());
+        }
+        if !missing_emu_titles.is_empty() {
+            if !ready_titles.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("Dosyası Bağlandı (Çalıştırıcı Bekliyor):".to_string());
+            lines.extend(missing_emu_titles.iter().cloned());
+        }
+
+        self.audio.play_confirm();
+        let mut popup = if !ready_titles.is_empty() {
+            crate::ps4_ui::PopupModal::success("Toplu Tarama Tamamlandı", lines.join("\n"))
+        } else {
+            crate::ps4_ui::PopupModal::warning("Oyunlar Bulundu (Çalıştırıcı Eksik)", lines.join("\n"))
+        };
+        if let Some(fid) = first_ready_id {
+            popup.show_return_to_home = true;
+            popup.return_to_home_game_id = Some(fid);
+            popup.focus_col = 1;
+        }
+        self.set_status(
+            format!("Toplu taramada {} oyun bulundu ({} Ana Menüye eklendi).", matches.len(), ready_titles.len()),
+            false,
+        );
+        self.show_popup(popup);
+    }
+
     pub fn launch_selected(&mut self) {
         if self.game_transition.is_launching_or_running() || self.running_game.is_some() {
             return;
@@ -2744,7 +4072,7 @@ impl LauncherHubApp {
         if self.selected_index == 0 {
             // Check for Updates action
             self.audio.play_confirm();
-            let msg = "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.5 — God of War Collection)".to_string();
+            let msg = "Tüm God of War oyunları ve launcher güncel! (Sürüm: v0.6 — God of War Collection)".to_string();
             self.set_status(&msg, false);
             self.show_popup(crate::ps4_ui::PopupModal::success("Güncelleme Kontrolü", msg));
             return;
@@ -2772,6 +4100,11 @@ impl LauncherHubApp {
             return;
         }
 
+        if self.is_library_card_selected() {
+            self.start_library_open_transition();
+            return;
+        }
+
         let game_idx = self.selected_index - SYSTEM_CARD_COUNT;
         if let Some(game) = self.games.get(game_idx).cloned() {
             let status = {
@@ -2789,44 +4122,8 @@ impl LauncherHubApp {
                 return;
             }
 
-            let cfg = self.config.games.entry(game.id.to_string()).or_default().clone();
-
             // Pre-flight check: verify required emulator / GOW3 launcher exists before running launch animation
-            let (req_item_idx, missing_tool_msg): (Option<usize>, Option<String>) = match game.platform {
-                crate::game::Platform::PS2 => {
-                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
-                        || self.is_pcsx2_installed();
-                    if ok { (None, None) } else {
-                        (Some(0), Some("PCSX2 emülatörü sistemde bulunamadı!\n\nGod of War (PS2) oyunlarını başlatabilmek için Gereksinimler Merkezinden PCSX2'yi kurabilir veya elinizdeki çalıştırıcı (.exe / binary) dosyasını seçebilirsiniz.".into()))
-                    }
-                }
-                crate::game::Platform::PSP => {
-                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
-                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "ppsspp").is_some()
-                        || crate::platform::find_emulator_binary("ppsspp").is_some();
-                    if ok { (None, None) } else {
-                        (Some(1), Some("PPSSPP emülatörü sistemde bulunamadı!\n\nPSP oyunlarını başlatabilmek için Gereksinimler Merkezinden PPSSPP'yi kurabilir veya hazır çalıştırıcı dosyanızı seçebilirsiniz.".into()))
-                    }
-                }
-                crate::game::Platform::PS3 => {
-                    let ok = (!cfg.emulator_bin.is_empty() && (Path::new(&cfg.emulator_bin).is_file() || crate::platform::which_binary(&cfg.emulator_bin)))
-                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "rpcs3").is_some()
-                        || crate::platform::find_emulator_binary("rpcs3").is_some();
-                    if ok { (None, None) } else {
-                        (Some(6), Some("RPCS3 (PlayStation 3) emülatörü sistemde bulunamadı!\n\nGod of War: Ascension'ı başlatabilmek için Gereksinimler Merkezinden RPCS3'ü kurabilir veya elinizdeki dosyayı seçebilirsiniz.".into()))
-                    }
-                }
-                crate::game::Platform::PS4 => {
-                    let ok = (!cfg.emulator_bin.is_empty() && Path::new(&cfg.emulator_bin).is_file())
-                        || crate::dependency_manager::find_custom_tool_bin(&self.config.custom_tool_bins, "gow3_launcher").is_some()
-                        || crate::platform::find_gow3_launcher_binary(&self.base_dir).is_some();
-                    if ok { (None, None) } else {
-                        (Some(2), Some("God of War III Launcher (gow3-launcher) bulunamadı!\n\nOyunu başlatabilmek için Gereksinimler Merkezinden indirip kurabilir veya elinizdeki çalıştırıcı dosyasını seçebilirsiniz.".into()))
-                    }
-                }
-            };
-
-            if let (Some(req_idx), Some(msg)) = (req_item_idx, missing_tool_msg) {
+            if let Err((req_idx, msg)) = self.check_game_emulator_ready(&game) {
                 self.audio.play_back();
                 self.set_status("Gerekli emülatör / çalıştırıcı bulunamadı.", true);
                 let mut popup = crate::ps4_ui::PopupModal::error("Emülatör / Launcher Bulunamadı", msg);
@@ -2840,6 +4137,7 @@ impl LauncherHubApp {
             self.top_hub_open = false;
             self.bios_hub_open = false;
             self.requirements_hub_open = false;
+            self.library_hub_open = false;
             self.open_settings = false;
             self.open_story = false;
             self.open_trophies = false;
@@ -2860,7 +4158,7 @@ impl LauncherHubApp {
                 self.audio.play_launch();
             }
             match game.launch(&cfg, &self.base_dir) {
-                Ok(child) => {
+                Ok(launched) => {
                     self.audio.pause_bgm();
                     self.pending_fullscreen_restore_until = None;
                     self.last_fullscreen_restore_attempt = None;
@@ -2889,11 +4187,13 @@ impl LauncherHubApp {
                     };
                     self.discord_rpc.set_in_game(game.id, game.title, game.platform.name(), engine_name);
                     self.running_game = Some(RunningProcessInfo {
-                        child,
+                        child: launched.child,
                         game_title: game.title.to_string(),
                         game_id: game.id.to_string(),
                         start_time: Instant::now(),
                         gamemode_guard,
+                        log_lines: launched.log_lines,
+                        force_killed_by_user: false,
                     });
                     if self.game_transition.is_launching() {
                         self.game_transition.process_spawned = true;
@@ -4585,6 +5885,8 @@ impl LauncherHubApp {
                             game_id: "ps3_vsh".into(),
                             start_time: Instant::now(),
                             gamemode_guard: crate::platform::LinuxGameModeGuard::acquire(false),
+                            log_lines: Default::default(),
+                            force_killed_by_user: false,
                         });
                         self.game_transition.enter_running();
                     }
@@ -4723,6 +6025,10 @@ impl LauncherHubApp {
                     self.audio.play_nav();
                 }
             }
+            14 => {
+                self.launcher_settings_focus_col = if dir > 0 { 1 } else { 0 };
+                self.audio.play_nav();
+            }
             _ => {}
         }
     }
@@ -4856,13 +6162,385 @@ impl LauncherHubApp {
                     self.set_status("Özel arka plan görseli kaldırıldı.", false);
                 }
             }
+            14 => {
+                self.audio.play_confirm();
+                if self.launcher_settings_focus_col == 0 {
+                    self.trigger_ui_dialog("backup_export");
+                } else {
+                    self.trigger_ui_dialog("backup_import");
+                }
+            }
+            15 => {
+                self.audio.play_back();
+                self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::Step1Checklist { focus_col: 1 };
+            }
             _ => {}
+        }
+    }
+
+    pub fn request_factory_reset_modal(&mut self) {
+        self.factory_reset_confirm = crate::ps4_ui::FactoryResetModalStep::Step1Checklist { focus_col: 1 };
+    }
+
+    /// Performs complete in-process Factory Reset cleanup (wipes local config, trophy state, logs, custom media)
+    /// and starts the PS-style Reset -> Reboot -> Tapered Light-Bar -> Boot Intro -> First-Time Setup sequence.
+    pub fn execute_factory_reset(&mut self, ctx: Option<&egui::Context>) {
+        crate::log_info!("Fabrika ayarlarına sıfırlama başlatıldı: yerel önbellek ve veriler temizleniyor...");
+
+        // Remove all user-created launcher state / cache files from base_dir (never deletes user ROMs/ISOs)
+        for rel in ["gow_hub_config.json", "gow_hub_config.json.tmp", "gow_hub.log", "trophies.json", "trophies_state.json"] {
+            let _ = std::fs::remove_file(self.base_dir.join(rel));
+        }
+        let _ = std::fs::remove_dir_all(self.base_dir.join(".runtime"));
+        if let Ok(rd) = std::fs::read_dir(&self.base_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("custom_avatar")
+                    || name.starts_with("custom_bg")
+                    || name.starts_with("gow_hub_config.corrupt.")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // Reset in-memory configuration & visual/audio/trophy state cleanly
+        self.config = LauncherConfig::default_for_os(crate::platform::is_windows());
+        self.config.first_run_completed = false;
+        let _ = self.config.save(&self.base_dir);
+
+        crate::scanner::invalidate_link_status_cache();
+        self.game_music = crate::game_music::GameMusicLoader::new();
+        self.last_music_source_key.clear();
+        self.music_debounce_until = None;
+        self.audio.pause_bgm();
+        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+        self.audio.set_sfx_volume(self.config.sfx_volume);
+        self.audio.set_music_volume(self.config.music_volume);
+
+        if let Ok(mut mgr) = self.trophy_manager.lock() {
+            *mgr = crate::trophy::TrophyManager::new(&self.base_dir);
+        }
+
+        self.textures.clear_custom_bg();
+        self.textures.clear_custom_bg_preview();
+        self.textures.clear_avatar_preview();
+        if let Some(c) = ctx {
+            let default_avatar = self.base_dir.join("assets/ui/kratos_avatar.png");
+            if default_avatar.is_file() {
+                let _ = self.textures.reload_avatar(c, &default_avatar);
+            }
+        }
+
+        // Close all drawers/modals and zero their slide animations immediately so nothing flashes on boot!
+        self.launcher_settings_open = false;
+        self.anim_launcher_settings_progress = 0.0;
+        self.top_hub_open = false;
+        self.anim_top_hub_progress = 0.0;
+        self.hub_open = false;
+        self.anim_hub_progress = 0.0;
+        self.bios_hub_open = false;
+        self.anim_bios_hub_progress = 0.0;
+        self.requirements_hub_open = false;
+        self.anim_requirements_hub_progress = 0.0;
+        self.requirements_content_focus_col = 0;
+        self.library_hub_open = false;
+        self.anim_library_hub_progress = 0.0;
+        self.library_entry_timer = 0.0;
+        self.library_card_anim.reset();
+        self.library_filter = crate::ps4_ui::LibraryFilterMode::All;
+        self.library_header_focus = None;
+        self.library_setup_game_id = None;
+        self.open_settings = false;
+        self.open_story = false;
+        self.open_trophies = false;
+        self.open_exit_confirm = false;
+        self.popup_modal = None;
+        self.status_msg = None;
+        self.avatar_crop_modal.open = false;
+        self.image_crop_modal.open = false;
+        self.bg_theme_modal.open = false;
+        self.game_transition = crate::ps4_ui::GameTransitionAnim::new();
+        self.shader_splash = ShaderSplashState::new();
+        self.pending_launch_game = None;
+        self.running_game = None;
+        self.home_tour = crate::ps4_ui::HomeTourState::default();
+        self.initial_setup = crate::ps4_ui::InitialSetupWizardState::default();
+
+        self.refresh_visible_games();
+        self.selected_index = SYSTEM_CARD_COUNT; // Kütüphane card on clean 0-game Home
+        self.bg_fade = BgFadeManager::new(0);
+        self.library_bg_fade = BgFadeManager::new(SYSTEM_CARD_COUNT);
+
+        self.factory_reset_anim.start();
+    }
+
+    pub fn complete_initial_setup(&mut self) {
+        if self.config.user_profile_name.trim().is_empty() {
+            self.config.user_profile_name = "ScreamAngel".to_string();
+        }
+        self.config.first_run_completed = true;
+        let _ = self.config.save(&self.base_dir);
+        self.initial_setup.active = false;
+        self.refresh_visible_games();
+        self.selected_index = self.library_card_index();
+        self.bg_fade.set_target(self.selected_index);
+        self.startup_intro = crate::ps4_ui::StartupIntroAnim::new(false); // Fast CardIntro onto Home
+        self.home_tour = crate::ps4_ui::HomeTourState {
+            active: true,
+            step: 0,
+            focus_col: 2,
+        };
+        if self.audio.music_enabled {
+            self.audio.play_calm_menu();
+        }
+        self.audio.play_confirm();
+    }
+
+    pub fn handle_initial_setup_nav(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        nav: i32,
+        horiz: i32,
+        confirm: bool,
+        cancel: bool,
+    ) {
+        if !self.initial_setup.active {
+            return;
+        }
+        let step = self.initial_setup.step.min(3);
+        let nav_row = match step {
+            0 => 1,
+            1 => 3,
+            2 => 2,
+            _ => 4,
+        };
+        let detected_hz = self.hardware.refresh_rate_hz.max(60);
+        let hz_opts_len = LauncherConfig::available_refresh_options(detected_hz).len();
+        let max_cols_for_row = |s: usize, r: usize| -> usize {
+            match s {
+                0 => match r {
+                    0 => if self.config.user_avatar_path.trim().is_empty() { 1 } else { 2 },
+                    _ => 1,
+                },
+                1 => match r {
+                    0 => crate::config::BackgroundThemeConfig::PRESETS.len(),
+                    3 => 2,
+                    _ => 1,
+                },
+                2 => match r {
+                    0 => 2,
+                    1 => hz_opts_len,
+                    _ => 2,
+                },
+                _ => match r {
+                    4 => 2,
+                    _ => 1,
+                },
+            }
+        };
+
+        if cancel && step > 0 {
+            self.initial_setup.step -= 1;
+            self.initial_setup.focus_idx = 0;
+            self.initial_setup.focus_col = 0;
+            self.audio.play_back();
+            return;
+        }
+
+        if nav < 0 && self.initial_setup.focus_idx > 0 {
+            self.initial_setup.focus_idx -= 1;
+            let mc = max_cols_for_row(step, self.initial_setup.focus_idx);
+            self.initial_setup.focus_col = self.initial_setup.focus_col.min(mc.saturating_sub(1));
+            self.audio.play_nav();
+            return;
+        }
+        if nav > 0 && self.initial_setup.focus_idx < nav_row {
+            self.initial_setup.focus_idx += 1;
+            let mc = max_cols_for_row(step, self.initial_setup.focus_idx);
+            self.initial_setup.focus_col = self.initial_setup.focus_col.min(mc.saturating_sub(1));
+            self.audio.play_nav();
+            return;
+        }
+
+        let mc = max_cols_for_row(step, self.initial_setup.focus_idx);
+        if horiz < 0 && self.initial_setup.focus_col > 0 {
+            self.initial_setup.focus_col -= 1;
+            self.audio.play_nav();
+            return;
+        }
+        if horiz > 0 && self.initial_setup.focus_col + 1 < mc {
+            self.initial_setup.focus_col += 1;
+            self.audio.play_nav();
+            return;
+        }
+
+        if confirm {
+            if self.initial_setup.focus_idx == nav_row {
+                let is_back = step > 0 && self.initial_setup.focus_col == 0;
+                if is_back {
+                    self.initial_setup.step -= 1;
+                    self.initial_setup.focus_idx = 0;
+                    self.initial_setup.focus_col = 0;
+                    self.audio.play_back();
+                } else if step >= 3 {
+                    self.complete_initial_setup();
+                } else {
+                    self.initial_setup.step += 1;
+                    self.initial_setup.focus_idx = 0;
+                    self.initial_setup.focus_col = 0;
+                    self.audio.play_confirm();
+                }
+                return;
+            }
+
+            match step {
+                0 => {
+                    if self.initial_setup.focus_col == 0 {
+                        self.audio.play_confirm();
+                        self.trigger_ui_dialog("avatar");
+                    } else {
+                        self.config.user_avatar_path.clear();
+                        if let Some(c) = ctx {
+                            let _ = self.textures.reload_avatar(c, &self.base_dir.join("assets/ui/kratos_avatar.png"));
+                        }
+                        self.audio.play_back();
+                    }
+                }
+                1 => match self.initial_setup.focus_idx {
+                    0 => {
+                        if let Some(&(id, _, _, _)) = crate::config::BackgroundThemeConfig::PRESETS.get(self.initial_setup.focus_col) {
+                            self.config.background_theme.color_preset = id.to_string();
+                            self.audio.play_confirm();
+                        }
+                    }
+                    1 => {
+                        self.config.background_theme.normal_waves_enabled = !self.config.background_theme.normal_waves_enabled;
+                        self.audio.play_confirm();
+                    }
+                    2 => {
+                        self.config.background_theme.normal_ps_symbols_enabled = !self.config.background_theme.normal_ps_symbols_enabled;
+                        self.audio.play_confirm();
+                    }
+                    _ => {}
+                },
+                2 => match self.initial_setup.focus_idx {
+                    0 => {
+                        let mode = if self.initial_setup.focus_col == 1 { "Tam Ekran" } else { "Pencereli" };
+                        self.set_display_mode(mode, ctx);
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        let opts = LauncherConfig::available_refresh_options(detected_hz);
+                        if let Some(&(hz, unlocked)) = opts.get(self.initial_setup.focus_col) {
+                            if unlocked {
+                                self.config.target_refresh_hz = hz;
+                                self.audio.play_confirm();
+                            } else {
+                                self.audio.play_back();
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => match self.initial_setup.focus_idx {
+                    0 => {
+                        self.config.sound_effects_enabled = !self.config.sound_effects_enabled;
+                        self.audio.sfx_enabled = self.config.sound_effects_enabled;
+                        self.audio.play_confirm();
+                    }
+                    1 => {
+                        self.config.music_enabled = !self.config.music_enabled;
+                        self.audio.set_music_enabled(self.config.music_enabled);
+                        self.audio.play_confirm();
+                    }
+                    2 => {
+                        self.config.direct_exit_enabled = !self.config.direct_exit_enabled;
+                        self.audio.play_confirm();
+                    }
+                    3 => {
+                        self.config.game_sort_mode = self.config.game_sort_mode.next();
+                        self.audio.play_nav();
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    pub fn sync_home_tour_highlight(&mut self) {
+        if !self.home_tour.active {
+            return;
+        }
+        let target = match self.home_tour.step {
+            0 => self.library_card_index(),
+            1 => 3, // Gereksinimler
+            2 => 2, // Launcher Ayarları
+            _ => self.library_card_index(),
+        };
+        if self.selected_index != target {
+            self.selected_index = target;
+            self.bg_fade.set_target(target);
+        }
+    }
+
+    pub fn handle_home_tour_nav(&mut self, horiz: i32, confirm: bool, cancel: bool) {
+        if !self.home_tour.active {
+            return;
+        }
+        if cancel {
+            self.home_tour.active = false;
+            self.audio.play_back();
+            return;
+        }
+        let min_col = if self.home_tour.step > 0 { 0 } else { 1 };
+        if horiz < 0 && self.home_tour.focus_col > min_col {
+            self.home_tour.focus_col -= 1;
+            self.audio.play_nav();
+            return;
+        }
+        if horiz > 0 && self.home_tour.focus_col < 2 {
+            self.home_tour.focus_col += 1;
+            self.audio.play_nav();
+            return;
+        }
+        if confirm {
+            match self.home_tour.focus_col {
+                0 if self.home_tour.step > 0 => {
+                    self.home_tour.step -= 1;
+                    if self.home_tour.step == 0 && self.home_tour.focus_col == 0 {
+                        self.home_tour.focus_col = 2;
+                    }
+                    self.sync_home_tour_highlight();
+                    self.audio.play_nav();
+                }
+                1 => {
+                    self.home_tour.active = false;
+                    self.audio.play_back();
+                }
+                _ => {
+                    if self.home_tour.step + 1 < 4 {
+                        self.home_tour.step += 1;
+                        self.sync_home_tour_highlight();
+                        self.audio.play_confirm();
+                    } else {
+                        self.home_tour.active = false;
+                        self.audio.play_confirm();
+                    }
+                }
+            }
         }
     }
 
     /// Handles drag & drop files and folders dropped directly onto the window
     pub fn handle_dropped_path(&mut self, path: PathBuf) {
-        let target_game_id: Option<String> = if self.selected_index >= SYSTEM_CARD_COUNT {
+        let target_game_id: Option<String> = if let Some(gid) = self.library_setup_game_id.clone() {
+            if crate::scanner::validate_game_path_for_id(&gid, &path).is_ok() {
+                Some(gid)
+            } else {
+                self.identify_game_for_path(&path).or(Some(gid))
+            }
+        } else if self.selected_index >= SYSTEM_CARD_COUNT && !self.is_library_card_selected() {
             let cur_id = self.games[self.selected_index - SYSTEM_CARD_COUNT].id;
             if crate::scanner::validate_game_path_for_id(cur_id, &path).is_ok() {
                 Some(cur_id.to_string())
@@ -4874,22 +6552,9 @@ impl LauncherHubApp {
         };
 
         if let Some(game_id) = target_game_id {
-            let game_title = self.games.iter().find(|g| g.id == game_id).map(|g| g.title).unwrap_or("Oyun");
             match crate::scanner::validate_game_path_for_id(&game_id, &path) {
                 Ok(valid_path) => {
-                    self.config.games.entry(game_id.clone()).or_default().game_path = valid_path.to_string_lossy().to_string();
-                    crate::scanner::invalidate_link_status_cache();
-                    let _ = self.config.save(&self.base_dir);
-                    if game_id == "gow_a" {
-                        self.reload_ascension_metadata();
-                    }
-                    self.game_music.invalidate_game(&game_id);
-                    self.sync_selected_game_music();
-                    self.audio.play_confirm();
-                    self.status_msg = Some((
-                        format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
-                        false,
-                    ));
+                    self.finalize_game_path_assignment(&game_id, valid_path);
                 }
                 Err(err) => {
                     self.audio.play_back();
@@ -4986,8 +6651,9 @@ impl LauncherHubApp {
             cfg.game_path.clear();
             crate::scanner::invalidate_link_status_cache();
             let _ = self.config.save(&self.base_dir);
+            self.refresh_visible_games();
             self.audio.play_confirm();
-            self.status_msg = Some(("Oyun dosya yolu bağlantısı sıfırlandı.".into(), false));
+            self.status_msg = Some(("Oyun dosya yolu bağlantısı sıfırlandı ve Ana Menüden gizlendi.".into(), false));
         }
     }
 
@@ -5599,20 +7265,7 @@ impl eframe::App for LauncherHubApp {
         while let Ok(msg) = self.file_picker_rx.try_recv() {
             match msg {
                 FilePickerResponse::Selected { game_id, path } => {
-                    let game_title = self.games.iter().find(|g| g.id == game_id).map(|g| g.title).unwrap_or("Oyun");
-                    self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
-                    crate::scanner::invalidate_link_status_cache();
-                    let _ = self.config.save(&self.base_dir);
-                    if game_id == "gow_a" {
-                        self.reload_ascension_metadata();
-                    }
-                    self.game_music.invalidate_game(&game_id);
-                    self.sync_selected_game_music();
-                    self.audio.play_confirm();
-                    self.status_msg = Some((
-                        format!("✓ {} dosyası başarıyla bağlandı ve doğrulandı!", game_title),
-                        false,
-                    ));
+                    self.finalize_game_path_assignment(&game_id, path);
                     ctx.request_repaint();
                 }
                 FilePickerResponse::Invalid { game_id: _, error } => {
@@ -5622,16 +7275,11 @@ impl eframe::App for LauncherHubApp {
                     ctx.request_repaint();
                 }
                 FilePickerResponse::AutoScanSuccess { game_id, path } => {
-                    self.config.games.entry(game_id.clone()).or_default().game_path = path.to_string_lossy().to_string();
-                    crate::scanner::invalidate_link_status_cache();
-                    let _ = self.config.save(&self.base_dir);
-                    self.game_music.invalidate_game(&game_id);
-                    self.sync_selected_game_music();
-                    self.audio.play_confirm();
-                    self.status_msg = Some((
-                        format!("✓ God of War III otomatik olarak tespit edildi ve bağlandı: {}", path.display()),
-                        false,
-                    ));
+                    self.finalize_game_path_assignment(&game_id, path);
+                    ctx.request_repaint();
+                }
+                FilePickerResponse::BulkScanCompleted { root, matches } => {
+                    self.apply_bulk_scan_matches(root, matches);
                     ctx.request_repaint();
                 }
                 FilePickerResponse::AutoScanNotFound { .. } => {
@@ -5645,6 +7293,7 @@ impl eframe::App for LauncherHubApp {
                 FilePickerResponse::Gow3LauncherSelected { path } => {
                     self.config.games.entry("gow3".to_string()).or_default().emulator_bin = path.to_string_lossy().to_string();
                     let _ = self.config.save(&self.base_dir);
+                    self.refresh_visible_games();
                     self.audio.play_confirm();
                     self.status_msg = Some((
                         format!("✓ God of War III Launcher belirlendi: {}", path.display()),
@@ -5681,12 +7330,16 @@ impl eframe::App for LauncherHubApp {
         while let Ok(dlg) = self.ui_dialog_rx.try_recv() {
             match dlg {
                 UiDialogAction::AvatarImage(path) => {
-                    let path_str = path.to_string_lossy().to_string();
-                    if self.textures.reload_avatar(ui.ctx(), &path) {
-                        self.config.user_avatar_path = path_str;
-                        let _ = self.config.save(&self.base_dir);
+                    if self.textures.reload_avatar_preview(ui.ctx(), &path) {
+                        self.avatar_crop_modal.image_path = path;
+                        self.avatar_crop_modal.crop_zoom = 1.0;
+                        self.avatar_crop_modal.crop_offset_x = 0.0;
+                        self.avatar_crop_modal.crop_offset_y = 0.0;
+                        self.avatar_crop_modal.focus_idx = 3;
+                        self.avatar_crop_modal.focus_col = 0;
+                        self.avatar_crop_modal.open = true;
                         self.audio.play_confirm();
-                        self.set_status("Profil resmi başarıyla güncellendi!", false);
+                        self.set_status("Profil fotoğrafı için kullanılacak kare/yuvarlak alanı seçin.", false);
                     } else {
                         self.audio.play_back();
                         self.set_status("Resim dosyası yüklenemedi. Lütfen geçerli bir resim seçin.", true);
@@ -5764,6 +7417,63 @@ impl eframe::App for LauncherHubApp {
                 UiDialogAction::Gow3ImportDir(folder) => {
                     self.import_source_path = Some(folder);
                 }
+                UiDialogAction::BackupExportZip(zip_path) => {
+                    self.backup_task_active = true;
+                    self.backup_task_name = "Save & Shader ZIP yedeği oluşturuluyor...".into();
+                    crate::save_backup::start_export_backup(
+                        zip_path,
+                        self.base_dir.clone(),
+                        self.config.clone(),
+                        self.backup_tx.clone(),
+                    );
+                }
+                UiDialogAction::BackupImportZip(zip_path) => {
+                    self.backup_task_active = true;
+                    self.backup_task_name = "Yedek arşivden dosyalar geri yükleniyor...".into();
+                    crate::save_backup::start_import_backup(
+                        zip_path,
+                        self.base_dir.clone(),
+                        self.config.clone(),
+                        self.backup_tx.clone(),
+                    );
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // Poll Save & Shader ZIP backup/restore results
+        while let Ok(res) = self.backup_rx.try_recv() {
+            self.backup_task_active = false;
+            self.backup_task_name.clear();
+            match res {
+                Ok(report) => {
+                    if report.restored_trophies {
+                        if let Ok(mut mgr) = self.trophy_manager.lock() {
+                            *mgr = crate::trophy::TrophyManager::new(&self.base_dir);
+                        }
+                    }
+                    self.audio.play_confirm();
+                    let title = if report.is_import {
+                        "Save & Shader Yedeği Geri Yüklendi"
+                    } else {
+                        "Save & Shader Yedeği Oluşturuldu"
+                    };
+                    let mb = report.total_bytes as f64 / (1024.0 * 1024.0);
+                    let msg = format!(
+                        "{} dosya ({:.2} MB) işlendi.\n📁 Arşiv: {}\n\nDahil Edilen Bölümler:\n• {}",
+                        report.file_count,
+                        mb,
+                        report.zip_path.display(),
+                        report.sections.join("\n• ")
+                    );
+                    self.set_status(format!("✓ {} ({} dosya)", title, report.file_count), false);
+                    self.show_popup(crate::ps4_ui::PopupModal::success(title, msg));
+                }
+                Err(err) => {
+                    self.audio.play_back();
+                    self.set_status(&err, true);
+                    self.show_popup(crate::ps4_ui::PopupModal::error("Yedekleme İşlemi Başarısız", err));
+                }
             }
             ctx.request_repaint();
         }
@@ -5778,25 +7488,68 @@ impl eframe::App for LauncherHubApp {
                     let title = proc.game_title.clone();
                     let gid = proc.game_id.clone();
                     let elapsed = proc.start_time.elapsed().as_secs();
+                    let force_killed = proc.force_killed_by_user;
+                    let log_snapshot: Vec<String> = proc
+                        .log_lines
+                        .lock()
+                        .map(|g| g.iter().cloned().collect())
+                        .unwrap_or_default();
                     let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
                     self.config.total_play_time_seconds = self.config.total_play_time_seconds.saturating_add(elapsed);
                     if gid != "ps3_vsh" {
                         self.config.last_played_game = title.clone();
-                        let gstats = self.config.per_game_stats.entry(gid).or_default();
+                        let gstats = self.config.per_game_stats.entry(gid.clone()).or_default();
                         gstats.play_time_seconds = gstats.play_time_seconds.saturating_add(elapsed);
                         gstats.last_played_at = now_ts;
-                        if self.config.game_sort_mode == crate::config::GameSortMode::LastPlayed {
-                            self.games = GameItem::sorted_catalog(self.config.game_sort_mode, &self.config.per_game_stats);
-                        }
                     }
                     let _ = self.config.save(&self.base_dir);
                     self.running_game = None;
+                    if gid != "ps3_vsh" && self.config.game_sort_mode == crate::config::GameSortMode::LastPlayed {
+                        self.refresh_visible_games();
+                    }
                     self.gamepad.flush_events();
                     self.audio.resume_bgm();
                     self.update_discord_rpc();
                     self.arm_fullscreen_restore_after_game(&ctx);
                     self.game_transition.start_return();
-                    self.set_status(format!("{} süreci kapandı. Launcher aktifleşti.", title), false);
+
+                    let exit_code = status.code();
+                    #[cfg(unix)]
+                    let signal = {
+                        use std::os::unix::process::ExitStatusExt;
+                        status.signal()
+                    };
+                    #[cfg(not(unix))]
+                    let signal: Option<i32> = None;
+
+                    if !force_killed {
+                        if let Some(diag) = crate::game::analyze_game_crash(
+                            &gid,
+                            &title,
+                            exit_code,
+                            signal,
+                            elapsed,
+                            &log_snapshot,
+                        ) {
+                            crate::log_warn!("Çökme teşhisi [{}]: {} | {}", title, diag.title, diag.raw_excerpt);
+                            let mut body = format!(
+                                "{}\n\n💡 Önerilen Çözüm:\n{}",
+                                diag.summary, diag.solution
+                            );
+                            if !diag.raw_excerpt.is_empty() {
+                                body.push_str(&format!("\n\n📋 Logdan Yakalanan Hata:\n{}", diag.raw_excerpt));
+                            }
+                            let mut popup = crate::ps4_ui::PopupModal::error(diag.title, body);
+                            popup.open_requirements_item = diag.open_requirements_item;
+                            self.audio.play_back();
+                            self.show_popup(popup);
+                            self.set_status(format!("{} beklenmedik şekilde kapandı — çökme analizi açıldı.", title), true);
+                        } else {
+                            self.set_status(format!("{} süreci kapandı. Launcher aktifleşti.", title), false);
+                        }
+                    } else {
+                        self.set_status(format!("{} süreci kapandı. Launcher aktifleşti.", title), false);
+                    }
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {
@@ -5839,6 +7592,7 @@ impl eframe::App for LauncherHubApp {
                         );
 
                         if clicked_kill {
+                            proc.force_killed_by_user = true;
                             crate::platform::kill_process_tree(&mut proc.child);
                             crate::log_info!("Oyun kullanıcı komutuyla zorla kapatıldı.");
                         }
@@ -5870,6 +7624,7 @@ impl eframe::App for LauncherHubApp {
         if let Ok(res) = self.dependency_rx.try_recv() {
             self.dependency_task_active = false;
             self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+            self.refresh_visible_games();
             match res {
                 Ok(msg) => {
                     self.set_status(&msg, false);
@@ -5889,6 +7644,7 @@ impl eframe::App for LauncherHubApp {
 
         while let Ok(outcome) = self.pkg_guide_rx.try_recv() {
             self.requirements_cache.refresh_with_custom(&self.base_dir, &self.config.custom_tool_bins);
+            self.refresh_visible_games();
             match outcome {
                 crate::dependency_manager::PackageInstallOutcome::ReadyMsg(msg) => {
                     self.set_status(&msg, false);
@@ -5933,6 +7689,26 @@ impl eframe::App for LauncherHubApp {
         let is_window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if !prev_focused && is_window_focused {
             self.gamepad.flush_events();
+        }
+
+        // ----------------------------------------------------
+        // IN-PROCESS FACTORY RESET & TAPERED LIGHT-BAR REBOOT SEQUENCE
+        // ----------------------------------------------------
+        if self.factory_reset_anim.is_active() {
+            let finished = self.factory_reset_anim.update(frame_dt);
+            Ps4Dashboard::render_factory_reset_sequence(&ctx, &self.factory_reset_anim);
+            if finished {
+                self.startup_intro = crate::ps4_ui::StartupIntroAnim::new(true);
+                self.initial_setup = crate::ps4_ui::InitialSetupWizardState {
+                    active: true,
+                    step: 0,
+                    focus_idx: 0,
+                    focus_col: 0,
+                };
+                self.home_tour = crate::ps4_ui::HomeTourState::default();
+            }
+            ctx.request_repaint();
+            return;
         }
 
         // ----------------------------------------------------
@@ -6028,6 +7804,32 @@ impl eframe::App for LauncherHubApp {
                 self.execute_game_launch(g_idx);
             }
         }
+        if self.game_transition.should_open_library_now() {
+            self.game_transition.reset_idle();
+            self.open_library();
+            self.anim_library_hub_progress = 1.0;
+        }
+
+        if self.library_hub_open {
+            if self.library_card_anim.is_animating() {
+                self.library_card_anim.update(dt);
+                ctx.request_repaint();
+                if self.library_card_anim.should_open_modal_now() {
+                    let card_idx = self.library_card_anim.card_idx;
+                    self.library_card_anim.mark_revealed();
+                    self.activate_library_game_card(card_idx);
+                }
+            } else if self.library_card_anim.active
+                && self.library_card_anim.revealed
+                && self.library_setup_game_id.is_none()
+                && self.popup_modal.is_none()
+            {
+                // Pop-up / Setup Modal just closed: re-enter the 2x3 Library Grid with card entrance animation
+                self.library_card_anim.reset();
+                self.library_entry_timer = 0.0;
+                ctx.request_repaint();
+            }
+        }
 
         // Poll completed in-RAM game music extractions & handle debounced track switching
         if self.game_music.poll_ffmpeg_ready() {
@@ -6077,6 +7879,7 @@ impl eframe::App for LauncherHubApp {
         // Update smooth audio cross-fading every frame
         self.audio.update(dt);
         self.bg_fade.update(dt);
+        self.library_bg_fade.update(dt);
 
         let screen_rect = ui.max_rect();
         if screen_rect.width() < 300.0 || screen_rect.height() < 200.0 {
@@ -6117,15 +7920,30 @@ impl eframe::App for LauncherHubApp {
             None
         };
 
-        // Smooth Background Fade Through Black
-        let displayed_game_idx = if self.bg_fade.displayed_index >= SYSTEM_CARD_COUNT {
-            Some(self.bg_fade.displayed_index - SYSTEM_CARD_COUNT)
+        // Smooth Background Fade Through Black (shared between Home Shelf & 2x3 Library Screen)
+        let (displayed_game_ref, is_discovery, black_overlay_opacity) = if self.anim_library_hub_progress > 0.5 {
+            let lib_idx = if self.library_bg_fade.displayed_index >= SYSTEM_CARD_COUNT {
+                Some(self.library_bg_fade.displayed_index - SYSTEM_CARD_COUNT)
+            } else {
+                Some(self.library_selected_item)
+            };
+            (
+                lib_idx.and_then(|idx| self.all_games.get(idx)),
+                false,
+                self.library_bg_fade.black_opacity(),
+            )
         } else {
-            None
+            let displayed_game_idx = if self.bg_fade.displayed_index >= SYSTEM_CARD_COUNT {
+                Some(self.bg_fade.displayed_index - SYSTEM_CARD_COUNT)
+            } else {
+                None
+            };
+            (
+                displayed_game_idx.and_then(|idx| self.games.get(idx)),
+                self.bg_fade.displayed_index == 3,
+                self.bg_fade.black_opacity(),
+            )
         };
-        let displayed_game_ref = displayed_game_idx.and_then(|idx| self.games.get(idx));
-        let is_discovery = self.bg_fade.displayed_index == 3;
-        let black_overlay_opacity = self.bg_fade.black_opacity();
 
         // 1. Dynamic Background (Zero dark bands - fully clean cinematic background)
         Ps4Dashboard::render_dynamic_background(
@@ -6173,9 +7991,10 @@ impl eframe::App for LauncherHubApp {
         });
 
         let dashboard_alpha = self.game_transition.dashboard_alpha();
-        let chrome_alpha = dashboard_alpha * self.startup_intro.chrome_alpha();
-        let carousel_alpha = dashboard_alpha * self.startup_intro.card_intro_alpha();
-        let details_alpha = dashboard_alpha * self.startup_intro.card_intro_selection_reveal();
+        let oobe_hide = if self.initial_setup.active { 0.0 } else { 1.0 };
+        let chrome_alpha = dashboard_alpha * self.startup_intro.chrome_alpha() * oobe_hide;
+        let carousel_alpha = dashboard_alpha * self.startup_intro.card_intro_alpha() * oobe_hide;
+        let details_alpha = dashboard_alpha * self.startup_intro.card_intro_selection_reveal() * oobe_hide;
         let mut clicked_start = false;
         let mut out_browse_game: Option<String> = None;
         let mut launched_card_rect: Option<Rect> = None;
@@ -6204,10 +8023,12 @@ impl eframe::App for LauncherHubApp {
             });
         }
 
-        if carousel_alpha > 0.005 {
+        let home_body_fade = 1.0 - self.anim_library_hub_progress;
+        if carousel_alpha * home_body_fade > 0.005 {
             ui.scope(|ui| {
-                if carousel_alpha < 0.999 {
-                    ui.multiply_opacity(carousel_alpha);
+                let eff = carousel_alpha * home_body_fade;
+                if eff < 0.999 {
+                    ui.multiply_opacity(eff);
                 }
                 Ps4Dashboard::render_ps4_carousel(
                     ui,
@@ -6235,10 +8056,12 @@ impl eframe::App for LauncherHubApp {
             });
         }
 
-        if details_alpha > 0.005 {
+        let prev_lib_open = self.library_hub_open;
+        if details_alpha * home_body_fade > 0.005 {
             ui.scope(|ui| {
-                if details_alpha < 0.999 {
-                    ui.multiply_opacity(details_alpha);
+                let eff = details_alpha * home_body_fade;
+                if eff < 0.999 {
+                    ui.multiply_opacity(eff);
                 }
                 Ps4Dashboard::render_ps4_details(
                     ui,
@@ -6256,10 +8079,17 @@ impl eframe::App for LauncherHubApp {
                     &mut self.requirements_hub_open,
                     &mut self.bios_hub_open,
                     &mut self.launcher_settings_open,
+                    &mut self.library_hub_open,
+                    self.games.len(),
+                    self.all_games.len(),
                     &mut self.status_msg,
                     &mut out_cycle_sort,
                 );
             });
+        }
+        if !prev_lib_open && self.library_hub_open {
+            self.library_hub_open = false;
+            self.start_library_open_transition();
         }
 
         if out_cycle_sort {
@@ -6308,6 +8138,10 @@ impl eframe::App for LauncherHubApp {
                     self.launcher_settings_open = false;
                     self.audio.play_back();
                     self.last_scroll_time = Instant::now();
+                } else if self.library_hub_open && self.library_setup_game_id.is_none() {
+                    self.library_hub_open = false;
+                    self.audio.play_back();
+                    self.last_scroll_time = Instant::now();
                 } else if !self.top_hub_open {
                     self.top_hub_open = true;
                     self.top_hub_focus_idx = 0;
@@ -6324,7 +8158,7 @@ impl eframe::App for LauncherHubApp {
                         self.audio.play_back();
                         self.last_scroll_time = Instant::now();
                     }
-                } else if !self.hub_open && !self.requirements_hub_open && !self.bios_hub_open && !self.launcher_settings_open {
+                } else if !self.hub_open && !self.requirements_hub_open && !self.bios_hub_open && !self.launcher_settings_open && !self.library_hub_open {
                     if self.selected_index == 1 {
                         crate::log_info!("Mouse aşağı scroll: BIOS Hub açılıyor");
                         self.bios_hub_open = true;
@@ -6338,6 +8172,9 @@ impl eframe::App for LauncherHubApp {
                         crate::log_info!("Mouse aşağı scroll: Gereksinimler Hub açılıyor");
                         self.requirements_hub_open = true;
                         self.audio.play_confirm();
+                    } else if self.is_library_card_selected() {
+                        crate::log_info!("Mouse aşağı scroll: Kütüphane açılıyor");
+                        self.start_library_open_transition();
                     } else if self.selected_index >= SYSTEM_CARD_COUNT {
                         crate::log_info!("Mouse aşağı scroll: Game Hub açılıyor (Seçili Oyun: {})", self.selected_index);
                         self.hub_open = true;
@@ -6365,6 +8202,17 @@ impl eframe::App for LauncherHubApp {
 
         let target_req = if self.requirements_hub_open { 1.0 } else { 0.0 };
         self.anim_requirements_hub_progress = exp_smooth(self.anim_requirements_hub_progress, target_req, 12.0, dt);
+
+        let target_lib = if self.library_hub_open { 1.0 } else { 0.0 };
+        self.anim_library_hub_progress = exp_smooth(self.anim_library_hub_progress, target_lib, 12.0, dt);
+        if self.library_hub_open {
+            if self.library_entry_timer < 1.5 {
+                self.library_entry_timer = (self.library_entry_timer + dt).min(1.5);
+                ctx.request_repaint();
+            }
+        } else if self.anim_library_hub_progress < 0.02 {
+            self.library_entry_timer = 0.0;
+        }
 
         let target_bios = if self.bios_hub_open { 1.0 } else { 0.0 };
         self.anim_bios_hub_progress = exp_smooth(self.anim_bios_hub_progress, target_bios, 12.0, dt);
@@ -6442,6 +8290,9 @@ impl eframe::App for LauncherHubApp {
         let mut settings_pick_bg = false;
         let mut settings_open_bg_studio = false;
         let mut settings_clear_bg = false;
+        let mut settings_backup_export = false;
+        let mut settings_backup_import = false;
+        let mut settings_factory_reset = false;
         if self.anim_launcher_settings_progress > 0.005 {
             let ls_h = (screen_rect.height() - top_height - footer_h).max(220.0);
             let slide_offset = (1.0 - self.anim_launcher_settings_progress) * ls_h;
@@ -6466,15 +8317,29 @@ impl eframe::App for LauncherHubApp {
                 &mut settings_pick_bg,
                 &mut settings_open_bg_studio,
                 &mut settings_clear_bg,
+                &mut settings_backup_export,
+                &mut settings_backup_import,
+                self.backup_task_active,
+                &self.backup_task_name,
+                &mut settings_factory_reset,
                 self.launcher_settings_focus_idx,
                 self.launcher_settings_focus_col,
             );
+        }
+        if settings_factory_reset {
+            self.request_factory_reset_modal();
         }
         if settings_cycle_sort {
             self.cycle_game_sort_mode();
         }
         if settings_pick_bg {
             self.trigger_ui_dialog("custom_bg");
+        }
+        if settings_backup_export {
+            self.trigger_ui_dialog("backup_export");
+        }
+        if settings_backup_import {
+            self.trigger_ui_dialog("backup_import");
         }
         if settings_open_bg_studio {
             self.bg_theme_modal.draft = self.config.background_theme.clone();
@@ -6576,6 +8441,7 @@ impl eframe::App for LauncherHubApp {
                 &self.dependency_task_name,
                 &mut req_action,
                 self.requirements_focus_pane,
+                self.requirements_content_focus_col,
             );
         }
 
@@ -6609,6 +8475,94 @@ impl eframe::App for LauncherHubApp {
                 self.show_popup(p);
             }
             crate::ps4_ui::RequirementsHubAction::None => {}
+        }
+
+        // 6.5. PS4 Home-Style 2x3 Game Library Grid + Per-Game Setup Pop-up
+        let mut library_action = crate::ps4_ui::LibraryHubAction::None;
+        if self.anim_library_hub_progress > 0.005 {
+            let lib_body_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.min.x, top_rect.max.y),
+                Pos2::new(screen_rect.max.x, (screen_rect.max.y - footer_h - 4.0).max(top_rect.max.y + 120.0)),
+            );
+            let displayed_games = self.library_filtered_games();
+            let emu_checks: Vec<Result<String, (usize, String)>> = displayed_games
+                .iter()
+                .map(|g| self.check_game_emulator_ready(g))
+                .collect();
+            let ready_count = self.library_ready_count();
+            let total_catalog_count = self.all_games.len();
+
+            let grid_interactive = self.library_hub_open
+                && !self.library_card_anim.is_animating()
+                && self.library_setup_game_id.is_none()
+                && self.popup_modal.is_none()
+                && !self.top_hub_open;
+
+            let mut launched_lib_card_rect: Option<Rect> = None;
+            ui.scope(|ui| {
+                if self.anim_library_hub_progress < 0.999 {
+                    ui.multiply_opacity(self.anim_library_hub_progress);
+                }
+                Ps4Dashboard::render_library_grid_screen(
+                    ui,
+                    lib_body_rect,
+                    &displayed_games,
+                    &mut self.library_selected_item,
+                    &self.config,
+                    &self.base_dir,
+                    &self.textures,
+                    &emu_checks,
+                    ready_count,
+                    total_catalog_count,
+                    self.library_filter,
+                    self.library_entry_timer,
+                    &self.library_card_anim,
+                    elapsed_sec,
+                    grid_interactive,
+                    &mut self.audio,
+                    &self.theme,
+                    &self.gamepad.glyphs(),
+                    self.library_header_focus,
+                    &mut library_action,
+                    &mut launched_lib_card_rect,
+                );
+            });
+            if let Some(lib_card_rect) = launched_lib_card_rect {
+                let fx_painter = ui.painter_at(screen_rect);
+                Ps4Dashboard::paint_shockwave_rings(
+                    &fx_painter,
+                    lib_card_rect,
+                    self.library_card_anim.shockwaves(),
+                );
+            }
+
+            if self.library_hub_open && self.popup_modal.is_none() {
+                if let Some(gid) = self.library_setup_game_id.clone() {
+                    if let Some(game) = self.all_games.iter().find(|g| g.id == gid).cloned() {
+                        let game_cfg = self.config.games.get(game.id).cloned().unwrap_or_default();
+                        let emu_check = self.check_game_emulator_ready(&game);
+                        Ps4Dashboard::render_library_game_setup_modal(
+                            &ctx,
+                            &game,
+                            &game_cfg,
+                            &self.base_dir,
+                            &self.textures,
+                            &emu_check,
+                            self.library_modal_focus_row,
+                            self.library_modal_focus_col,
+                            &mut self.audio,
+                            &self.theme,
+                            &self.gamepad.glyphs(),
+                            &mut library_action,
+                        );
+                    } else {
+                        self.library_setup_game_id = None;
+                    }
+                }
+            }
+        }
+        if library_action != crate::ps4_ui::LibraryHubAction::None {
+            self.execute_library_action(library_action);
         }
 
         // 7. Dedicated BIOS & Firmware Hub Drawer (Bottom slide-up)
@@ -6969,6 +8923,8 @@ impl eframe::App for LauncherHubApp {
                             game_id: "ps3_vsh".into(),
                             start_time: Instant::now(),
                             gamemode_guard: crate::platform::LinuxGameModeGuard::acquire(false),
+                            log_lines: Default::default(),
+                            force_killed_by_user: false,
                         });
                         self.game_transition.enter_running();
                     }
@@ -6984,6 +8940,8 @@ impl eframe::App for LauncherHubApp {
 
         // Central Pop-up Dialog & Exit Confirmation Modal
         let mut popup_open_req = None;
+        let mut popup_return_home: Option<Option<String>> = None;
+        let mut popup_manage_game: Option<String> = None;
         Ps4Dashboard::render_popup_modal(
             &ctx,
             &mut self.popup_modal,
@@ -6991,12 +8949,23 @@ impl eframe::App for LauncherHubApp {
             &self.theme,
             &self.gamepad.glyphs(),
             &mut popup_open_req,
+            &mut popup_return_home,
+            &mut popup_manage_game,
         );
-        if let Some(req_item) = popup_open_req {
+        if let Some(gid) = popup_manage_game {
+            self.library_hub_open = true;
+            self.library_setup_game_id = Some(gid);
+            self.library_modal_focus_row = 0;
+            self.library_modal_focus_col = 0;
+        } else if let Some(gid_opt) = popup_return_home {
+            self.return_to_home_with_game(gid_opt);
+        } else if let Some(req_item) = popup_open_req {
             self.bios_hub_open = false;
             self.top_hub_open = false;
             self.hub_open = false;
             self.launcher_settings_open = false;
+            self.library_hub_open = false;
+            self.library_setup_game_id = None;
             self.requirements_hub_open = true;
             self.requirements_selected_item = req_item;
         }
@@ -7013,6 +8982,86 @@ impl eframe::App for LauncherHubApp {
         );
         if confirm_exit {
             self.should_exit = true;
+        }
+
+        // First-Time Initial Setup Wizard & Fast Guided Home Tour & Factory Reset Confirmation Modals
+        if self.initial_setup.active && !self.startup_intro.is_active() {
+            let mut setup_act = crate::ps4_ui::InitialSetupAction::None;
+            Ps4Dashboard::render_initial_setup_wizard(
+                &ctx,
+                screen_rect,
+                &mut self.initial_setup,
+                &mut self.config,
+                &self.hardware,
+                &self.textures,
+                &mut self.audio,
+                &self.theme,
+                &self.gamepad.glyphs(),
+                &mut setup_act,
+            );
+            match setup_act {
+                crate::ps4_ui::InitialSetupAction::None => {}
+                crate::ps4_ui::InitialSetupAction::PickAvatar => self.trigger_ui_dialog("avatar"),
+                crate::ps4_ui::InitialSetupAction::ResetAvatar => {
+                    self.config.user_avatar_path.clear();
+                    let _ = self.textures.reload_avatar(&ctx, &self.base_dir.join("assets/ui/kratos_avatar.png"));
+                }
+                crate::ps4_ui::InitialSetupAction::SetDisplayMode(m) => {
+                    self.set_display_mode(&m, Some(&ctx));
+                }
+                crate::ps4_ui::InitialSetupAction::Complete => {
+                    self.complete_initial_setup();
+                }
+            }
+        }
+
+        // Profile Avatar Square/Circle Crop Modal (rendered after Initial Setup Wizard & above Order::Tooltip)
+        let mut avatar_crop_action = crate::ps4_ui::AvatarCropModalAction::None;
+        Ps4Dashboard::render_avatar_crop_modal(
+            &ctx,
+            &mut self.avatar_crop_modal,
+            &self.textures,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut avatar_crop_action,
+        );
+        match avatar_crop_action {
+            crate::ps4_ui::AvatarCropModalAction::None => {}
+            crate::ps4_ui::AvatarCropModalAction::ConfirmAndApply => {
+                self.confirm_avatar_crop(Some(&ctx));
+            }
+            crate::ps4_ui::AvatarCropModalAction::Cancel => {
+                self.cancel_avatar_crop();
+            }
+        }
+
+        if self.home_tour.active && !self.initial_setup.active && !self.startup_intro.is_active() {
+            let prev_step = self.home_tour.step;
+            Ps4Dashboard::render_home_tour_overlay(
+                &ctx,
+                screen_rect,
+                &mut self.home_tour,
+                &mut self.audio,
+                &self.theme,
+                &self.gamepad.glyphs(),
+            );
+            if self.home_tour.step != prev_step {
+                self.sync_home_tour_highlight();
+            }
+        }
+
+        let mut exec_factory_reset = false;
+        Ps4Dashboard::render_factory_reset_confirm_modal(
+            &ctx,
+            &mut self.factory_reset_confirm,
+            &mut self.audio,
+            &self.theme,
+            &self.gamepad.glyphs(),
+            &mut exec_factory_reset,
+        );
+        if exec_factory_reset {
+            self.execute_factory_reset(Some(&ctx));
         }
 
         if prev_hub_open != self.hub_open
@@ -7395,6 +9444,7 @@ mod tests {
         let (pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
         let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
         let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
+        let (backup_tx, backup_rx) = std::sync::mpsc::channel();
         let mut app = LauncherHubApp {
             base_dir: base_dir.clone(),
             config: LauncherConfig::default(),
@@ -7402,6 +9452,7 @@ mod tests {
             pcsx2_configs: HashMap::new(),
             ppsspp_configs: HashMap::new(),
             running_game: None,
+            all_games: GameItem::get_catalog(),
             games: GameItem::get_catalog(),
             selected_index: SYSTEM_CARD_COUNT + 1,
             textures: TextureStore::new(&ctx, &assets_dir),
@@ -7425,7 +9476,7 @@ mod tests {
             should_exit: false,
             start_time: Instant::now(),
             anim_scroll_x: 0.0,
-            current_card_scale: vec![1.0; 10],
+            current_card_scale: vec![1.0; 12],
             top_hub_open: false,
             anim_top_hub_progress: 0.0,
             top_hub_focus_idx: 0,
@@ -7436,6 +9487,7 @@ mod tests {
             anim_launcher_settings_progress: 0.0,
             launcher_settings_focus_idx: 0,
             launcher_settings_focus_col: 0,
+            avatar_crop_modal: crate::ps4_ui::AvatarCropModalState::default(),
             image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
             bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState::default(),
             last_frame_instant: Instant::now(),
@@ -7463,14 +9515,30 @@ mod tests {
             was_window_focused: false,
             game_transition: crate::ps4_ui::GameTransitionAnim::new(),
             startup_intro: crate::ps4_ui::StartupIntroAnim::done(),
+            factory_reset_confirm: crate::ps4_ui::FactoryResetModalStep::None,
+            factory_reset_anim: crate::ps4_ui::FactoryResetAnim::new(),
+            initial_setup: crate::ps4_ui::InitialSetupWizardState::default(),
+            home_tour: crate::ps4_ui::HomeTourState::default(),
             import_in_progress: false,
             import_source_path: None,
             import_rx: None,
             pending_launch_game: None,
             gamepad: crate::gamepad::GamepadManager::new(crate::gamepad::ControllerPromptMode::Auto),
+            library_hub_open: false,
+            anim_library_hub_progress: 0.0,
+            library_entry_timer: 1.0,
+            library_card_anim: crate::ps4_ui::LibraryCardLaunchAnim::default(),
+            library_filter: crate::ps4_ui::LibraryFilterMode::All,
+            library_selected_item: 0,
+            library_header_focus: None,
+            library_setup_game_id: None,
+            library_modal_focus_row: 0,
+            library_modal_focus_col: 0,
+            library_bg_fade: BgFadeManager::new(SYSTEM_CARD_COUNT),
             requirements_hub_open: false,
             anim_requirements_hub_progress: 0.0,
             requirements_focus_pane: HubFocusPane::LeftTabs,
+            requirements_content_focus_col: 0,
             requirements_selected_item: 0,
             requirements_category: 0,
             dependency_tx: dep_tx,
@@ -7479,6 +9547,10 @@ mod tests {
             pkg_guide_rx,
             custom_tool_tx,
             custom_tool_rx,
+            backup_tx,
+            backup_rx,
+            backup_task_active: false,
+            backup_task_name: String::new(),
             dependency_task_active: false,
             dependency_task_name: String::new(),
             requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
@@ -7581,6 +9653,7 @@ mod tests {
                             "",
                             &mut req_action,
                             HubFocusPane::LeftTabs,
+                            0,
                         );
                     }
                 }
@@ -7684,6 +9757,7 @@ mod tests {
         let (_pkg_task_tx, pkg_task_rx) = std::sync::mpsc::channel();
         let (pkg_guide_tx, pkg_guide_rx) = std::sync::mpsc::channel();
         let (custom_tool_tx, custom_tool_rx) = std::sync::mpsc::channel();
+        let (backup_tx, backup_rx) = std::sync::mpsc::channel();
         let (ui_dialog_tx, ui_dialog_rx) = std::sync::mpsc::channel();
         LauncherHubApp {
             base_dir: base_dir.clone(),
@@ -7692,6 +9766,7 @@ mod tests {
             pcsx2_configs: HashMap::new(),
             ppsspp_configs: HashMap::new(),
             running_game: None,
+            all_games: GameItem::get_catalog(),
             games: GameItem::get_catalog(),
             selected_index: SYSTEM_CARD_COUNT + 1,
             textures: TextureStore::new(ctx, &assets_dir),
@@ -7715,7 +9790,7 @@ mod tests {
             should_exit: false,
             start_time: Instant::now(),
             anim_scroll_x: 0.0,
-            current_card_scale: vec![1.0; 10],
+            current_card_scale: vec![1.0; 12],
             top_hub_open: false,
             anim_top_hub_progress: 0.0,
             top_hub_focus_idx: 0,
@@ -7726,6 +9801,7 @@ mod tests {
             anim_launcher_settings_progress: 0.0,
             launcher_settings_focus_idx: 0,
             launcher_settings_focus_col: 0,
+            avatar_crop_modal: crate::ps4_ui::AvatarCropModalState::default(),
             image_crop_modal: crate::ps4_ui::ImageCropModalState::default(),
             bg_theme_modal: crate::ps4_ui::BackgroundThemeModalState::default(),
             last_frame_instant: Instant::now(),
@@ -7753,14 +9829,30 @@ mod tests {
             was_window_focused: false,
             game_transition: crate::ps4_ui::GameTransitionAnim::new(),
             startup_intro: crate::ps4_ui::StartupIntroAnim::done(),
+            factory_reset_confirm: crate::ps4_ui::FactoryResetModalStep::None,
+            factory_reset_anim: crate::ps4_ui::FactoryResetAnim::new(),
+            initial_setup: crate::ps4_ui::InitialSetupWizardState::default(),
+            home_tour: crate::ps4_ui::HomeTourState::default(),
             import_in_progress: false,
             import_source_path: None,
             import_rx: None,
             pending_launch_game: None,
             gamepad: crate::gamepad::GamepadManager::new(crate::gamepad::ControllerPromptMode::Auto),
+            library_hub_open: false,
+            anim_library_hub_progress: 0.0,
+            library_entry_timer: 1.0,
+            library_card_anim: crate::ps4_ui::LibraryCardLaunchAnim::default(),
+            library_filter: crate::ps4_ui::LibraryFilterMode::All,
+            library_selected_item: 0,
+            library_header_focus: None,
+            library_setup_game_id: None,
+            library_modal_focus_row: 0,
+            library_modal_focus_col: 0,
+            library_bg_fade: BgFadeManager::new(SYSTEM_CARD_COUNT),
             requirements_hub_open: false,
             anim_requirements_hub_progress: 0.0,
             requirements_focus_pane: HubFocusPane::LeftTabs,
+            requirements_content_focus_col: 0,
             requirements_selected_item: 0,
             requirements_category: 0,
             dependency_tx: dep_tx,
@@ -7769,6 +9861,10 @@ mod tests {
             pkg_guide_rx,
             custom_tool_tx,
             custom_tool_rx,
+            backup_tx,
+            backup_rx,
+            backup_task_active: false,
+            backup_task_name: String::new(),
             dependency_task_active: false,
             dependency_task_name: String::new(),
             requirements_cache: crate::dependency_manager::RequirementsStatusCache::new(&base_dir),
@@ -8410,6 +10506,29 @@ mod tests {
     fn test_game_sort_modes_and_selection_preservation() {
         let ctx = egui::Context::default();
         let mut app = create_test_app(&ctx);
+        let dummy_emu = app.base_dir.join("dummy_emu");
+        std::fs::write(&dummy_emu, b"emu").unwrap();
+        let emu_str = dummy_emu.to_string_lossy().to_string();
+        for (idx, id) in ["gow1", "gow2", "gow_coo", "gow_gos", "gow_a"].iter().enumerate() {
+            let iso = app.base_dir.join(format!("{}_{}.iso", id, idx));
+            std::fs::write(&iso, vec![0u8; 1024 * 1024 + 10]).unwrap();
+            let gc = app.config.games.get_mut(*id).unwrap();
+            gc.game_path = iso.to_string_lossy().to_string();
+            gc.emulator_bin = emu_str.clone();
+        }
+        let gow3_dir = app.base_dir.join("CUSA01715_SORT");
+        std::fs::create_dir_all(gow3_dir.join("sce_sys")).unwrap();
+        std::fs::write(gow3_dir.join("sce_sys/param.sfo"), b"PARAM_SFO_DATA").unwrap();
+        let gow3_eboot = gow3_dir.join("eboot.bin");
+        std::fs::write(&gow3_eboot, vec![0u8; 600_000]).unwrap();
+        {
+            let gc3 = app.config.games.get_mut("gow3").unwrap();
+            gc3.game_path = gow3_eboot.to_string_lossy().to_string();
+            gc3.emulator_bin = emu_str;
+        }
+        crate::scanner::invalidate_link_status_cache();
+        app.refresh_visible_games();
+
         app.config.per_game_stats.insert(
             "gow_gos".to_string(),
             crate::config::PerGamePlayStats {
@@ -8438,6 +10557,8 @@ mod tests {
         assert_eq!(app.config.game_sort_mode, crate::config::GameSortMode::LastPlayed);
         assert_eq!(app.games[0].id, "gow_gos");
         assert_eq!(app.games[app.selected_index - SYSTEM_CARD_COUNT].id, "gow2");
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
     }
 
     #[test]
@@ -8629,6 +10750,9 @@ mod tests {
                 let mut pick_bg = false;
                 let mut open_studio = false;
                 let mut clear_bg = false;
+                let mut backup_export = false;
+                let mut backup_import = false;
+                let mut factory_reset = false;
                 Ps4Dashboard::render_launcher_settings_drawer(
                     ui,
                     Rect::from_min_size(Pos2::new(0.0, 56.0), Vec2::new(1280.0, 620.0)),
@@ -8644,6 +10768,11 @@ mod tests {
                     &mut pick_bg,
                     &mut open_studio,
                     &mut clear_bg,
+                    &mut backup_export,
+                    &mut backup_import,
+                    false,
+                    "",
+                    &mut factory_reset,
                     1,
                     0,
                 );
@@ -8869,6 +10998,572 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_library_and_update_card_assets_exist() {
+        let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(base_dir.join("assets/ui/library_card.png").is_file());
+        assert!(base_dir.join("assets/ui/update_card.png").is_file());
+    }
+
+    #[test]
+    fn test_unlinked_games_hidden_and_library_always_last() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        for gc in app.config.games.values_mut() {
+            gc.game_path.clear();
+            gc.emulator_bin.clear();
+        }
+        app.config.custom_tool_bins.clear();
+        crate::scanner::invalidate_link_status_cache();
+        app.refresh_visible_games();
+
+        assert_eq!(app.all_games.len(), 6, "Library always keeps all 6 catalog games");
+        assert!(app.games.is_empty(), "Clean unlinked install must hide all games from Home Shelf");
+        assert_eq!(app.library_card_index(), SYSTEM_CARD_COUNT, "Library must sit immediately after System cards");
+        assert_eq!(app.total_carousel_items(), SYSTEM_CARD_COUNT + 1);
+
+        let eboot = app.base_dir.join("CUSA01715_TEST/eboot.bin");
+        let sce_sys = app.base_dir.join("CUSA01715_TEST/sce_sys");
+        std::fs::create_dir_all(&sce_sys).unwrap();
+        std::fs::write(sce_sys.join("param.sfo"), b"PARAM_SFO_DATA").unwrap();
+        std::fs::write(&eboot, vec![0u8; 600_000]).unwrap();
+        app.config.games.get_mut("gow3").unwrap().game_path = eboot.to_string_lossy().to_string();
+        app.config.games.get_mut("gow3").unwrap().emulator_bin = String::new();
+        crate::scanner::invalidate_link_status_cache();
+        app.refresh_visible_games();
+        assert!(
+            !app.games.iter().any(|g| g.id == "gow3"),
+            "Without gow3-launcher binary, GOW3 must remain hidden from Home Shelf"
+        );
+        assert_eq!(app.library_card_index(), SYSTEM_CARD_COUNT + app.games.len());
+
+        let launcher_bin = app.base_dir.join("gow3-launcher");
+        std::fs::write(&launcher_bin, b"#!/bin/sh\n").unwrap();
+        app.config.games.get_mut("gow3").unwrap().emulator_bin = launcher_bin.to_string_lossy().to_string();
+        app.refresh_visible_games();
+        assert!(app.games.iter().any(|g| g.id == "gow3"));
+        assert_eq!(
+            app.library_card_index(),
+            SYSTEM_CARD_COUNT + app.games.len(),
+            "Library card must always be last after adding a game"
+        );
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
+    }
+
+    #[test]
+    fn test_library_add_game_requires_emulator_and_two_button_success_popup() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+        for gc in app.config.games.values_mut() {
+            gc.game_path.clear();
+            gc.emulator_bin.clear();
+        }
+        app.config.custom_tool_bins.clear();
+        crate::scanner::invalidate_link_status_cache();
+        app.refresh_visible_games();
+
+        let eboot = app.base_dir.join("CUSA01715_LIB/eboot.bin");
+        let sce_sys = app.base_dir.join("CUSA01715_LIB/sce_sys");
+        std::fs::create_dir_all(&sce_sys).unwrap();
+        std::fs::write(sce_sys.join("param.sfo"), b"PARAM_SFO_DATA").unwrap();
+        std::fs::write(&eboot, vec![0u8; 600_000]).unwrap();
+
+        app.library_hub_open = true;
+        app.finalize_game_path_assignment("gow3", eboot.clone());
+        let err_pop = app.popup_modal.as_ref().expect("Must show error popup when launcher is missing");
+        assert_eq!(err_pop.kind, crate::ps4_ui::PopupKind::Error);
+        assert_eq!(err_pop.open_requirements_item, Some(2));
+        assert!(!err_pop.show_return_to_home);
+        assert!(!app.games.iter().any(|g| g.id == "gow3"));
+        app.popup_modal = None;
+
+        let launcher_bin = app.base_dir.join("gow3-launcher");
+        std::fs::write(&launcher_bin, b"#!/bin/sh\n").unwrap();
+        app.config.games.get_mut("gow3").unwrap().emulator_bin = launcher_bin.to_string_lossy().to_string();
+        app.finalize_game_path_assignment("gow3", eboot);
+
+        let ok_pop = app.popup_modal.as_ref().expect("Must show success popup when game + launcher ready");
+        assert_eq!(ok_pop.kind, crate::ps4_ui::PopupKind::Success);
+        assert_eq!(ok_pop.title, "Oyun Başarıyla Yüklendi");
+        assert!(ok_pop.show_return_to_home, "Success popup must provide 'Tamam' and 'Ana Menüye Dön' choices");
+        assert_eq!(ok_pop.return_to_home_game_id.as_deref(), Some("gow3"));
+        assert!(app.games.iter().any(|g| g.id == "gow3"));
+
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Confirm]);
+        assert!(app.popup_modal.is_none());
+        assert!(!app.library_hub_open);
+        assert_eq!(app.games[app.selected_index - SYSTEM_CARD_COUNT].id, "gow3");
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
+    }
+
+    #[test]
+    fn test_library_hub_render_and_navigation_no_panic() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut app = create_test_app(&ctx);
+        for gc in app.config.games.values_mut() {
+            gc.game_path.clear();
+            gc.emulator_bin.clear();
+        }
+        app.config.custom_tool_bins.clear();
+        crate::scanner::invalidate_link_status_cache();
+        app.open_library();
+
+        let glyphs = crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::PlayStation);
+        let displayed = app.library_filtered_games();
+        let emu_checks: Vec<Result<String, (usize, String)>> = displayed
+            .iter()
+            .map(|g| app.check_game_emulator_ready(g))
+            .collect();
+        let ready_cnt = app.library_ready_count();
+        let total_cnt = app.all_games.len();
+
+        // 1. Render 2x3 Library Grid during entrance animation AND settled state without panic
+        app.library_entry_timer = 0.22;
+        let mut dummy_launch_rect = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut act = crate::ps4_ui::LibraryHubAction::None;
+                Ps4Dashboard::render_library_grid_screen(
+                    ui,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 620.0)),
+                    &displayed,
+                    &mut app.library_selected_item,
+                    &app.config,
+                    &app.base_dir,
+                    &app.textures,
+                    &emu_checks,
+                    ready_cnt,
+                    total_cnt,
+                    app.library_filter,
+                    app.library_entry_timer,
+                    &app.library_card_anim,
+                    1.0,
+                    true,
+                    &mut app.audio,
+                    &app.theme,
+                    &glyphs,
+                    app.library_header_focus,
+                    &mut act,
+                    &mut dummy_launch_rect,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        app.library_entry_timer = 1.0;
+
+        // 1b. Verify Home Library card launch animation -> invisible cards -> pause -> opens 2x3 Library
+        app.library_hub_open = false;
+        app.selected_index = app.library_card_index();
+        app.start_library_open_transition();
+        assert!(app.game_transition.is_launching());
+        assert_eq!(app.game_transition.launch_kind, crate::ps4_ui::GameLaunchKind::Library);
+        app.game_transition.update(0.86);
+        assert!(app.game_transition.dashboard_alpha() <= 0.001, "Home cards must vanish before Library opens");
+        assert!(!app.game_transition.should_open_library_now(), "Must wait briefly after Home cards vanish");
+        app.game_transition.update(0.35);
+        assert!(app.game_transition.should_open_library_now());
+        app.game_transition.reset_idle();
+        app.open_library();
+        assert!(app.library_hub_open);
+        assert_eq!(app.library_entry_timer, 0.0);
+        app.library_entry_timer = 1.0;
+
+        // 1c. Verify custom sort reflection & filter modes ("Tümü" -> "Yüklü" (empty state) -> "Yüklü Değil" -> "Tümü")
+        app.execute_library_action(crate::ps4_ui::LibraryHubAction::CycleSort);
+        assert_eq!(app.config.game_sort_mode, crate::config::GameSortMode::StoryOrder);
+        assert_eq!(app.library_filtered_games()[0].id, "gow_a");
+        app.execute_library_action(crate::ps4_ui::LibraryHubAction::CycleFilter);
+        assert_eq!(app.library_filter, crate::ps4_ui::LibraryFilterMode::Installed);
+        assert!(app.library_filtered_games().is_empty());
+        let mut out_empty = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut act = crate::ps4_ui::LibraryHubAction::None;
+                Ps4Dashboard::render_library_grid_screen(
+                    ui,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 620.0)),
+                    &app.library_filtered_games(),
+                    &mut app.library_selected_item,
+                    &app.config,
+                    &app.base_dir,
+                    &app.textures,
+                    &[],
+                    0,
+                    total_cnt,
+                    app.library_filter,
+                    1.0,
+                    &app.library_card_anim,
+                    1.0,
+                    true,
+                    &mut app.audio,
+                    &app.theme,
+                    &glyphs,
+                    app.library_header_focus,
+                    &mut act,
+                    &mut dummy_launch_rect,
+                );
+            });
+        });
+        out_empty.textures_delta.clear();
+        app.execute_library_action(crate::ps4_ui::LibraryHubAction::ResetFilter);
+        assert_eq!(app.library_filter, crate::ps4_ui::LibraryFilterMode::All);
+        app.config.game_sort_mode = crate::config::GameSortMode::ReleaseYear;
+        app.refresh_visible_games();
+
+        // 2. Test 2x3 grid keyboard/gamepad traversal (Right -> Down -> Left -> Up)
+        app.handle_library_hub_nav(0, 1, false, false);
+        assert_eq!(app.library_selected_item, 1);
+        app.handle_library_hub_nav(1, 0, false, false);
+        assert_eq!(app.library_selected_item, 4);
+        app.handle_library_hub_nav(0, -1, false, false);
+        assert_eq!(app.library_selected_item, 3);
+        app.handle_library_hub_nav(-1, 0, false, false);
+        assert_eq!(app.library_selected_item, 0);
+
+        // Test Row 0 -> Up enters Library header buttons (0: Klasörden Toplu Tara, 1: Ana Menüye Dön), Down returns
+        app.handle_library_hub_nav(-1, 0, false, false);
+        assert_eq!(app.library_header_focus, Some(0));
+        app.handle_library_hub_nav(0, 1, false, false);
+        assert_eq!(app.library_header_focus, Some(1));
+        app.handle_library_hub_nav(1, 0, false, false);
+        assert_eq!(app.library_header_focus, None);
+
+        // 3. Selecting an uninstalled game plays Library card launch animation -> cards vanish -> wait -> Game Setup Pop-up opens
+        app.handle_library_hub_nav(0, 0, true, false);
+        assert!(app.library_card_anim.is_animating());
+        assert!(app.library_setup_game_id.is_none());
+        app.library_card_anim.update(0.86);
+        assert!(app.library_card_anim.grid_alpha() <= 0.001, "Library cards must vanish before setup modal");
+        assert!(!app.library_card_anim.should_open_modal_now());
+        app.library_card_anim.update(0.25);
+        assert!(app.library_card_anim.should_open_modal_now());
+        let cidx = app.library_card_anim.card_idx;
+        app.library_card_anim.mark_revealed();
+        app.activate_library_game_card(cidx);
+        assert_eq!(app.library_setup_game_id.as_deref(), Some(app.all_games[0].id));
+        let modal_game = app.all_games[0].clone();
+        let modal_cfg = app.config.games.get(modal_game.id).cloned().unwrap_or_default();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let mut act = crate::ps4_ui::LibraryHubAction::None;
+            Ps4Dashboard::render_library_game_setup_modal(
+                ctx,
+                &modal_game,
+                &modal_cfg,
+                &app.base_dir,
+                &app.textures,
+                &emu_checks[0],
+                app.library_modal_focus_row,
+                app.library_modal_focus_col,
+                &mut app.audio,
+                &app.theme,
+                &glyphs,
+                &mut act,
+            );
+        });
+        out2.textures_delta.clear();
+
+        // Cancel closes Setup Pop-up and restores Library cards, second Cancel returns to Home
+        app.handle_library_hub_nav(0, 0, false, true);
+        assert!(app.library_setup_game_id.is_none());
+        app.library_card_anim.reset();
+        assert!(app.library_hub_open);
+        app.handle_library_hub_nav(0, 0, false, true);
+        assert!(!app.library_hub_open);
+
+        // 4. Selecting an already-installed game plays Library card launch animation -> opens "Oyun Zaten Yüklü" 3-button Pop-up
+        //    (0: Tamam, 1: Dosyayı Değiştir, 2: Ana Menüye Dön)
+        let iso = app.base_dir.join("gow1_installed.iso");
+        let emu = app.base_dir.join("pcsx2_installed");
+        std::fs::write(&iso, vec![0u8; 1024 * 1024 + 10]).unwrap();
+        std::fs::write(&emu, b"emu").unwrap();
+        {
+            let gc1 = app.config.games.get_mut("gow1").unwrap();
+            gc1.game_path = iso.to_string_lossy().to_string();
+            gc1.emulator_bin = emu.to_string_lossy().to_string();
+        }
+        crate::scanner::invalidate_link_status_cache();
+        app.open_library();
+        let gow1_pos = app.all_games.iter().position(|g| g.id == "gow1").unwrap();
+        app.library_selected_item = gow1_pos;
+        app.handle_library_hub_nav(0, 0, true, false);
+        assert!(app.library_card_anim.is_animating());
+        app.library_card_anim.update(1.12);
+        assert!(app.library_card_anim.should_open_modal_now());
+        let icidx = app.library_card_anim.card_idx;
+        app.library_card_anim.mark_revealed();
+        app.activate_library_game_card(icidx);
+        assert!(app.library_setup_game_id.is_none());
+        let installed_pop = app.popup_modal.as_ref().expect("Must notify user when clicking an already installed game");
+        assert_eq!(installed_pop.title, "Oyun Zaten Yüklü");
+        assert_eq!(installed_pop.manage_library_game_id.as_deref(), Some("gow1"));
+
+        // Stepping Right focuses "Dosyayı Değiştir" (focus_col == 1) and Confirm opens Setup Modal!
+        app.handle_gamepad_inputs(&[
+            crate::gamepad::GamepadNavAction::Right,
+            crate::gamepad::GamepadNavAction::Confirm,
+        ]);
+        assert!(app.popup_modal.is_none());
+        assert_eq!(app.library_setup_game_id.as_deref(), Some("gow1"));
+        app.library_setup_game_id = None;
+
+        // 5. Verify bulk directory scan helper links games and adds ready ones to Home Shelf
+        let bulk_root = app.base_dir.join("bulk_folder");
+        std::fs::create_dir_all(bulk_root.join("CUSA01715/sce_sys")).unwrap();
+        std::fs::write(bulk_root.join("CUSA01715/sce_sys/param.sfo"), b"PARAM_SFO_DATA").unwrap();
+        let bulk_eboot = bulk_root.join("CUSA01715/eboot.bin");
+        std::fs::write(&bulk_eboot, vec![0u8; 600_000]).unwrap();
+        let gow3_bin = app.base_dir.join("gow3-launcher");
+        std::fs::write(&gow3_bin, b"#!/bin/sh\n").unwrap();
+        app.config.games.get_mut("gow3").unwrap().emulator_bin = gow3_bin.to_string_lossy().to_string();
+        let matches = crate::scanner::scan_directory_for_all_games(&bulk_root);
+        assert_eq!(matches.len(), 1);
+        app.apply_bulk_scan_matches(bulk_root, matches);
+        assert!(app.games.iter().any(|g| g.id == "gow3"));
+        let bulk_pop = app.popup_modal.as_ref().expect("Must summarize bulk scan results");
+        assert_eq!(bulk_pop.title, "Toplu Tarama Tamamlandı");
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
+    }
+
+    #[test]
+    fn test_factory_reset_choreography_and_initial_setup_restart_persistence() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut app = create_test_app(&ctx);
+        app.config.first_run_completed = true;
+        app.config.user_profile_name = "CustomSpartan".to_string();
+        app.config.save(&app.base_dir).unwrap();
+        std::fs::write(app.base_dir.join("trophies.json"), b"{}").unwrap();
+
+        // 1. Trigger two-step confirmation -> Step 1 -> Step 2 -> Execute Factory Reset
+        app.request_factory_reset_modal();
+        assert!(matches!(
+            app.factory_reset_confirm,
+            crate::ps4_ui::FactoryResetModalStep::Step1Checklist { focus_col: 1 }
+        ));
+        // Move Left to "Devam Et" (focus_col = 0) and Confirm -> Step 2
+        app.handle_gamepad_inputs(&[
+            crate::gamepad::GamepadNavAction::Left,
+            crate::gamepad::GamepadNavAction::Confirm,
+        ]);
+        assert!(matches!(
+            app.factory_reset_confirm,
+            crate::ps4_ui::FactoryResetModalStep::Step2FinalConfirm { focus_col: 1 }
+        ));
+        // Move Left to "Sıfırla" (focus_col = 0) and Confirm -> starts FactoryResetAnim!
+        app.handle_gamepad_inputs(&[
+            crate::gamepad::GamepadNavAction::Left,
+            crate::gamepad::GamepadNavAction::Confirm,
+        ]);
+        assert!(matches!(
+            app.factory_reset_confirm,
+            crate::ps4_ui::FactoryResetModalStep::None
+        ));
+        assert!(app.factory_reset_anim.is_active());
+        assert_eq!(app.factory_reset_anim.phase, crate::ps4_ui::FactoryResetPhase::Wiping);
+        assert!(!app.base_dir.join("trophies.json").exists());
+        assert!(!app.config.first_run_completed);
+        assert_eq!(app.config.user_profile_name, "ScreamAngel");
+        assert!(app.games.is_empty());
+
+        // 2. Step through all animation stages (Wiping -> Restarting -> PreLineBlack -> LightBarLine -> PostLineBlack -> BootIntro + OOBE)
+        for _ in 0..80 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+                crate::ps4_ui::Ps4Dashboard::render_factory_reset_sequence(ctx, &app.factory_reset_anim);
+            });
+            out.textures_delta.clear();
+            if app.factory_reset_anim.update(0.15) {
+                app.startup_intro = crate::ps4_ui::StartupIntroAnim::new(true);
+                app.initial_setup = crate::ps4_ui::InitialSetupWizardState {
+                    active: true,
+                    step: 0,
+                    focus_idx: 0,
+                    focus_col: 0,
+                };
+                break;
+            }
+        }
+        assert!(!app.factory_reset_anim.is_active());
+        assert!(app.startup_intro.is_active());
+        assert!(app.initial_setup.active);
+
+        // 3. Reloading config BEFORE completing setup must still keep first_run_completed == false!
+        let reloaded_incomplete = LauncherConfig::load(&app.base_dir);
+        assert!(
+            !reloaded_incomplete.first_run_completed,
+            "Incomplete OOBE must restart from Step 0 on next launch"
+        );
+
+        // 4. Verify blank username during wizard is NOT overwritten mid-typing, and all anim_* floats are 0.0 after reset!
+        assert_eq!(app.anim_launcher_settings_progress, 0.0);
+        assert_eq!(app.anim_hub_progress, 0.0);
+        app.startup_intro = crate::ps4_ui::StartupIntroAnim::done();
+        app.config.user_profile_name.clear();
+        let mut out_w = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let mut act = crate::ps4_ui::InitialSetupAction::None;
+            crate::ps4_ui::Ps4Dashboard::render_initial_setup_wizard(
+                ctx,
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)),
+                &mut app.initial_setup,
+                &mut app.config,
+                &app.hardware,
+                &app.textures,
+                &mut app.audio,
+                &app.theme,
+                &crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::Keyboard),
+                &mut act,
+            );
+        });
+        out_w.textures_delta.clear();
+        assert!(
+            app.config.user_profile_name.is_empty(),
+            "Blank profile name must stay empty while user is typing"
+        );
+        app.config.user_profile_name = "HeroTest".to_string();
+
+        // 5. Verify BGM off/on resets current_track so turning BGM back on restarts immediately on any card
+        app.audio.current_track = Some("calm_menu.ogg".to_string());
+        app.audio.set_music_enabled(false);
+        assert!(app.audio.current_track.is_none());
+
+        app.complete_initial_setup();
+        assert!(!app.initial_setup.active);
+        assert!(app.config.first_run_completed);
+        assert!(app.home_tour.active);
+        let reloaded_done = LauncherConfig::load(&app.base_dir);
+        assert!(reloaded_done.first_run_completed);
+        assert_eq!(reloaded_done.user_profile_name, "HeroTest");
+
+        // Render & skip Home Tour via Cancel
+        let mut out_t = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            crate::ps4_ui::Ps4Dashboard::render_home_tour_overlay(
+                ctx,
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)),
+                &mut app.home_tour,
+                &mut app.audio,
+                &app.theme,
+                &crate::gamepad::PromptGlyphs::for_device(crate::gamepad::InputDeviceType::Keyboard),
+            );
+        });
+        out_t.textures_delta.clear();
+        app.handle_home_tour_nav(0, false, true);
+        assert!(!app.home_tour.active);
+
+        // 6. Verify Requirements Hub RightContent horizontal column traversal reaches Terminal/Pick/Reset buttons
+        app.requirements_hub_open = true;
+        app.requirements_selected_item = 0;
+        app.requirements_focus_pane = HubFocusPane::LeftTabs;
+        app.requirements_content_focus_col = 0;
+        app.handle_gamepad_inputs(&[
+            crate::gamepad::GamepadNavAction::Right,
+            crate::gamepad::GamepadNavAction::Right,
+        ]);
+        assert_eq!(app.requirements_focus_pane, HubFocusPane::RightContent);
+        assert_eq!(app.requirements_content_focus_col, 1);
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Left]);
+        assert_eq!(app.requirements_content_focus_col, 0);
+        assert_eq!(app.requirements_focus_pane, HubFocusPane::RightContent);
+        app.handle_gamepad_inputs(&[crate::gamepad::GamepadNavAction::Left]);
+        assert_eq!(app.requirements_focus_pane, HubFocusPane::LeftTabs);
+        app.requirements_hub_open = false;
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
+    }
+
+    #[test]
+    fn test_avatar_crop_modal_workflow_nonsquare_to_circle() {
+        let ctx = egui::Context::default();
+        let mut app = create_test_app(&ctx);
+
+        let src_img = app.base_dir.join("wide_portrait.png");
+        let mut img = image::RgbaImage::new(600, 300);
+        for y in 0..300 {
+            for x in 0..600 {
+                let px = if x < 300 {
+                    image::Rgba([40, 200, 90, 255])
+                } else {
+                    image::Rgba([230, 175, 45, 255])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        img.save(&src_img).unwrap();
+
+        assert!(app.textures.reload_avatar_preview(&ctx, &src_img));
+        app.avatar_crop_modal.image_path = src_img.clone();
+        app.avatar_crop_modal.crop_zoom = 1.0;
+        app.avatar_crop_modal.crop_offset_x = 0.0;
+        app.avatar_crop_modal.crop_offset_y = 0.0;
+        app.avatar_crop_modal.focus_idx = 0; // Zoom row
+        app.avatar_crop_modal.open = true;
+
+        // Keyboard/gamepad zoom + right pan to select right-hand gold square
+        app.handle_avatar_crop_modal_nav(Some(&ctx), 0, 5, false, false);
+        assert!((app.avatar_crop_modal.crop_zoom - 1.5).abs() < 1e-4);
+        app.handle_avatar_crop_modal_nav(Some(&ctx), 1, 0, false, false); // Focus Offset X
+        app.handle_avatar_crop_modal_nav(Some(&ctx), 0, 12, false, false); // Offset X = +0.96
+
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("GodOfWar".into()), prop);
+        ctx.set_fonts(fonts);
+
+        let mut act = crate::ps4_ui::AvatarCropModalAction::None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::ps4_ui::Ps4Dashboard::render_avatar_crop_modal(
+                ui.ctx(),
+                &mut app.avatar_crop_modal,
+                &app.textures,
+                &mut app.audio,
+                &app.theme,
+                &app.gamepad.glyphs(),
+                &mut act,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Confirm crop
+        app.handle_avatar_crop_modal_nav(Some(&ctx), 0, 0, true, false);
+        assert!(!app.avatar_crop_modal.open);
+        let saved = std::path::PathBuf::from(&app.config.user_avatar_path);
+        assert!(saved.is_file());
+        let cropped = image::open(&saved).unwrap();
+        assert_eq!(cropped.width(), 512);
+        assert_eq!(cropped.height(), 512);
+        let px = cropped.to_rgba8().get_pixel(256, 256).0;
+        assert!(px[0] > 200 && px[1] > 140 && px[2] < 80);
+
+        let _ = std::fs::remove_dir_all(&app.base_dir);
     }
 }
 

@@ -1,10 +1,10 @@
-# God of War Collection — PlayStation® 4 Hub Launcher (`v0.5`)
+# God of War Collection — PlayStation® 4 Hub Launcher (`v0.6`)
 
 **God of War Collection** is a universal launcher designed with inspiration from the PlayStation 4 Dashboard (Orbis OS Dynamic Menu) interface, offering a modern, fast, and console-like experience that brings together all the games in the legendary God of War series under one roof.
 
 ---
 
-   [![Version](https://img.shields.io/badge/Version-v0.5.0-00a8ff.svg)](https://github.com/ScreamAngel/gow_collection_launcher/releases)
+   [![Version](https://img.shields.io/badge/Version-v0.6.0-00a8ff.svg)](https://github.com/ScreamAngel/gow_collection_launcher/releases)
    [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-orange.svg)](https://kernel.org)
    [![Launcher](https://img.shields.io/badge/Launcher-Rust%20%2F%20egui-blue.svg)](https://www.rust-lang.org)
    [![Vulkan](https://img.shields.io/badge/Graphics-Vulkan%201.3-red.svg)](https://www.vulkan.org)
@@ -40,18 +40,20 @@
 
 
 
-## ✨ PS4 Dashboard Experience and Features (`v0.5`)
+## ✨ PS4 Dashboard Experience and Features (`v0.6`)
 
-1. **PS4-Style Startup Sequence & Live Dynamic Background:**
-   * Optional PlayStation cold-boot intro sequence (`SCREAMANGEL` brand reveal, open-source/MIT & copyright notice, smooth black-to-blue wave transition, and crystalline startup chime). Can be toggled off anytime in **Launcher Settings**.
-   * Smooth, GPU UV-interpolated dynamic backgrounds with per-game 1080p wallpapers, procedural PS4 silk ribbons, and floating PlayStation symbols.
-   * **Background & Theme Studio + 16:9 Image Crop Pop-up:** Customize colors, toggle wave & PS-symbol effects separately for System and Requirements backgrounds, or upload custom wallpaper images with an interactive 16:9 pan/zoom region selector and live preview — controllable via mouse, keyboard, and gamepad.
-2. **PS4 Dynamic Carousel & System Utility Cards:**
-   * **System Cards:** *Check for Updates*, *BIOS & Firmware Hub* (PCSX2 BIOS + PS3 PUP firmware installer / Virtual VSH), *Launcher Settings* (display mode, monitor-locked Hz selector, audio, sort order, controller prompts, startup intro, and theme customization), and *Requirements Hub* (smart emulator/engine detection, custom binary selector, and shader packages).
-   * **Sorting & Game Launch Choreography:** Sort games by **Release Year**, **Story Order**, or **Last Played**. Launching a game triggers a PS4-style shrink/pop glow animation, clean wallpaper hold, and a slide-in Force Close button.
+1. **PS4-Style Startup Sequence, First-Time Setup Wizard & Guided Tour:**
+   * **Cold-Boot Sequence & Reboot Animation:** Optional PlayStation cold-boot intro (`SCREAMANGEL` brand splash, open-source/MIT & copyright notice, black-to-blue wave transition, and startup chime), plus a full **2-Step Factory Reset** featuring a 5-sweep tapered PS light-bar reboot animation.
+   * **4-Step Initial Setup Wizard & 1:1 Avatar Cropper:** Clean first-run setup for username, non-distorting **1:1 Square / Circular Avatar Region Selector Pop-up**, theme preset, display mode/Hz, and basic system toggles—followed by a skippable Guided Home Tour.
+   * **Background & Theme Studio + 16:9 Image Crop Pop-up:** Customize colors, toggle wave & PS-symbol effects separately for System and Requirements backgrounds, or upload custom wallpaper images with an interactive 16:9 pan/zoom region selector and live preview via mouse, keyboard, and gamepad.
+2. **Dynamic `2×3` Game Library Grid, Sorting, Filtering & Launch Transitions:**
+   * **Clean Home Shelf:** Only ready/configured games appear on the main carousel; the **Library (`Kütüphane`)** card remains at the end of the shelf and opens with a PS4-style shrink/pop glow & shockwave transition.
+   * **`2×3` Library Hub:** Features staggered card entrance animations, custom sort order synchronization (**Release Year / Story Order / Last Played**), live filtering (**All / Installed / Missing**), **Bulk Folder Scan**, and a card-launch animation transitioning into each game's Setup Modal.
    * **Strict Per-Game Validation & In-RAM Game Music:** Prevents mismatched ISOs/folders per slot and extracts & normalizes each game's original menu music directly in RAM without creating copyrightable files on disk.
-3. **Top Function Bar & Profile Drawer:**
-   * PlayStation logo, custom/Kratos circular avatar, real-time Trophy Showcase, live clock, and active input indicator (Auto / PlayStation / Xbox / Keyboard).
+3. **Smart Game Crash Analyzer, Save/Shader ZIP Backup & System Utility Cards:**
+   * **Crash Diagnosis Pop-ups:** Continuously captures child process output (`stdout`/`stderr`) without deadlocking and automatically displays actionable troubleshooting pop-ups on unexpected crashes (missing `.so`/`.dll` libraries, Vulkan/GPU failures, missing BIOS/Firmware, unreadable ISO/`PARAM.SFO`, OOM, or fatal signals).
+   * **Pure-Rust Save & Shader Backup:** Export and import saves, shader caches, and launcher configurations into clean `.zip` archives (`Top Hub -> Profil & Sistem`).
+   * **System Cards & Top Bar:** *Check for Updates*, *BIOS & Firmware Hub* (PCSX2 BIOS + PS3 PUP firmware installer / Virtual VSH), *Launcher Settings*, *Requirements Hub*, real-time Trophy Showcase, and Auto/PS/Xbox/Keyboard prompt switching.
 4. **Full Split-View Game Hub (Per-Game Integration):**
    * **PCSX2 (`GOW 1 & 2`):** Internal resolution, renderer, aspect ratio, FXAA, widescreen patches, Memory Card slot manager, and HD texture packs.
    * **PPSSPP (`Chains of Olympus & Ghost of Sparta`):** Rendering resolution, Vulkan/OpenGL, key remapping (`controls.ini`), and HD texture packs.

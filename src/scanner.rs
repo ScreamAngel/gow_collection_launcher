@@ -763,32 +763,17 @@ pub fn get_game_link_status(game_id: &str, game_path: &str, base_dir: &Path) -> 
     computed
 }
 
-fn compute_game_link_status_uncached(game_id: &str, game_path: &str, base_dir: &Path) -> GameLinkStatus {
-    if game_id == "gow3" {
-        if !game_path.is_empty() {
-            let p = Path::new(game_path);
-            if p.exists() {
-                if validate_gow3_path(p).is_ok() {
-                    return GameLinkStatus::Ready;
-                }
-                return GameLinkStatus::NotFound;
-            } else {
-                return GameLinkStatus::NotFound;
-            }
-        }
-
-        // Check if GOW3 is auto-detectable in common locations
-        if scan_for_gow3(base_dir).is_some()
-            || crate::platform::find_gow3_launcher_binary(base_dir).is_some()
-        {
-            return GameLinkStatus::Ready;
-        }
-
+fn compute_game_link_status_uncached(game_id: &str, game_path: &str, _base_dir: &Path) -> GameLinkStatus {
+    if game_path.is_empty() {
         return GameLinkStatus::NeedsLinking;
     }
 
-    if game_path.is_empty() {
-        return GameLinkStatus::NeedsLinking;
+    if game_id == "gow3" {
+        let p = Path::new(game_path);
+        if p.exists() && validate_gow3_path(p).is_ok() {
+            return GameLinkStatus::Ready;
+        }
+        return GameLinkStatus::NotFound;
     }
 
     let p = Path::new(game_path);
@@ -879,6 +864,154 @@ pub fn scan_available_emulators() -> HashMap<String, String> {
     }
 
     map
+}
+
+fn verify_ascension_folder_for_bulk(dir: &Path) -> bool {
+    let sfo_opt = [
+        dir.join("PS3_GAME/PARAM.SFO"),
+        dir.join("ps3_game/param.sfo"),
+        dir.join("PARAM.SFO"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    if let Some(sfo_path) = sfo_opt {
+        if let Ok(bytes) = fs::read(&sfo_path) {
+            if bytes.starts_with(b"\x00PSF") {
+                if let Ok(sfo) = crate::param_sfo::ParamSfo::parse_bytes(&bytes) {
+                    let norm = normalize_serial(&sfo.title_id);
+                    return game_id_from_serial(&norm) == Some("gow_a")
+                        || sfo.title.to_uppercase().contains("ASCENSION");
+                }
+            }
+        }
+    }
+    dir.join("PS3_GAME/USRDIR/EBOOT.BIN").is_file() && validate_ascension_path(dir).is_ok()
+}
+
+fn detect_game_id_from_disc_file(path: &Path) -> Option<String> {
+    if let Some(s) = detect_ps2_serial(path) {
+        if let Some(gid) = game_id_from_serial(&s) {
+            return Some(gid.to_string());
+        }
+    }
+    if let Some(s) = detect_psp_serial(path) {
+        if let Some(gid) = game_id_from_serial(&s) {
+            return Some(gid.to_string());
+        }
+    }
+    if let Some(sfo_bytes) = read_disc_image_file(path, &["PS3_GAME", "PARAM.SFO"]) {
+        if let Ok(sfo) = crate::param_sfo::ParamSfo::parse_bytes(&sfo_bytes) {
+            let norm = normalize_serial(&sfo.title_id);
+            if let Some(gid) = game_id_from_serial(&norm) {
+                return Some(gid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn scan_directory_recursive(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    found: &mut HashMap<String, PathBuf>,
+) {
+    if depth > max_depth || !dir.is_dir() {
+        return;
+    }
+
+    if !found.contains_key("gow3") && is_valid_gow3_dir(dir) {
+        if let Ok(p) = validate_gow3_path(dir) {
+            found.insert("gow3".to_string(), p);
+            return;
+        }
+    }
+
+    if !found.contains_key("gow_a")
+        && (dir.join("PS3_GAME").is_dir() || dir.join("PS3_DISC.SFB").is_file())
+        && verify_ascension_folder_for_bulk(dir)
+    {
+        if let Ok(p) = validate_ascension_path(dir) {
+            found.insert("gow_a".to_string(), p);
+            return;
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            continue;
+        }
+        let name_str = entry.file_name().to_string_lossy().to_string();
+        let name_low = name_str.to_lowercase();
+        if path.is_dir() {
+            if name_str.starts_with('.')
+                || matches!(name_low.as_str(), "target" | "node_modules" | "$recycle.bin" | "system volume information")
+            {
+                continue;
+            }
+            scan_directory_recursive(&path, depth + 1, max_depth, found);
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+
+            if name_low == "eboot.bin" && !found.contains_key("gow3") {
+                if let Ok(p) = validate_gow3_path(&path) {
+                    found.insert("gow3".to_string(), p);
+                }
+            } else if ext == "iso" || ext == "cso" {
+                if let Some(gid) = detect_game_id_from_disc_file(&path) {
+                    if !found.contains_key(&gid) && validate_game_path_for_id(&gid, &path).is_ok() {
+                        found.insert(gid, path);
+                    }
+                }
+            } else if ext == "chd" || ext == "bin" {
+                let stem_low = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                let gid_opt = if stem_low.contains("god of war ii")
+                    || stem_low.contains("god of war 2")
+                    || stem_low.contains("gow2")
+                {
+                    Some("gow2")
+                } else if stem_low.contains("god of war 1")
+                    || stem_low.contains("gow1")
+                    || stem_low == "god of war"
+                {
+                    Some("gow1")
+                } else {
+                    None
+                };
+                if let Some(gid) = gid_opt {
+                    if !found.contains_key(gid) && validate_ps2_path_for_id(gid, &path).is_ok() {
+                        found.insert(gid.to_string(), path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scans a user-chosen folder (up to depth 4) and identifies all matching God of War games by serial / folder layout.
+pub fn scan_directory_for_all_games(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = HashMap::new();
+    scan_directory_recursive(root, 0, 4, &mut found);
+    let order = ["gow1", "gow2", "gow_coo", "gow_gos", "gow_a", "gow3"];
+    let mut out = Vec::new();
+    for id in order {
+        if let Some(p) = found.remove(id) {
+            out.push((id.to_string(), p));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1062,6 +1195,34 @@ mod tests {
         let r_coo = validate_game_path_for_id("gow_coo", &gos_path);
         assert!(r_coo.is_err(), "Ghost of Sparta ISO must NOT be accepted for Chains of Olympus");
         assert!(validate_game_path_for_id("gow_gos", &gos_path).is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_bulk_directory_scan_identifies_games() {
+        let tmp = std::env::temp_dir().join("test_gow_bulk_dir_scan_v1");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ps2")).unwrap();
+        fs::create_dir_all(tmp.join("psp")).unwrap();
+        fs::create_dir_all(tmp.join("CUSA01715/sce_sys")).unwrap();
+
+        let mut gow1_iso = build_minimal_iso_with_file("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SCUS_973.99;1\n");
+        gow1_iso.resize(1024 * 1024 + 4096, 0);
+        fs::write(tmp.join("ps2/GOW_Part1.iso"), &gow1_iso).unwrap();
+
+        let mut coo_iso = build_minimal_iso_with_file("UMD_DATA.BIN", b"UCUS-98653|GOWCOO|");
+        coo_iso.resize(1024 * 1024 + 4096, 0);
+        fs::write(tmp.join("psp/olympus.iso"), &coo_iso).unwrap();
+
+        fs::write(tmp.join("CUSA01715/sce_sys/param.sfo"), b"PARAM_SFO_DATA").unwrap();
+        fs::write(tmp.join("CUSA01715/eboot.bin"), vec![0u8; 600_000]).unwrap();
+
+        let matches = scan_directory_for_all_games(&tmp);
+        assert!(matches.iter().any(|(id, _)| id == "gow1"));
+        assert!(matches.iter().any(|(id, _)| id == "gow_coo"));
+        assert!(matches.iter().any(|(id, _)| id == "gow3"));
+        assert_eq!(matches.len(), 3);
 
         let _ = fs::remove_dir_all(&tmp);
     }

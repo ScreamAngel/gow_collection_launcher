@@ -345,10 +345,12 @@ impl AudioEngine {
             return;
         }
 
-        // If already playing this track (and not fading out to something else), do nothing
-        if let Some(curr) = &self.current_track {
-            if curr == &key && !matches!(self.fade_state, FadeState::FadingOut { .. }) {
-                return;
+        // If already playing this track (and sink is live & not fading out to something else), do nothing
+        if self.bgm_sink.is_some() {
+            if let Some(curr) = &self.current_track {
+                if curr == &key && !matches!(self.fade_state, FadeState::FadingOut { .. }) {
+                    return;
+                }
             }
         }
         // If already fading out toward this exact target track, keep fading cleanly
@@ -566,6 +568,7 @@ impl AudioEngine {
     pub fn set_music_enabled(&mut self, enabled: bool) {
         self.music_enabled = enabled;
         if self.music_enabled {
+            self.current_track = None;
             if let Some(src) = self.current_source.clone() {
                 self.request_source(src, true);
             } else {
@@ -573,6 +576,7 @@ impl AudioEngine {
             }
         } else {
             self.stop_bgm();
+            self.current_track = None;
             self.fade_state = FadeState::Idle;
         }
     }

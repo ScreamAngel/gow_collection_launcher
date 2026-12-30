@@ -73,7 +73,7 @@ impl Default for BackgroundThemeConfig {
 impl BackgroundThemeConfig {
     /// Available built-in color presets: `(id, turkish_label, base_rgb, wave_accent_rgb)`.
     pub const PRESETS: &'static [(&'static str, &'static str, [u8; 3], [u8; 3])] = &[
-        ("ps4_blue", "PS4 Klasik Mavi", [10, 48, 130], [0, 220, 255]),
+        ("ps4_blue", "Klasik Mavi", [10, 48, 130], [0, 220, 255]),
         ("spartan_crimson", "Sparta Kırmızısı", [105, 16, 26], [255, 95, 75]),
         ("olympus_gold", "Olimpos Altını", [92, 68, 14], [255, 200, 70]),
         ("hades_emerald", "Yeraltı Zümrütü", [12, 76, 56], [55, 245, 185]),
@@ -192,6 +192,11 @@ pub struct LauncherConfig {
     /// Active shelf sort mode ("Çıkış Yılı", "Hikaye Yolu", "Son Oynanan").
     #[serde(default)]
     pub game_sort_mode: GameSortMode,
+    /// True only once the user finishes the First-Time Initial Setup Wizard and reaches the Home Screen.
+    /// If the launcher is closed before completing initial setup (or after Factory Reset), it remains false
+    /// so setup restarts from the beginning on the next launch.
+    #[serde(default)]
+    pub first_run_completed: bool,
     /// Per-game playtime & last-played timestamp statistics (game_id -> stats).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub per_game_stats: HashMap<String, PerGamePlayStats>,
@@ -215,63 +220,6 @@ pub struct LauncherConfig {
     linux_games_shadow: HashMap<String, GameConfig>,
 }
 
-fn find_first_existing_game_file(relative_candidates: &[&str]) -> String {
-    let roots = crate::platform::common_games_roots();
-    for root in &roots {
-        for rel in relative_candidates {
-            let p = root.join(rel);
-            if p.exists() {
-                return p.to_string_lossy().to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-/// Checks RPCS3's `games.yml` plus standard roots/download folders for a valid God of War: Ascension directory.
-fn find_first_ascension_dir() -> String {
-    let rpcs3_games_yml = crate::platform::locate_rpcs3_config_dir().join("games.yml");
-    if let Ok(content) = std::fs::read_to_string(&rpcs3_games_yml) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            for tid in ["BCES01741:", "BCUS98232:", "NPEA00445:", "NPUA80918:"] {
-                if let Some(rest) = trimmed.strip_prefix(tid) {
-                    let candidate = rest.trim().trim_matches('"').trim_matches('\'').trim_end_matches('/');
-                    let p = Path::new(candidate);
-                    if p.exists() && crate::scanner::validate_ascension_path(p).is_ok() {
-                        return p.to_string_lossy().to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    let direct = find_first_existing_game_file(&[
-        "PS3/God of War - Ascension (Europe, Australia) (En,Fr,De,Es,It,Nl,Pt,Pl,Ru,El,Tr)",
-        "PS3/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)",
-        "PS3/God of War Ascension",
-    ]);
-    if !direct.is_empty() {
-        return direct;
-    }
-
-    if let Some(home) = crate::platform::user_home_dir() {
-        let extra_candidates = [
-            home.join("İndirilenler/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)"),
-            home.join("Downloads/God of War Ascension/GowA-linux/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)"),
-            home.join("Belgeler/gowa/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)"),
-            home.join("Documents/gowa/God of War - Ascension (Europe Australia) (EnFrDeEsItNlPtPlRuElTr)"),
-        ];
-        for p in &extra_candidates {
-            if p.exists() && crate::scanner::validate_ascension_path(p).is_ok() {
-                return p.to_string_lossy().to_string();
-            }
-        }
-    }
-
-    String::new()
-}
-
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self::default_for_os(crate::platform::is_windows())
@@ -281,61 +229,6 @@ impl Default for LauncherConfig {
 impl LauncherConfig {
     pub fn default_games_for_os(is_windows: bool) -> HashMap<String, GameConfig> {
         let mut games = HashMap::new();
-
-        let scan_local = is_windows == crate::platform::is_windows();
-
-        let gow1_default_path = if scan_local {
-            find_first_existing_game_file(&[
-                "PS2/God of War (USA).iso",
-                "PS2/God of War.iso",
-                "God of War (USA).iso",
-            ])
-        } else {
-            String::new()
-        };
-
-        let gow2_default_path = if scan_local {
-            find_first_existing_game_file(&[
-                "PS2/God of War II (USA).iso",
-                "PS2/God of War II.iso",
-                "God of War II (USA).iso",
-            ])
-        } else {
-            String::new()
-        };
-
-        let gow3_launcher_path = if !scan_local {
-            String::new()
-        } else {
-            crate::platform::find_gow3_launcher_binary(Path::new("."))
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        };
-
-        let gow_a_path = if scan_local {
-            find_first_ascension_dir()
-        } else {
-            String::new()
-        };
-
-        let gow_coo_default_path = if scan_local {
-            find_first_existing_game_file(&[
-                "PSP/God of War - Chains of Olympus (USA).iso",
-                "PSP/God of War - Chains of Olympus.iso",
-            ])
-        } else {
-            String::new()
-        };
-
-        let gow_gos_default_path = if scan_local {
-            find_first_existing_game_file(&[
-                "PSP/God of War - Ghost of Sparta (USA) (En,Fr,Es).iso",
-                "PSP/God of War - Ghost of Sparta (USA).iso",
-                "PSP/God of War - Ghost of Sparta.iso",
-            ])
-        } else {
-            String::new()
-        };
 
         let pcsx2_bin = if is_windows == crate::platform::is_windows() {
             crate::platform::default_emulator_bin_str("pcsx2")
@@ -376,7 +269,7 @@ impl LauncherConfig {
         games.insert(
             "gow1".to_string(),
             GameConfig {
-                game_path: gow1_default_path,
+                game_path: String::new(),
                 emulator_bin: pcsx2_bin.clone(),
                 custom_args: pcsx2_args.clone(),
                 fullscreen: true,
@@ -387,7 +280,7 @@ impl LauncherConfig {
         games.insert(
             "gow2".to_string(),
             GameConfig {
-                game_path: gow2_default_path,
+                game_path: String::new(),
                 emulator_bin: pcsx2_bin,
                 custom_args: pcsx2_args,
                 fullscreen: true,
@@ -398,7 +291,7 @@ impl LauncherConfig {
         games.insert(
             "gow_coo".to_string(),
             GameConfig {
-                game_path: gow_coo_default_path,
+                game_path: String::new(),
                 emulator_bin: ppsspp_bin.clone(),
                 custom_args: ppsspp_args.clone(),
                 fullscreen: true,
@@ -409,7 +302,7 @@ impl LauncherConfig {
         games.insert(
             "gow3".to_string(),
             GameConfig {
-                game_path: gow3_launcher_path,
+                game_path: String::new(),
                 emulator_bin: String::new(),
                 custom_args: "--play".to_string(),
                 fullscreen: true,
@@ -420,7 +313,7 @@ impl LauncherConfig {
         games.insert(
             "gow_gos".to_string(),
             GameConfig {
-                game_path: gow_gos_default_path,
+                game_path: String::new(),
                 emulator_bin: ppsspp_bin,
                 custom_args: ppsspp_args,
                 fullscreen: true,
@@ -431,7 +324,7 @@ impl LauncherConfig {
         games.insert(
             "gow_a".to_string(),
             GameConfig {
-                game_path: gow_a_path,
+                game_path: String::new(),
                 emulator_bin: rpcs3_bin,
                 custom_args: "--fullscreen".to_string(),
                 fullscreen: true,
@@ -461,6 +354,7 @@ impl LauncherConfig {
             last_played_game: String::new(),
             direct_exit_enabled: false,
             game_sort_mode: GameSortMode::ReleaseYear,
+            first_run_completed: false,
             per_game_stats: HashMap::new(),
             custom_tool_bins: HashMap::new(),
             custom_tool_bins_windows: HashMap::new(),
@@ -578,7 +472,13 @@ impl LauncherConfig {
         let p = Self::config_file_path(base_dir);
         if let Ok(data) = std::fs::read_to_string(&p) {
             if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&data) {
+                let had_legacy_games = !data.contains("\"first_run_completed\"")
+                    && (cfg.games.values().any(|g| !g.game_path.trim().is_empty())
+                        || cfg.games_windows.values().any(|g| !g.game_path.trim().is_empty()));
                 cfg.activate_os_slice(is_windows);
+                if had_legacy_games {
+                    cfg.first_run_completed = true;
+                }
                 let _ = cfg.save_for_os(base_dir, is_windows);
                 return cfg;
             }
